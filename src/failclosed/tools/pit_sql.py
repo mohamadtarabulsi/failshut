@@ -3,22 +3,33 @@
 This is not a SQL parser. It splits the text into tokens (dropping comments, keeping
 quoted names and interpolation holes), nests them by parentheses and walks each query
 block: the tables it reads after ``FROM``, ``JOIN``, a comma in the ``FROM`` list,
-``USING`` in ``DELETE`` or ``MERGE``, or a leading ``TABLE``, and the comparisons that are
-mandatory conjuncts of its ``WHERE`` and ``ON`` conditions. A read of a point-in-time
-table must bound both of its time columns in the same block::
+``USING`` in ``DELETE`` or ``MERGE``, ``TABLE`` where a query can start, or ``COPY name
+TO``, and the comparisons that are mandatory conjuncts of its ``WHERE`` and ``ON``
+conditions. A read of a point-in-time table must bound both of its time columns in the
+same block::
 
     col <= bound    col < bound    bound >= col    bound > col    col BETWEEN a AND b
 
 When the table has an alias the bound must use it; an unqualified column counts only
 when the block reads a single source and has no ``JOIN``. A ``WHERE`` bound counts for
-every source. An ``ON`` bound counts only for the sources that condition filters: both
-sides of an inner join, the joined side of ``LEFT JOIN``, the preceding side of ``RIGHT
-JOIN``, neither side of ``FULL JOIN``, and never the ``USING`` source of ``MERGE``.
+the sources the statement read before it (not for those of an earlier statement that a
+missing ``;`` runs into). An ``ON`` bound counts only for the sources that condition
+filters: both sides of an inner join, the joined side of ``LEFT JOIN``, the preceding
+side of ``RIGHT JOIN``, neither side of ``FULL JOIN``, and never the ``USING`` source of
+``MERGE``.
+
+Statements are split at ``;``, at set operators, at a ``SELECT`` that follows a
+``SELECT`` or ``WHERE`` of the same level, at ``INSERT``, ``UPDATE``, ``DELETE`` or
+``MERGE`` after a ``FROM`` list or ``WHERE`` (but not in ``DO UPDATE``, ``THEN UPDATE`` or
+``FOR UPDATE``), and after the ``LOOP`` of a PL/pgSQL loop header.
 
 A table name that is interpolated is treated as a point-in-time table, because the text
 does not say which table it is. That covers ``{...}``, ``{{ ... }}``, ``${...}``, ``%s``
-and ``%(name)s``, a quoted name that contains one (``"{table}"``), and a name written
-against one with no space between (``pit_{kind}``).
+and ``%(name)s``, a quoted name that contains one (``"{table}"``), a name written
+against one with no space between (``pit_{kind}``), a psql variable (``:name``), a
+``string.Template`` name (``$name``), and, in a statement that starts with ``SELECT``,
+``WITH`` or a write word, a ``FROM`` or ``JOIN`` at the end of the text, whose table is
+appended by other code.
 
 A comment that starts with ``pit: exempt <reason>`` (``-- pit: exempt ...`` or
 ``/* pit: exempt ... */``) exempts the statement or subquery it is attached to: a marker
@@ -51,7 +62,7 @@ _LEXEME = re.compile(
     | (?P<open>\()
     | (?P<close>\))
     | (?P<punct>::|[,;.:\[\]])
-    | (?P<op>(?:(?!--|/\*)[-+*/<>=~!@#%^&|`?])+)
+    | (?P<op>[-+*/<>=~!@#%^&|`?](?:(?!--|/\*|%(?:\([^()\n]*\))?s|\?(?![|&]))[-+*/<>=~!@#%^&|`?])*)
     | (?P<other>.)
     """,
     re.VERBOSE | re.DOTALL,
@@ -79,6 +90,10 @@ _SQL_SHAPE = re.compile(
             rf"update (?:only )?{_QUALIFIED}(?: \*)?(?: (?:as )?{_N})? set\b",
             r"delete from\b",
             r"merge into\b",
+            rf"copy (?:\(|{_QUALIFIED}(?: \( [^()]* \))? to\b)",
+            rf"do (?:language {_N} )?'",
+            rf"declare {_N} (?:(?:binary|asensitive|insensitive|no|scroll) )*"
+            r"cursor (?:with(?:out)? hold )?for\b",
             r"create (?:or replace )?(?:(?:temp|temporary|unlogged|materialized|global|local|recursive) )*"
             r"(?:view|table|function|procedure|rule|trigger)\b",
             rf"with (?:recursive )?{_N}(?: \([^()]*\))? as (?:not )?(?:materialized )?\(",
@@ -96,6 +111,10 @@ _SELECT_CLAUSES = frozenset(
     {"select", "group", "having", "order", "limit", "offset", "fetch", "for", "window"}
 )
 _WRITE_WORDS = frozenset({"update", "delete", "insert", "merge"})
+_STATEMENT_STARTS = _WRITE_WORDS | {"select", "with"}
+# Words before a write word that keep it in the same statement: ``ON CONFLICT DO UPDATE``,
+# ``MERGE ... THEN UPDATE``, ``FOR [NO KEY] UPDATE`` and ``CREATE RULE ... DO INSTEAD``.
+_SAME_STATEMENT = frozenset({"do", "then", "for", "key", "instead", "also"})
 # Words that end a WHERE or ON condition, or the FROM list, at the level they appear.
 _CLAUSE_ENDS = _SELECT_CLAUSES | _WRITE_WORDS | frozenset({"returning", "into", "set", "values", "do"})
 _JOIN_WORDS = frozenset({"inner", "left", "right", "full", "cross", "natural", "outer"})
@@ -106,7 +125,17 @@ _NOT_ALIAS = (
     | _JOIN_WORDS
     | _SET_OPERATORS
     | frozenset({"where", "join", "on", "using", "lateral", "tablesample", "from", "and", "or", "not"})
-    | frozenset({"when", "else", "end", "with", "as", "only", "is", "in", "by"})
+    | frozenset({"when", "else", "end", "with", "as", "only", "is", "in", "by", "loop"})
+)
+# Words that can follow a column named ``loop``; after any other word ``LOOP`` opens a
+# PL/pgSQL loop body.
+_AFTER_OPERAND = (
+    _JOIN_WORDS
+    | _SET_OPERATORS
+    | (_SELECT_CLAUSES - {"select", "for", "fetch"})
+    | frozenset({"and", "or", "is", "not", "from", "as", "in", "between", "like", "ilike", "similar"})
+    | frozenset({"where", "then", "else", "when", "end", "asc", "desc", "nulls", "collate", "escape"})
+    | frozenset({"isnull", "notnull", "into", "on", "using", "join", "returning"})
 )
 _UPPER_BOUNDS = frozenset({"<", "<="})
 _LOWER_SIDE = frozenset({">", ">="})
@@ -192,11 +221,11 @@ class _Block:
     """What one query block reads and how it bounds it.
 
     ``conditions`` holds the bounds of each ``WHERE`` or ``ON`` condition with the
-    indices of the sources they filter (``None``: every source).
+    indices of the sources they filter.
     """
 
     sources: list[_Source] = field(default_factory=list)
-    conditions: list[tuple[frozenset[int] | None, set[tuple[str | None, str]]]] = field(default_factory=list)
+    conditions: list[tuple[frozenset[int], set[tuple[str | None, str]]]] = field(default_factory=list)
     joined: bool = False
 
     def bounds_for(self, index: int) -> set[tuple[str | None, str]]:
@@ -210,7 +239,7 @@ class _Block:
         """
         found: set[tuple[str | None, str]] = set()
         for scope, bounds in self.conditions:
-            if scope is None or index in scope:
+            if index in scope:
                 found |= bounds
         return found
 
@@ -227,9 +256,13 @@ def lex(text: str) -> tuple[list[Token], list[Comment]]:
     tokens: list[Token] = []
     comments: list[Comment] = []
     pos = 0
+    meta = False  # inside a psql meta-command (``\copy ...``), which ends at the newline
     while (match := _LEXEME.match(text, pos)) is not None:
         kind, value = match.lastgroup or "other", match.group()
         end = match.end()
+        if meta and kind == "space" and "\n" in value:
+            tokens.append(Token("punct", ";", pos, pos, len(tokens)))
+            meta = False
         if kind == "block":
             end = _block_comment_end(text, pos)
             comments.append(Comment(pos, end, text[pos:end]))
@@ -239,6 +272,7 @@ def lex(text: str) -> tuple[list[Token], list[Comment]]:
             comments.append(Comment(pos, end, value))
         elif kind != "space":
             _append(tokens, Token(_kind(kind, value), _normal(kind, value), pos, end, len(tokens)), text)
+            meta = meta or (value == "\\" and text[end : end + 1].isalpha())
         pos = end
     return tokens, comments
 
@@ -249,19 +283,27 @@ def _kind(kind: str, value: str) -> str:
 
 
 def _append(tokens: list[Token], token: Token, text: str) -> None:
-    """Add a token; a name part written against a hole joins it into one hole."""
+    """Add a token; a name part written against a hole joins it into one hole.
+
+    A keyword is not a name part: in ``{columns}FROM t`` the ``FROM`` stays a keyword.
+    """
     previous = tokens[-1] if tokens else None
     if (
         previous is not None
         and previous.end == token.start
         and "hole" in {previous.kind, token.kind}
-        and previous.kind in _NAME_KINDS
-        and token.kind in _NAME_KINDS
+        and _name_part(previous)
+        and _name_part(token)
     ):
         joined = text[previous.start : token.end]
         tokens[-1] = Token("hole", joined, previous.start, token.end, previous.index)
     else:
         tokens.append(token)
+
+
+def _name_part(token: Token) -> bool:
+    """A token that can be part of a name written against a hole (not a keyword)."""
+    return token.kind in _NAME_KINDS and not (token.kind == "word" and token.text in _NOT_ALIAS)
 
 
 def _normal(kind: str, value: str) -> str:
@@ -327,9 +369,10 @@ def looks_like_sql(text: str) -> bool:
     After comments are removed it must start with ``SELECT``, ``(``, ``INSERT INTO``,
     ``FROM`` or a ``JOIN``; or be ``UPDATE <name> [AS alias] SET``, ``DELETE FROM``,
     ``MERGE INTO``, ``CREATE [OR REPLACE] [TEMP ...] VIEW|TABLE|FUNCTION|...``,
-    ``WITH [RECURSIVE] <name> [(...)] AS (`` or ``TABLE <name>``; or start with an
-    interpolation and contain ``FROM``, ``JOIN`` or ``USING``; or contain ``SELECT``
-    before ``FROM``.
+    ``WITH [RECURSIVE] <name> [(...)] AS (``, ``TABLE <name>``, ``COPY <name> [(...)] TO``,
+    ``COPY (``, ``DO`` with a quoted or dollar-quoted body, or ``DECLARE <name> [...]
+    CURSOR [WITH HOLD] FOR``; or start with an interpolation and contain ``FROM``,
+    ``JOIN`` or ``USING``; or contain ``SELECT`` before ``FROM``.
 
     Args:
         text: A string from the source.
@@ -377,17 +420,20 @@ def _reason(match: re.Match[str] | None) -> str | None:
     return reason if any(c.isalnum() for c in reason) else ""
 
 
-def check_sql(text: str, rules: Rules) -> list[Issue]:
+def check_sql(text: str, rules: Rules, *, open_end: bool = True) -> list[Issue]:
     """Every unbounded read of a point-in-time table in one SQL text.
 
     Args:
         text: The SQL (a folded Python string or a whole ``.sql`` file).
         rules: Tables and columns to enforce.
+        open_end: A ``FROM`` or ``JOIN`` with no table after it reads a table that other
+            code appends, which is treated as interpolated. False for a string that is
+            only ever used inside a longer one, where that table is visible.
 
     Returns:
         Issues in offset order.
     """
-    checker = _Checker(text, rules, base=0)
+    checker = _Checker(text, rules, base=0, open_end=open_end)
     checker.run(inherited=False)
     return sorted(checker.issues, key=lambda issue: issue.offset)
 
@@ -402,9 +448,14 @@ def _is_punct(item: Item | None, text: str) -> TypeGuard[Token]:
     return isinstance(item, Token) and item.kind == "punct" and item.text == text
 
 
-def _is_op(item: Item | None, texts: frozenset[str]) -> TypeGuard[Token]:
-    """An operator token, one of ``texts``."""
-    return isinstance(item, Token) and item.kind == "op" and item.text in texts
+def _is_other(item: Item | None, text: str) -> TypeGuard[Token]:
+    """A character the lexer does not otherwise know, such as ``$`` or a backslash."""
+    return isinstance(item, Token) and item.kind == "other" and item.text == text
+
+
+def _is_op(item: Item | None, texts: frozenset[str] | None) -> TypeGuard[Token]:
+    """An operator token, one of ``texts`` (any operator for None)."""
+    return isinstance(item, Token) and item.kind == "op" and (texts is None or item.text in texts)
 
 
 def _is_name(item: Item | None) -> TypeGuard[Token]:
@@ -419,9 +470,19 @@ def _is_query(group: Group) -> bool:
     return _is_word(_at(group.items, 0), *_QUERY_STARTS)
 
 
+def _is_statement(group: Group) -> bool:
+    """A parenthesised subquery or data-modifying statement (``WITH x AS (INSERT ...)``)."""
+    return _is_query(group) or _is_word(_at(group.items, 0), *_WRITE_WORDS)
+
+
 def _at(items: Sequence[Item], index: int) -> Item | None:
     """``items[index]``, or None past the end."""
     return items[index] if index < len(items) else None
+
+
+def _offset(item: Item) -> int:
+    """Character offset where an item starts."""
+    return item.start if isinstance(item, Token) else item.open.start
 
 
 def _span(item: Item) -> tuple[int, int]:
@@ -433,10 +494,13 @@ def _span(item: Item) -> tuple[int, int]:
 
 
 def _nested(items: Sequence[Item]) -> Iterator[Group | Token]:
-    """Subqueries and dollar-quoted bodies inside ``items``, not counting deeper subqueries."""
+    """Subqueries, data-modifying statements and dollar-quoted bodies inside ``items``.
+
+    Deeper ones (inside those) are not counted.
+    """
     for item in items:
         if isinstance(item, Group):
-            if _is_query(item):
+            if _is_statement(item):
                 yield item
             else:
                 yield from _nested(item.items)
@@ -448,33 +512,70 @@ def _units(items: Sequence[Item]) -> list[list[Item]]:
     """Split one level into statements and query blocks.
 
     The split points are ``;``, ``UNION``/``INTERSECT``/``EXCEPT`` (with ``ALL`` or
-    ``DISTINCT``) and a second ``SELECT`` at the same level.
+    ``DISTINCT``), a statement that starts without a ``;`` before it (see
+    :func:`_starts_statement`) and the end of a PL/pgSQL loop header (``... LOOP``).
     """
     units: list[list[Item]] = []
     current: list[Item] = []
-    seen_select = after_set_operator = False
-    for item in items:
+    seen: set[str] = set()
+    after_set_operator = False
+    for position, item in enumerate(items):
         if after_set_operator and _is_word(item, "all", "distinct"):
             after_set_operator = False
             continue
         after_set_operator = _is_word(item, *_SET_OPERATORS)
-        if after_set_operator or _is_punct(item, ";") or (seen_select and _is_word(item, "select")):
+        previous = items[position - 1] if position else None
+        starts = _starts_statement(item, previous, seen)
+        if after_set_operator or _is_punct(item, ";") or starts:
             units.append(current)
-            current, seen_select = [], False
-            if not _is_word(item, "select"):
+            current, seen = [], set()
+            if not starts:
                 continue
-        seen_select = seen_select or _is_word(item, "select")
         current.append(item)
+        if _is_word(item):
+            seen.add(item.text)
+        if _ends_loop_header(item, previous, _at(items, position + 1)):
+            units.append(current)
+            current, seen = [], set()
     units.append(current)
     return [unit for unit in units if unit]
+
+
+def _starts_statement(item: Item, previous: Item | None, seen: set[str]) -> bool:
+    """Whether ``item`` starts a new statement although no ``;`` came before it.
+
+    That is a ``SELECT`` after a ``SELECT`` or ``WHERE`` of the same level, and a write
+    word after a ``FROM`` list or a ``WHERE`` unless it continues the statement
+    (``DO UPDATE``, ``THEN DELETE``, ``FOR UPDATE``): files of named queries
+    without semicolons, and PL/pgSQL bodies.
+    """
+    if _is_word(item, "select"):
+        return bool(seen & {"select", "where"})
+    return (
+        _is_word(item, *_WRITE_WORDS)
+        and bool(seen & {"from", "join", "using", "where"})
+        and not _is_word(previous, *_SAME_STATEMENT)
+    )
+
+
+def _ends_loop_header(item: Item, previous: Item | None, following: Item | None) -> bool:
+    """Whether ``item`` is the ``LOOP`` that ends ``FOR ... IN <query> LOOP`` or ``WHILE ... LOOP``.
+
+    A column named ``loop`` is told apart by what is around it: a qualifier or an
+    operator before it, or an operator, punctuation or an expression word after it.
+    """
+    if not _is_word(item, "loop") or _is_punct(previous, ".") or _is_op(previous, None):
+        return False
+    return following is None or (_is_word(following) and following.text not in _AFTER_OPERAND)
 
 
 class _Checker:
     """Checks one SQL text; dollar-quoted bodies get a checker of their own."""
 
-    def __init__(self, text: str, rules: Rules, *, base: int) -> None:
+    def __init__(self, text: str, rules: Rules, *, base: int, open_end: bool = True) -> None:
         self.rules = rules
         self.base = base
+        self.open_end = open_end
         self.issues: list[Issue] = []
         self.tokens, comments = lex(text)
         self.starts = [token.start for token in self.tokens]
@@ -528,7 +629,7 @@ class _Checker:
         nested = list(_nested(unit))
         exempt = inherited or self._marked(unit, nested)
         if not exempt:
-            self._check_block(_walk_block(unit))
+            self._check_block(_walk_block(unit, open_end=self.open_end))
         for child in nested:
             if isinstance(child, Group):
                 self._level(child.items, inherited=exempt)
@@ -588,10 +689,10 @@ def _message(source: _Source, missing: Sequence[str]) -> str:
     return f"reads {what}{alias} without {bounds}"
 
 
-def _walk_block(items: Sequence[Item]) -> _Block:
+def _walk_block(items: Sequence[Item], *, open_end: bool) -> _Block:
     """Sources and mandatory bounds of one query block."""
     block = _Block()
-    _BlockWalker(items, block, in_from=False).run()
+    _BlockWalker(items, block, in_from=False, open_end=open_end).run()
     return block
 
 
@@ -603,19 +704,22 @@ def _join_kind(words: Sequence[str]) -> str:
 class _BlockWalker:
     """One left-to-right pass over a query block's items at a single level."""
 
-    def __init__(self, items: Sequence[Item], block: _Block, *, in_from: bool) -> None:
+    def __init__(self, items: Sequence[Item], block: _Block, *, in_from: bool, open_end: bool) -> None:
         self.items = items
         self.block = block
+        self.open_end = open_end
         self.position = 0
         self.clause = "from" if in_from else ""
         self.expect_source = in_from
         self.write_target = False
         self.writer = False
         self.region: list[Item] = []
-        self.scope: frozenset[int] | None = None
+        self.scope: frozenset[int] = frozenset()
         # Sources from ``first`` on belong to the current FROM entry (the run of joins
         # since the last comma); sources from ``right`` on were added by its last JOIN.
-        self.first = self.right = len(block.sources)
+        # Sources before ``sealed`` belong to a part of the statement that a later WHERE
+        # does not filter (before a write word, or a COPY).
+        self.first = self.right = self.sealed = len(block.sources)
         self.join = ""
         self.join_words: list[str] = []
 
@@ -623,12 +727,18 @@ class _BlockWalker:
         """Walk the items, collecting sources and conditions into the block."""
         if _is_word(_at(self.items, 0), "table"):
             self.position, self.expect_source = 1, True
+        elif _is_word(_at(self.items, 0), "copy"):
+            self._copy(1)
+        elif _is_other(_at(self.items, 0), "\\") and _is_word(_at(self.items, 1), "copy"):  # psql \copy
+            self._copy(2)
         while (item := _at(self.items, self.position)) is not None:
             if self.expect_source and self._source(item):
                 continue
             self.expect_source = False
             self._step(item)
             self.position += 1
+        if self.expect_source and self.open_end and _is_word(_at(self.items, 0), *_STATEMENT_STARTS):
+            self._record(_offset(self.items[-1]), None)  # ``SELECT ... FROM`` + a table appended elsewhere
         self._flush()
 
     def _peek(self, offset: int = 0) -> Item | None:
@@ -672,21 +782,60 @@ class _BlockWalker:
             self.clause, self.expect_source = "from", True
         elif word == "where":
             self._flush()
-            self.clause, self.scope = "where", None
+            self.clause, self.scope = "where", frozenset(range(self.sealed, len(self.block.sources)))
+        elif (word == "using" and self.writer) or (word == "table" and self._reads_table()):
+            self._entry()
         elif word == "on" and self.clause == "from":
             self.clause, self.scope = "on", self._on_scope()
-        elif word == "using" and self.writer:
-            self._entry()
         elif word in _JOIN_WORDS and self.clause != "where":
             # Kept until the JOIN they qualify; any other item drops them. An ON
             # condition before them is closed by that JOIN.
             self.join_words = [*pending, word]
         elif word in _CLAUSE_ENDS or word == "on":
-            self._flush()
-            self.writer = self.writer or word in {"delete", "merge"}
-            self.clause = ""
+            self._end_clause(word)
         elif self.clause in {"where", "on"}:
             self.region.append(self.items[self.position])
+
+    def _end_clause(self, word: str) -> None:
+        """Close the clause at a keyword that ends it (``ON`` outside a FROM list included)."""
+        self._flush()
+        self.writer = self.writer or word in {"delete", "merge"}
+        if word in _WRITE_WORDS:  # a WHERE after it filters what it writes, not what came before
+            self.sealed = len(self.block.sources)
+        self.clause = ""
+
+    def _reads_table(self) -> bool:
+        """Whether this ``TABLE`` starts a query.
+
+        That is after ``AS``, ``)``, an ``INSERT INTO`` target, the ``FOR`` of a cursor
+        (``DECLARE c CURSOR FOR``, PL/pgSQL ``OPEN c FOR``), the ``IN`` of a PL/pgSQL
+        ``FOR`` loop or PL/pgSQL ``RETURN QUERY``; not in ``CREATE TABLE``, ``ALTER TABLE``,
+        ``SELECT ... INTO TEMP TABLE``, ``CREATE PUBLICATION ... FOR TABLE`` and the like.
+        A ``TABLE`` that starts the block is handled by :meth:`run`.
+        """
+        before = self.items[self.position - 1 :: -1]  # nearest first
+        previous = before[0]
+        if _is_word(previous, "as", "in", "query") or isinstance(previous, Group):
+            return True
+        if _is_word(previous, "for"):
+            return not any(_is_word(item, "publication") for item in before)
+        end = 0  # the qualified name before TABLE ends at ``before[end]``
+        while _is_punct(_at(before, end + 1), ".") and _is_name(_at(before, end + 2)):
+            end += 2
+        target = _is_name(previous) and not _is_word(previous, "temp", "temporary", "unlogged")
+        return target and _is_word(_at(before, end + 1), "into")
+
+    def _copy(self, start: int) -> None:
+        """``COPY name [(columns)] TO ...`` reads the table; ``COPY name FROM ...`` loads it."""
+        end = start
+        while _is_name(_at(self.items, end)) and _is_punct(_at(self.items, end + 1), "."):
+            end += 2
+        name = _at(self.items, end)
+        after = end + 2 if isinstance(_at(self.items, end + 1), Group) else end + 1
+        if _is_name(name) and _is_word(_at(self.items, after), "to"):
+            self._record(_offset(self.items[start]), name)
+            self.sealed = len(self.block.sources)
+            self.position = after
 
     def _distinct_from(self) -> bool:
         """Whether the current ``FROM`` is part of ``IS [NOT] DISTINCT FROM``."""
@@ -712,15 +861,24 @@ class _BlockWalker:
             if _is_query(item):  # a derived table: its own block is checked on its own
                 self.block.sources.append(_Source(None, hole=False, alias=None, offset=item.open.start))
             else:  # a parenthesised join: its entries belong to this block
-                _BlockWalker(item.items, self.block, in_from=True).run()
+                _BlockWalker(item.items, self.block, in_from=True, open_end=self.open_end).run()
             self.position += 1
         elif _is_name(item):
             self._named_source(item)
+        elif self._is_variable(item):  # psql ``:name`` or ``string.Template`` ``$name``
+            self.position += 2
+            self._record(_offset(item), None)
         else:
             return False
         self.expect_source = False
         self._alias()
         return True
+
+    def _is_variable(self, item: Item) -> bool:
+        """``:name``, ``:"name"``, ``:'name'`` or ``$name`` where a table name belongs."""
+        following = self._peek(1)
+        sigil = _is_punct(item, ":") or _is_other(item, "$")
+        return sigil and isinstance(following, Token) and following.kind in {"word", "ident", "string"}
 
     def _named_source(self, first: Token) -> None:
         """Consume ``[schema.]name[ *]`` or a function call, and record the source."""
@@ -735,11 +893,20 @@ class _BlockWalker:
             return
         if _is_op(self._peek(), frozenset({"*"})):  # ``name *``: the table and its descendants
             self.position += 1
+        self._record(first.start, last)
+
+    def _record(self, offset: int, name: Token | None) -> None:
+        """Record a source named by ``name``; an interpolation or no name at all is a hole.
+
+        The target of ``DELETE FROM`` is recorded as a source that reads nothing.
+        """
         is_read = not self.write_target
         self.write_target = False
-        table = last.text if is_read and last.kind != "hole" else None
-        hole = is_read and last.kind == "hole"
-        self.block.sources.append(_Source(table, hole=hole, alias=None, offset=first.start))
+        if name is not None and name.kind != "hole":
+            table = name.text if is_read else None
+            self.block.sources.append(_Source(table, hole=False, alias=None, offset=offset))
+        else:
+            self.block.sources.append(_Source(None, hole=is_read, alias=None, offset=offset))
 
     def _alias(self) -> None:
         """Consume ``[AS] alias[(columns)]`` after a source."""
@@ -801,7 +968,13 @@ def _bounds(items: Sequence[Item]) -> set[tuple[str | None, str]]:
 
 
 def _bound(items: Sequence[Item]) -> tuple[str | None, str] | None:
-    """The column a single conjunct bounds from above, if it is one of the accepted shapes."""
+    """The column a single conjunct bounds from above, if it is one of the accepted shapes.
+
+    A conjunct with ``NOT`` or ``IS`` outside parentheses (``NOT x >= col``, ``col <= x
+    IS NOT TRUE``) is not a bound.
+    """
+    if any(word in {"not", "is"} for _, word in _top_words(items)):
+        return None
     length = _ref_length(items)
     after = _at(items, length)
     if length and (_is_op(after, _UPPER_BOUNDS) or _is_word(after, "between")):

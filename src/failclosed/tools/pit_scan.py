@@ -1,16 +1,20 @@
 """Fail the build when code reads a point-in-time table without bounding both time axes.
 
-Scans Python files and ``.sql`` files under the configured paths. In Python it checks
-string expressions that are SQL: plain, implicitly or explicitly concatenated (``+``),
-f-strings, ``.format`` and ``%`` templates, ``sep.join([...])`` of literals (directly or
-through a local name), and a ``sql = "..."`` followed directly by ``sql += "..."``
-statements. Interpolated parts become holes; a module-level string constant that is
-bound nowhere else in the module is substituted. What counts as SQL is decided by
-:func:`failclosed.tools.pit_sql.looks_like_sql`: a string that starts like a statement
-(``SELECT``, ``WITH name AS (``, ``UPDATE name SET`` and so on), like a fragment of one
-(``FROM``, ``JOIN``, or an interpolation followed later by ``FROM``, ``JOIN`` or
-``USING``), or that has ``SELECT`` before ``FROM``. Docstrings are skipped. A ``.sql``
-file is checked whole.
+Scans Python files and ``.sql`` files (suffixes in any case) under the configured paths.
+In Python it checks string expressions that are SQL: plain (``str``, or ``bytes`` that are
+UTF-8), implicitly or explicitly concatenated (``+``), f-strings, ``.format`` and ``%``
+templates, ``sep.join([...])`` of literals (directly or through a local name), and a
+``sql = "..."`` followed directly by ``sql += "..."`` statements. A conditional part
+(``"FROM a" if c else "FROM b"``) is read with each branch; other interpolated parts
+become holes, and the strings inside them are checked on their own. A module-level
+string constant that is bound nowhere else in the module is substituted. What counts as
+SQL is decided by :func:`failclosed.tools.pit_sql.looks_like_sql`: a string that starts
+like a statement (``SELECT``, ``WITH name AS (``, ``UPDATE name SET``, ``COPY name TO``,
+``DO $$`` and so on), like a fragment of one (``FROM``, ``JOIN``, or an interpolation
+followed later by ``FROM``, ``JOIN`` or ``USING``), or that has ``SELECT`` before
+``FROM``. Docstrings are skipped. Python is read as the interpreter reads it (a BOM or a
+coding declaration is honoured). A ``.sql`` file, UTF-8 with or without a BOM, is
+checked whole.
 
 Every query block that reads a configured table (see :mod:`failclosed.tools.pit_sql` for
 what that means) must bound both its time columns in a ``WHERE`` or ``ON`` condition.
@@ -21,17 +25,19 @@ to exempt a read that really must see every version, each with a reason:
   it is attached to;
 * ``# pit: exempt <reason>`` in a Python comment (it must start a ``#`` segment, so
   ``# noqa: S608 # pit: exempt <reason>`` works): every statement of every string that
-  has a line on that physical line.
+  has a line on that physical line. A pragma on a line with no SQL string is reported.
 
 Settings, in ``[tool.failclosed.pit]`` of ``pyproject.toml``:
 
 * ``tables`` (required): the point-in-time tables;
 * ``paths`` (required): files or directories to scan, relative to the repository;
 * ``exclude``: glob patterns (``fnmatch``, ``*`` also matches ``/``) against paths
-  relative to the repository. Below a configured path, ``.git``, ``.venv``,
-  ``site-packages``, ``node_modules``, ``__pycache__`` and any directory holding a
-  ``pyvenv.cfg`` are always skipped, and so are ``venv``, ``build`` and ``dist`` unless
-  they hold an ``__init__.py`` (a package of that name is scanned);
+  relative to the repository; a leading ``./`` and a trailing ``/`` are dropped, and a
+  pattern that matches a directory skips all of it. Below a configured path, ``.git``,
+  ``.venv``, ``site-packages``, ``node_modules``, ``__pycache__`` and any directory
+  holding a ``pyvenv.cfg`` are always skipped, and so are ``venv``, ``build`` and
+  ``dist`` unless they hold an ``__init__.py`` (a package of that name is scanned).
+  Symlinked directories are followed, each real directory once;
 * ``event_column`` and ``knowledge_column``: the default time columns
   (``event_time``, ``knowledge_time``);
 * ``[tool.failclosed.pit.columns]``: per-table overrides, ``table = [event, knowledge]``.
@@ -42,8 +48,9 @@ query assembled elsewhere, or by a query builder, is not seen. The runtime guard
 are the real check.
 
 Usage: ``failclosed-pit-check [--repo .] [PATH ...]``.
-Exit codes: 0 clean, 1 violations, 2 configuration error (including a file that cannot
-be read or parsed or is too deeply nested to check, and nothing at all to scan).
+Exit codes: 0 clean, 1 violations, 2 configuration error (including a directory that
+cannot be listed, a file that cannot be read or parsed or is too deeply nested to check,
+and nothing at all to scan).
 """
 
 from __future__ import annotations
@@ -52,6 +59,8 @@ import argparse
 import ast
 import fnmatch
 import io
+import itertools
+import math
 import os
 import re
 import sys
@@ -67,11 +76,14 @@ from failclosed.tools.pit_sql import Columns, Rules, check_sql, looks_like_sql, 
 _ALWAYS_SKIPPED = frozenset({".git", ".venv", "site-packages", "node_modules", "__pycache__"})
 # Build output and environments, unless the directory is a package of that name.
 _SKIPPED_UNLESS_PACKAGE = frozenset({"venv", "build", "dist"})
-_SUFFIXES = frozenset({".py", ".sql"})
+_SUFFIXES = frozenset({".py", ".sql"})  # compared case-insensitively
 _KEYS = frozenset({"tables", "paths", "exclude", "event_column", "knowledge_column", "columns"})
 _IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_$]*")
 _SCOPES = (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
 _HOLE = "{}"
+# Combinations of conditional parts (``a if c else b``) checked for one string; past
+# this, a conditional part becomes a hole and its branches are checked on their own.
+_MAX_VARIANTS = 16
 
 
 class ConfigError(Exception):
@@ -128,14 +140,26 @@ class Config:
 class PyString:
     """A string expression from Python source, folded to its text.
 
-    ``exact_lines`` is set when the text's newlines are the source's line breaks, so an
-    offset into the text maps to a source line.
+    ``texts`` holds one text per combination of its conditional parts (``"FROM a" if c
+    else "FROM b"``); most strings have one. ``exact_lines`` is set when the text's
+    newlines are the source's line breaks, so an offset into the text maps to a source
+    line. ``open_end`` is cleared for a module constant that every use folds into a
+    longer string: a ``FROM`` at its end is completed, and checked, there.
     """
 
     line: int
     end_line: int
-    text: str
+    texts: tuple[str, ...]
     exact_lines: bool = False
+    open_end: bool = True
+
+
+@dataclass(frozen=True)
+class _Text:
+    """A folded string expression: its texts, and the parts that became holes."""
+
+    texts: tuple[str, ...]
+    holes: tuple[ast.AST, ...] = ()
 
 
 def _identifier(value: object, key: str) -> str:
@@ -175,6 +199,17 @@ def _column_overrides(raw: object, tables: Sequence[str]) -> dict[str, tuple[str
     return overrides
 
 
+def _exclude_patterns(section: Mapping[str, object]) -> tuple[str, ...]:
+    """Validate ``exclude``; a leading ``./`` and a trailing ``/`` are dropped."""
+    patterns = []
+    for raw in _string_list(section, "exclude", required=False):
+        pattern = raw.removeprefix("./").rstrip("/")
+        if not pattern or pattern.startswith("/"):
+            raise ConfigError(f"[tool.failclosed.pit] exclude pattern {raw!r} is not repository-relative")
+        patterns.append(pattern)
+    return tuple(patterns)
+
+
 def load_config(repo: Path) -> Config:
     """Read ``[tool.failclosed.pit]`` from the repo's pyproject.
 
@@ -208,7 +243,7 @@ def load_config(repo: Path) -> Config:
     return Config(
         tables=tables,
         paths=_string_list(section, "paths", required=True),
-        exclude=_string_list(section, "exclude", required=False),
+        exclude=_exclude_patterns(section),
         event_column=event,
         knowledge_column=knowledge,
         columns=_column_overrides(section.get("columns", {}), tables),
@@ -219,8 +254,15 @@ class _Folder:
     """Turns Python string expressions into SQL text, with holes for what is not literal."""
 
     def __init__(self, tree: ast.Module) -> None:
-        self.constants = _module_constants(tree)
-        self.replaced: dict[ast.AST, PyString] = {}
+        self.constants, self.constant_nodes = _module_constants(tree)
+        self.loads: Counter[str] = Counter(
+            node.id
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) and node.id in self.constants
+        )
+        self.substituted: set[ast.Name] = set()
+        self.folded: dict[ast.AST, _Text | None] = {}
+        self.replaced: dict[ast.AST, tuple[PyString, tuple[ast.AST, ...]]] = {}
         self.consumed: set[ast.AST] = set()
         self.skipped: set[ast.AST] = set(_docstrings(tree))
         for statements in _statement_lists(tree):
@@ -229,44 +271,85 @@ class _Folder:
             if isinstance(scope, _SCOPES):
                 self._joined_lists(scope)
 
-    def fold(self, node: ast.AST) -> str | None:
-        """The text of a string expression, or None if ``node`` is not one.
+    def fold(self, node: ast.AST) -> _Text | None:
+        """The texts of a string expression, or None if ``node`` is not one.
 
         Args:
             node: An expression.
 
         Returns:
-            The text, with ``{}`` for each interpolated part.
+            The texts, with ``{}`` for each interpolated part, and the parts that became
+            holes (their own strings are checked separately).
         """
+        if node not in self.folded:
+            self.folded[node] = self._fold(node)
+        return self.folded[node]
+
+    def _fold(self, node: ast.AST) -> _Text | None:
+        """:meth:`fold`, without the memo (a nested expression is asked about more than once)."""
         if isinstance(node, ast.Constant):
-            return node.value if isinstance(node.value, str) else None
+            text = _constant_text(node.value)
+            return None if text is None else _Text((text,))
         if isinstance(node, ast.JoinedStr):
-            return "".join(self._piece(value) for value in node.values)
+            return self._concat(node.values)
         if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
-            leaves = _sum_leaves(node)
+            leaves, adds = _sum_chain(node)
             if any(self.fold(leaf) is not None or self._constant(leaf) is not None for leaf in leaves):
-                return "".join(self._piece(leaf) for leaf in leaves)
+                return self._concat(leaves)
+            # No part of the chain is text, so no shorter chain inside it is either.
+            self.folded.update(dict.fromkeys(adds))
             return None
         if isinstance(node, ast.Call) and (parts := _literal_join(node)) is not None:
             separator, elements = parts
-            return separator.join(self._piece(element) for element in elements)
+            return self._concat(elements, separator)
         return None
+
+    def composed(self) -> set[str]:
+        """Module constants whose every use was folded into a longer string.
+
+        Returns:
+            Their names; complete only once every string of the module has been folded.
+        """
+        uses = Counter(node.id for node in self.substituted)
+        return {name for name, count in self.loads.items() if uses[name] == count}
 
     def _constant(self, node: ast.AST) -> str | None:
         """The value of a module-level string constant named by ``node``."""
         return self.constants.get(node.id) if isinstance(node, ast.Name) else None
 
-    def _piece(self, node: ast.AST) -> str:
-        """One part of a string expression: its text, a constant's value, or a hole."""
+    def _piece(self, node: ast.AST) -> _Text:
+        """One part of a string expression: its texts, a constant's value, or a hole.
+
+        A conditional expression gives the texts of both branches.
+        """
         if isinstance(node, ast.FormattedValue):
-            if node.conversion != -1 or node.format_spec is not None:
-                return _HOLE
+            if node.conversion != -1 or node.format_spec is not None or _is_bytes(node.value):
+                return _Text((_HOLE,), (node,))
             node = node.value
         constant = self._constant(node)
-        if constant is not None:
-            return constant
+        if constant is not None and isinstance(node, ast.Name):
+            self.substituted.add(node)
+            return _Text((constant,))
         folded = self.fold(node)
-        return _HOLE if folded is None else folded
+        if folded is not None:
+            return folded
+        if isinstance(node, ast.IfExp):
+            body, orelse = self._piece(node.body), self._piece(node.orelse)
+            texts = tuple(dict.fromkeys(body.texts + orelse.texts))
+            if len(texts) <= _MAX_VARIANTS:
+                return _Text(texts, (node.test, *body.holes, *orelse.holes))
+        return _Text((_HOLE,), (node,))
+
+    def _concat(self, nodes: Sequence[ast.AST], separator: str = "") -> _Text:
+        """The texts of ``nodes`` joined, one per combination of their conditional parts."""
+        pieces = [self._piece(node) for node in nodes]
+        if math.prod(len(piece.texts) for piece in pieces) > _MAX_VARIANTS:
+            pieces = [
+                piece if len(piece.texts) == 1 else _Text((_HOLE,), (node,))
+                for node, piece in zip(nodes, pieces, strict=True)
+            ]
+        texts = (separator.join(parts) for parts in itertools.product(*(piece.texts for piece in pieces)))
+        return _Text(tuple(dict.fromkeys(texts)), tuple(hole for piece in pieces for hole in piece.holes))
 
     def _chains(self, statements: Sequence[ast.stmt]) -> None:
         """Fold ``name = "..."`` with the ``name += "..."`` statements directly after it."""
@@ -276,13 +359,12 @@ class _Folder:
             end = index + 1
             while target and end < len(statements) and _appends_to(statements[end], target):
                 end += 1
-            if value is not None and end > index + 1 and (head := self.fold(value)) is not None:
-                tail = [statements[k] for k in range(index + 1, end)]
-                parts = [self._piece(s.value) for s in tail if isinstance(s, ast.AugAssign)]
-                self.replaced[value] = PyString(
-                    value.lineno, tail[-1].end_lineno or value.lineno, head + "".join(parts)
-                )
-                self.consumed.update(s.value for s in tail if isinstance(s, ast.AugAssign))
+            if value is not None and end > index + 1 and self.fold(value) is not None:
+                tail = [s for s in statements[index + 1 : end] if isinstance(s, ast.AugAssign)]
+                text = self._concat([value, *(s.value for s in tail)])
+                string = PyString(value.lineno, tail[-1].end_lineno or value.lineno, text.texts)
+                self.replaced[value] = (string, text.holes)
+                self.consumed.update(tail)
             index = max(end, index + 1)
 
     def _joined_lists(self, scope: ast.AST) -> None:
@@ -301,15 +383,44 @@ class _Folder:
         for separator, name in joins:
             listed = lists.get(name)
             if listed is not None and bindings[name] == 1 and listed not in self.replaced:
-                text = separator.join(self._piece(element) for element in listed.elts)
-                self.replaced[listed] = PyString(listed.lineno, listed.end_lineno or listed.lineno, text)
+                text = self._concat(listed.elts, separator)
+                string = PyString(listed.lineno, listed.end_lineno or listed.lineno, text.texts)
+                self.replaced[listed] = (string, text.holes)
 
 
-def _sum_leaves(node: ast.expr) -> list[ast.expr]:
-    """The operands of a chain of ``+``."""
-    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
-        return [*_sum_leaves(node.left), *_sum_leaves(node.right)]
-    return [node]
+def _constant_text(value: object) -> str | None:
+    """The text of a ``str`` constant, or of a ``bytes`` one that is UTF-8."""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, bytes):
+        try:
+            return value.decode("utf-8")
+        except UnicodeDecodeError:
+            return None
+    return None
+
+
+def _is_bytes(node: ast.AST) -> bool:
+    """A ``bytes`` literal (which an f-string renders as ``b'...'``, not as its text)."""
+    return isinstance(node, ast.Constant) and isinstance(node.value, bytes)
+
+
+def _sum_chain(node: ast.expr) -> tuple[list[ast.expr], list[ast.BinOp]]:
+    """The operands of a chain of ``+``, left to right, and the ``+`` nodes of the chain.
+
+    Iterative, so a chain of thousands of operands does not exhaust the stack.
+    """
+    leaves: list[ast.expr] = []
+    adds: list[ast.BinOp] = []
+    stack = [node]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, ast.BinOp) and isinstance(current.op, ast.Add):
+            adds.append(current)
+            stack.extend((current.right, current.left))
+        else:
+            leaves.append(current)
+    return leaves, adds
 
 
 def _literal_join(node: ast.Call) -> tuple[str, list[ast.expr]] | None:
@@ -372,12 +483,16 @@ def _scope_nodes(scope: ast.AST) -> Iterator[ast.AST]:
             stack.extend(ast.iter_child_nodes(node))
 
 
-def _module_constants(tree: ast.Module) -> dict[str, str]:
-    """Module-level ``NAME = "text"`` whose name is bound nowhere else in the module."""
+def _module_constants(tree: ast.Module) -> tuple[dict[str, str], dict[ast.AST, str]]:
+    """Module-level ``NAME = "text"`` whose name is bound nowhere else in the module.
+
+    Returns the values by name, and the names by value node.
+    """
     bindings: Counter[str] = Counter()
     for node in ast.walk(tree):
         bindings.update(_bound_names(node))
     constants: dict[str, str] = {}
+    nodes: dict[ast.AST, str] = {}
     for statement in tree.body:
         target, value = _assignment(statement)
         if (
@@ -387,7 +502,8 @@ def _module_constants(tree: ast.Module) -> dict[str, str]:
             and isinstance(value.value, str)
         ):
             constants[target] = value.value
-    return constants
+            nodes[value] = target
+    return constants, nodes
 
 
 def _bound_names(node: ast.AST) -> list[str]:
@@ -419,6 +535,9 @@ def _docstrings(tree: ast.Module) -> Iterator[ast.AST]:
 def sql_literals(tree: ast.Module) -> Iterator[PyString]:
     """Yield each outermost string expression, folded; docstrings are skipped.
 
+    The parts of a folded expression that became holes (a call's arguments, say) are
+    searched for strings of their own, which are yielded separately.
+
     Args:
         tree: Parsed module.
 
@@ -426,60 +545,87 @@ def sql_literals(tree: ast.Module) -> Iterator[PyString]:
         The folded strings, in source order.
     """
     folder = _Folder(tree)
+    found: list[tuple[ast.AST, PyString]] = []
     stack: list[ast.AST] = [tree]
+    visited: set[ast.AST] = set()  # each node once, however it is reached
     while stack:
         node = stack.pop()
-        if node in folder.consumed or node in folder.skipped:
+        if node in visited or node in folder.consumed or node in folder.skipped:
             continue
+        visited.add(node)
+        holes: tuple[ast.AST, ...] = ()
         if (replaced := folder.replaced.get(node)) is not None:
-            yield replaced
-            continue
-        if isinstance(node, ast.expr) and (text := folder.fold(node)) is not None:
+            string, holes = replaced
+            found.append((node, string))
+        elif isinstance(node, ast.expr) and (text := folder.fold(node)) is not None:
             end = node.end_lineno or node.lineno
-            exact = isinstance(node, ast.Constant) and text.count("\n") == end - node.lineno
-            yield PyString(node.lineno, end, text, exact_lines=exact)
-            continue
-        stack.extend(reversed(list(ast.iter_child_nodes(node))))
+            exact = isinstance(node, ast.Constant) and text.texts[0].count("\n") == end - node.lineno
+            found.append((node, PyString(node.lineno, end, text.texts, exact_lines=exact)))
+            holes = text.holes
+        else:
+            holes = tuple(ast.iter_child_nodes(node))
+        stack.extend(reversed(holes))
+    composed = folder.composed()
+    for node, string in found:
+        if folder.constant_nodes.get(node) in composed:
+            yield PyString(string.line, string.end_line, string.texts, string.exact_lines, open_end=False)
+        else:
+            yield string
 
 
-def _pragmas(path: Path, source: str) -> tuple[dict[int, str], list[Finding]]:
+def _pragmas(path: Path, source: bytes) -> tuple[dict[int, str], list[Finding]]:
     """``# pit: exempt <reason>`` comments by line, and findings for those without a reason."""
     exempt: dict[int, str] = {}
     findings: list[Finding] = []
     try:
-        for token in tokenize.generate_tokens(io.StringIO(source).readline):
+        for token in tokenize.tokenize(io.BytesIO(source).readline):
             if token.type != tokenize.COMMENT or (reason := pragma_reason(token.string)) is None:
                 continue
             if reason:
                 exempt[token.start[0]] = reason
             else:
                 findings.append(Finding(path, token.start[0], "pit: exempt needs a reason"))
-    except (tokenize.TokenError, SyntaxError) as exc:
+    except (tokenize.TokenError, SyntaxError, ValueError) as exc:
         raise ConfigError(f"cannot tokenize {path}: {exc}") from exc
     return exempt, findings
 
 
-def _scan_python(path: Path, source: str, rules: Rules) -> list[Finding]:
-    """Check the SQL strings of one Python module."""
+def _scan_python(path: Path, source: bytes, rules: Rules) -> list[Finding]:
+    """Check the SQL strings of one Python module (bytes, so a BOM or coding cookie is honoured)."""
     try:
         tree = ast.parse(source, filename=str(path))
-    except SyntaxError as exc:
+    except (SyntaxError, ValueError) as exc:
         raise ConfigError(f"cannot parse {path}: {exc}") from exc
     exempt, findings = _pragmas(path, source)
+    used: set[int] = set()
     for string in sql_literals(tree):
-        if any(line in exempt for line in range(string.line, string.end_line + 1)):
+        texts = [text for text in string.texts if looks_like_sql(text)]
+        if not texts:
             continue
-        if not looks_like_sql(string.text):
+        pragmas = [line for line in range(string.line, string.end_line + 1) if line in exempt]
+        if pragmas:
+            used.update(pragmas)
             continue
-        for issue in check_sql(string.text, rules):
-            line = string.line + (string.text.count("\n", 0, issue.offset) if string.exact_lines else 0)
-            findings.append(Finding(path, line, issue.message))
+        found: dict[tuple[int, str], None] = {}
+        for text in texts:
+            for issue in check_sql(text, rules, open_end=string.open_end):
+                line = string.line + (text.count("\n", 0, issue.offset) if string.exact_lines else 0)
+                found[line, issue.message] = None
+        findings.extend(Finding(path, line, message) for line, message in found)
+    findings.extend(
+        Finding(path, line, "pit: exempt applies to no SQL string") for line in exempt.keys() - used
+    )
     return findings
 
 
 def _scan_sql(path: Path, text: str, rules: Rules) -> list[Finding]:
     """Check a whole ``.sql`` file."""
     return [Finding(path, text.count("\n", 0, i.offset) + 1, i.message) for i in check_sql(text, rules)]
+
+
+def _is_sql(path: Path) -> bool:
+    """Whether a file is checked as SQL rather than Python."""
+    return path.suffix.lower() == ".sql"
 
 
 def scan_file(path: Path, config: Config) -> list[Finding]:
@@ -497,12 +643,15 @@ def scan_file(path: Path, config: Config) -> list[Finding]:
             nested (a scan that skipped it would pass).
     """
     try:
-        text = path.read_text(encoding="utf-8")
+        data = path.read_bytes()
+        text = data.decode("utf-8-sig") if _is_sql(path) else ""
     except (OSError, UnicodeDecodeError) as exc:
         raise ConfigError(f"cannot read {path}: {exc}") from exc
-    scan = _scan_sql if path.suffix == ".sql" else _scan_python
     try:
-        findings = scan(path, text, config.rules())
+        if _is_sql(path):
+            findings = _scan_sql(path, text, config.rules())
+        else:
+            findings = _scan_python(path, data, config.rules())
     except RecursionError as exc:
         raise ConfigError(f"{path} is too deeply nested to check") from exc
     return sorted(findings, key=lambda f: f.line)
@@ -518,25 +667,53 @@ def _relative(path: Path, repo: Path) -> str:
     return (path.relative_to(repo) if path.is_relative_to(repo) else path).as_posix()
 
 
+def _exists(path: Path) -> bool:
+    """Whether ``path`` exists; a directory that cannot be searched is a configuration error."""
+    try:
+        return path.exists()
+    except OSError as exc:
+        raise ConfigError(f"cannot read {path.parent}: {exc.strerror or exc}") from exc
+
+
 def _pruned(directory: Path) -> bool:
     """Whether a directory below a configured path is never scanned."""
-    if directory.name in _ALWAYS_SKIPPED or (directory / "pyvenv.cfg").exists():
+    if directory.name in _ALWAYS_SKIPPED or _exists(directory / "pyvenv.cfg"):
         return True
-    return directory.name in _SKIPPED_UNLESS_PACKAGE and not (directory / "__init__.py").exists()
+    return directory.name in _SKIPPED_UNLESS_PACKAGE and not _exists(directory / "__init__.py")
 
 
-def _walk(root: Path, repo: Path, exclude: Sequence[str]) -> Iterator[Path]:
-    """Files to scan below a configured directory."""
-    for directory, subdirectories, files in os.walk(root):
+def _unlistable(error: OSError) -> None:
+    """``os.walk`` error handler: a directory that cannot be listed stops the scan."""
+    raise ConfigError(f"cannot list {error.filename}: {error.strerror or error}")
+
+
+def _has_suffix(path: Path) -> bool:
+    """A ``.py`` or ``.sql`` file name, in any case."""
+    return path.suffix.lower() in _SUFFIXES
+
+
+def _walk(root: Path, repo: Path, exclude: Sequence[str], seen: set[Path]) -> Iterator[Path]:
+    """Files to scan below a configured directory.
+
+    Symlinked directories are followed; ``seen`` holds the real paths already walked, so
+    a link loop or a second link to the same directory is walked once.
+    """
+    seen.add(root.resolve())
+    for directory, subdirectories, files in os.walk(root, onerror=_unlistable, followlinks=True):
         here = Path(directory)
-        subdirectories[:] = sorted(
-            name
-            for name in subdirectories
-            if not _pruned(here / name) and not _excluded(_relative(here / name, repo), exclude)
-        )
+        kept = []
+        for name in sorted(subdirectories):
+            child = here / name
+            if _pruned(child) or _excluded(_relative(child, repo), exclude):
+                continue
+            real = child.resolve()
+            if real not in seen:
+                seen.add(real)
+                kept.append(name)
+        subdirectories[:] = kept
         for name in files:
             candidate = here / name
-            if candidate.suffix in _SUFFIXES and not _excluded(_relative(candidate, repo), exclude):
+            if _has_suffix(candidate) and not _excluded(_relative(candidate, repo), exclude):
                 yield candidate
 
 
@@ -557,13 +734,16 @@ def source_files(repo: Path, paths: Sequence[str], exclude: Sequence[str] = ()) 
     """
     repo = repo.resolve()
     files: set[Path] = set()
+    seen: set[Path] = set()
     for entry in paths:
         target = (repo / entry).resolve()
-        if not target.exists():
+        if not _exists(target):
             raise ConfigError(f"configured path does not exist: {entry}")
+        if target.is_dir() and _excluded(_relative(target, repo), exclude):
+            continue
         if target.is_dir():
-            files.update(_walk(target, repo, exclude))
-        elif target.suffix not in _SUFFIXES:
+            files.update(_walk(target, repo, exclude, seen))
+        elif not _has_suffix(target):
             raise ConfigError(f"configured file is neither .py nor .sql: {entry}")
         elif not _excluded(_relative(target, repo), exclude):
             files.add(target)

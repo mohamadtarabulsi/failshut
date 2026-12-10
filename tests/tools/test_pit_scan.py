@@ -7,7 +7,7 @@ output, so each one pins behaviour a user sees.
 from __future__ import annotations
 
 import textwrap
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 
 import pytest
@@ -352,6 +352,127 @@ BYPASSES = {
         'Q = "SELECT * FROM pit_observations -- see the pit: exempt docs"\n',
         f"src/reader.py:1: {NO_BOUNDS}",
     ),
+    # Strings inside the parts of a folded string that became holes.
+    "conditional FROM appended with +=": (
+        "def read(history):\n"
+        '    sql = "SELECT o.sid, o.value"\n'
+        '    sql += " FROM pit_observations o" if history else " FROM latest_prices o"\n'
+        '    sql += " WHERE o.sid = ANY($1)"\n'
+        "    return sql\n",
+        f"src/reader.py:2: {aliased('o')}",
+    ),
+    "conditional FROM in a + chain": (
+        "def read(history):\n"
+        '    return "SELECT o.* " + ("FROM pit_observations o" if history else "FROM latest o") + " LIMIT 1"'
+        "\n",
+        f"src/reader.py:2: {aliased('o')}",
+    ),
+    "conditional FROM in an f-string": (
+        "def read(history):\n"
+        "    return f\"SELECT o.* {'FROM pit_observations o' if history else 'FROM latest o'} LIMIT 1\"\n",
+        f"src/reader.py:2: {aliased('o')}",
+    ),
+    "conditional FROM in a joined list": (
+        "def read(history):\n"
+        '    return " ".join(["SELECT o.sid", "FROM pit_observations o" if history else "FROM latest o"])\n',
+        f"src/reader.py:2: {aliased('o')}",
+    ),
+    "subquery passed to a helper in an f-string": (
+        'def in_list(subquery):\n    return f"IN ({subquery})"\n\n\n'
+        "Q = f\"SELECT * FROM symbols s WHERE s.id {in_list('SELECT sid FROM pit_observations')}\"\n",
+        f"src/reader.py:5: {NO_BOUNDS}",
+    ),
+    "bytes query": ('Q = b"SELECT * FROM pit_observations"\n', f"src/reader.py:1: {NO_BOUNDS}"),
+    "DO block in a migration": (
+        'def upgrade(op):\n    op.execute("DO $$ BEGIN PERFORM 1 FROM pit_observations; END $$")\n',
+        f"src/reader.py:2: {NO_BOUNDS}",
+    ),
+    "a cursor over TABLE": (
+        'Q = "DECLARE every_version NO SCROLL CURSOR WITH HOLD FOR TABLE pit_observations"\n',
+        f"src/reader.py:1: {NO_BOUNDS}",
+    ),
+    "a keyword written against an interpolation": (
+        'def read(columns):\n    return "SELECT " + columns + "FROM pit_observations"\n',
+        f"src/reader.py:2: {NO_BOUNDS}",
+    ),
+    # Data-modifying statements in a CTE.
+    "INSERT ... SELECT in a CTE": (
+        'Q = "WITH moved AS (INSERT INTO snap SELECT sid FROM pit_observations RETURNING sid) '
+        'SELECT count(*) FROM moved"\n',
+        f"src/reader.py:1: {NO_BOUNDS}",
+    ),
+    "UPDATE ... FROM in a CTE": (
+        'Q = "WITH u AS (UPDATE snap s SET v = o.value FROM pit_observations o WHERE o.sid = s.sid '
+        'RETURNING s.*) SELECT * FROM u"\n',
+        f"src/reader.py:1: {aliased('o')}",
+    ),
+    "DELETE ... USING in a CTE": (
+        'Q = "WITH d AS (DELETE FROM snap s USING pit_observations o WHERE o.sid = s.sid '
+        'RETURNING s.*) SELECT * FROM d"\n',
+        f"src/reader.py:1: {aliased('o')}",
+    ),
+    "MERGE ... USING in a CTE": (
+        'Q = "WITH m AS (MERGE INTO snap t USING pit_observations o ON t.sid = o.sid '
+        'WHEN MATCHED THEN UPDATE SET v = o.value RETURNING t.*) SELECT * FROM m"\n',
+        f"src/reader.py:1: {aliased('o')}",
+    ),
+    # A later statement's WHERE, with no ; between, does not bound an earlier read.
+    "ON CONFLICT DO UPDATE ... WHERE": (
+        'Q = "INSERT INTO latest SELECT * FROM pit_observations ON CONFLICT (sid) DO UPDATE '
+        "SET value = excluded.value WHERE event_time < excluded.event_time "
+        'AND knowledge_time < excluded.knowledge_time"\n',
+        f"src/reader.py:1: {NO_BOUNDS}",
+    ),
+    "SELECT after an UPDATE ... WHERE": (
+        {
+            "src/q.sql": "-- name: archive-old!\nUPDATE snapshot SET archived = true WHERE "
+            "event_time < :cutoff AND knowledge_time < :cutoff\n\n"
+            "-- name: all\nSELECT * FROM pit_observations\n",
+            "src/reader.py": "X = 1\n",
+        },
+        f"src/q.sql:5: {NO_BOUNDS}",
+    ),
+    # Reads without FROM.
+    "COPY ... TO": (
+        "def export(cur):\n"
+        '    return cur.copy("COPY pit_observations (sid, value) TO STDOUT WITH (FORMAT csv)")\n',
+        f"src/reader.py:2: {NO_BOUNDS}",
+    ),
+    "CREATE TABLE ... AS TABLE": (
+        'Q = "CREATE TABLE snap AS TABLE pit_observations"\n',
+        f"src/reader.py:1: {NO_BOUNDS}",
+    ),
+    "INSERT INTO ... TABLE": (
+        'Q = "INSERT INTO public.snap TABLE pit_observations"\n',
+        f"src/reader.py:1: {NO_BOUNDS}",
+    ),
+    "TABLE after a CTE": (
+        'Q = "WITH x AS (SELECT 1) TABLE pit_observations"\n',
+        f"src/reader.py:1: {NO_BOUNDS}",
+    ),
+    # FROM with the table name supplied by other code.
+    "psycopg composition": (
+        "def read(cur, sql):\n"
+        '    cur.execute(sql.SQL("SELECT * FROM ") + sql.Identifier("pit_observations"))\n',
+        "src/reader.py:2: reads an interpolated table without event_time <= asof and knowledge_time <= asof",
+    ),
+    "string.Template name": (
+        'Q = "SELECT * FROM $table WHERE event_time <= $$1"\n',
+        "src/reader.py:1: reads an interpolated table without knowledge_time <= asof",
+    ),
+    "psql variable": (
+        {"src/q.sql": "SELECT * FROM :tbl WHERE event_time <= now();\n", "src/reader.py": "X = 1\n"},
+        "src/q.sql:1: reads an interpolated table without knowledge_time <= asof",
+    ),
+    # Negated comparisons are not bounds.
+    "NOT before a reversed comparison": (
+        'Q = "SELECT * FROM pit_observations WHERE event_time <= $1 AND NOT $1 >= knowledge_time"\n',
+        f"src/reader.py:1: {NO_KNOWLEDGE}",
+    ),
+    "IS NOT TRUE after a comparison": (
+        'Q = "SELECT * FROM pit_observations WHERE event_time <= $1 AND knowledge_time <= $1 IS NOT TRUE"\n',
+        f"src/reader.py:1: {NO_KNOWLEDGE}",
+    ),
 }
 
 
@@ -414,6 +535,47 @@ CORRECT = {
     ),
     "a marker at the start of the text": (
         'Q = """-- pit: exempt audit counts every version\nSELECT count(*) FROM pit_observations"""\n'
+    ),
+    "a conditional FROM with the bounds after it": (
+        "def read(history):\n"
+        '    sql = "SELECT o.sid"\n'
+        '    sql += " FROM pit_observations o" if history else " FROM latest o"\n'
+        '    sql += " WHERE o.event_time <= $1 AND o.knowledge_time <= $1"\n'
+        "    return sql\n"
+    ),
+    "pyformat and qmark placeholders written without a space": (
+        "def read(cur, asof):\n"
+        '    cur.execute("SELECT * FROM pit_observations WHERE event_time<=%s AND knowledge_time<=%s")\n'
+        '    cur.execute("SELECT * FROM pit_observations WHERE event_time<=%(a)s"\n'
+        '                " AND knowledge_time<=%(a)s")\n'
+        '    cur.execute("SELECT * FROM pit_observations WHERE event_time<=? AND knowledge_time<=?")\n'
+    ),
+    "a module constant that ends in FROM, completed where it is used": (
+        'HEAD = "SELECT value FROM "\n'
+        f'Q = HEAD + "pit_observations WHERE {BOTH}"\n'
+        'R = f"{HEAD}pit_observations o WHERE o.event_time <= $1 AND o.knowledge_time <= $1"\n'
+    ),
+    "prose that ends in from": (
+        "def fail(key):\n"
+        '    raise KeyError(f"{key!r} is missing and there is no ledger to rebuild it from")\n\n\n'
+        'FIELDS = {"from": "ACCT-DEMO-0001", "join": " ".join}\n'
+    ),
+    "COPY into a table, and DDL that names the table": (
+        'Q = "COPY pit_observations FROM STDIN WITH (FORMAT csv)"\n'
+        'T = "CREATE TABLE pit_observations (sid text, value numeric)"\n'
+        'A = "ALTER TABLE pit_observations ADD COLUMN note text"\n'
+        'C = "CREATE INDEX pit_idx ON pit_observations (sid)"\n'
+    ),
+    "FOR UPDATE with a trailing marker": (
+        'Q = """SELECT * FROM pit_observations FOR UPDATE; -- pit: exempt locks every version"""\n'
+    ),
+    "an upsert with a trailing marker": (
+        'Q = """INSERT INTO latest SELECT * FROM pit_observations\n'
+        'ON CONFLICT (sid) DO UPDATE SET value = excluded.value; -- pit: exempt copies every version"""\n'
+    ),
+    "a bounded data-modifying CTE": (
+        'Q = "WITH moved AS (INSERT INTO snap SELECT sid FROM pit_observations '
+        f'WHERE {BOTH} RETURNING sid) SELECT count(*) FROM moved"\n'
     ),
 }
 
@@ -761,6 +923,96 @@ def test_sql_files_are_scanned_with_the_same_rules(scan: Scan) -> None:
     )
 
 
+def test_statements_without_semicolons_are_checked_apart(scan: Scan) -> None:
+    # A PL/pgSQL loop body and the next query of a named-query file carry WHERE
+    # conditions of their own; they must not bound the read before them.
+    loop = """\
+    CREATE FUNCTION rebuild_snapshot(p_asof timestamptz) RETURNS void LANGUAGE plpgsql AS $$
+    DECLARE
+        r record;
+    BEGIN
+        FOR r IN SELECT sid, value FROM pit_observations o LOOP
+            UPDATE snapshot SET value = r.value
+             WHERE sid = r.sid AND event_time <= p_asof AND knowledge_time <= p_asof;
+        END LOOP;
+    END
+    $$;
+    """
+    named = f"""\
+    -- name: all-observations
+    SELECT * FROM pit_observations
+
+    -- name: archive-old!
+    UPDATE pit_observations SET archived = true WHERE event_time < :cutoff AND knowledge_time < :cutoff
+
+    -- name: bounded-update!
+    UPDATE snapshot SET value = p.value FROM pit_observations p
+     WHERE p.event_time <= $1 AND p.knowledge_time <= $1
+
+    -- name: one-version
+    SELECT * FROM pit_observations WHERE {BOTH}
+    """
+    files = {"src/loop.sql": loop, "src/named.sql": named, "src/reader.py": "X = 1\n"}
+    assert scan(files) == (1, [f"src/loop.sql:5: {aliased('o')}", f"src/named.sql:2: {NO_BOUNDS}"])
+
+
+def test_reads_without_from_in_sql_files(scan: Scan) -> None:
+    sql = """\
+    \\copy pit_observations TO 'observations.csv' CSV HEADER
+    COPY market.pit_observations TO STDOUT;
+    COPY pit_observations FROM STDIN;
+    CREATE MATERIALIZED VIEW everything AS TABLE pit_observations;
+    DECLARE every_version CURSOR FOR TABLE pit_observations;
+    CREATE TABLE pit_observations_copy (LIKE pit_observations);
+    OPEN every_version FOR TABLE pit_observations;
+    RETURN QUERY TABLE pit_observations;
+    CREATE PUBLICATION changes FOR TABLE pit_observations;
+    SELECT * INTO TEMP TABLE recent FROM pit_observations WHERE event_time <= $1 AND knowledge_time <= $1;
+    """
+    assert scan({"src/export.sql": sql, "src/reader.py": "X = 1\n"}) == (
+        1,
+        [f"src/export.sql:{line}: {NO_BOUNDS}" for line in (1, 2, 4, 5, 7, 8)],
+    )
+
+
+def test_words_that_only_look_like_a_statement_boundary(scan: Scan) -> None:
+    # PL/pgSQL accepts INTO between FROM and WHERE, and a column may be named loop.
+    sql = """\
+    SELECT * FROM pit_observations o INTO r WHERE o.event_time <= $1 AND o.knowledge_time <= $1;
+    SELECT o.loop, o.value - loop delta FROM pit_observations o
+     WHERE loop AND o.event_time <= $1 AND o.knowledge_time <= $1;
+    """
+    assert scan({"src/function.sql": sql, "src/reader.py": "X = 1\n"}) == (0, [])
+
+
+def test_encodings_python_accepts_are_read(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    (tmp_path / "pyproject.toml").write_text(CONFIG)
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "bom.py").write_bytes(b'\xef\xbb\xbfQ = "SELECT * FROM pit_observations"\n')
+    (tmp_path / "src" / "latin.py").write_bytes(
+        b'# -*- coding: latin-1 -*-\nQ = "SELECT * FROM pit_observations"  # caf\xe9\n'
+    )
+    (tmp_path / "src" / "bom.sql").write_bytes(b"\xef\xbb\xbfTABLE pit_observations;\n")
+    assert pit.main(["--repo", str(tmp_path)]) == 1
+    assert capsys.readouterr().out.splitlines() == [
+        f"src/bom.py:1: {NO_BOUNDS}",
+        f"src/bom.sql:1: {NO_BOUNDS}",
+        f"src/latin.py:2: {NO_BOUNDS}",
+    ]
+    (tmp_path / "src" / "latin.sql").write_bytes(b"SELECT 1; -- caf\xe9\n")
+    assert pit.main(["--repo", str(tmp_path)]) == 2
+
+
+def test_a_configured_path_that_does_not_exist_exits_2(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (tmp_path / "pyproject.toml").write_text(CONFIG.replace('["src"]', '["src", "gone.py"]'))
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "reader.py").write_text("X = 1\n")
+    assert pit.main(["--repo", str(tmp_path)]) == 2
+    assert "configured path does not exist: gone.py" in capsys.readouterr().err
+
+
 def test_configured_files_must_be_python_or_sql(scan: Scan) -> None:
     config = '[tool.failclosed.pit]\ntables = ["pit_observations"]\npaths = ["notes.txt"]\n'
     assert scan({"notes.txt": "x = 1\n"}, config) == (2, [])
@@ -773,5 +1025,128 @@ def test_nothing_to_scan_exits_2(scan: Scan) -> None:
 def test_too_deeply_nested_input_exits_2(scan: Scan) -> None:
     deep_sql = "SELECT " + "(" * 2000 + "1" + ")" * 2000 + " FROM pit_observations;\n"
     assert scan({"src/deep.sql": deep_sql, "src/reader.py": "X = 1\n"}) == (2, [])
-    long_sum = "Q = " + " + ".join(['"SELECT 1"'] * 5000) + "\n"
-    assert scan({"src/reader.py": long_sum}) == (2, [])
+    # Past what the Python parser itself can build.
+    too_long = "Q = " + " + ".join(['" "'] * 20_000) + "\n"
+    assert scan({"src/reader.py": too_long}) == (2, [])
+
+
+def _choice(variable: str, texts: Sequence[str]) -> str:
+    """Python for a conditional expression that picks one of ``texts`` by ``variable``."""
+    *first, last = texts
+    branches = "".join(f"{text!r} if {variable} == {n} else " for n, text in enumerate(first))
+    return f"({branches}{last!r})"
+
+
+ALIASED_BOUNDS = '" WHERE o.event_time <= $1 AND o.knowledge_time <= $1"'
+
+
+def test_conditional_parts_are_read_in_every_combination_up_to_a_cap(scan: Scan) -> None:
+    tables = [" FROM pit_observations o", *(f" FROM latest_{n} o" for n in range(1, pit._MAX_VARIANTS))]
+    within = f'def read(kind):\n    return "SELECT o.value" + {_choice("kind", tables)} + {ALIASED_BOUNDS}\n'
+    assert scan(within) == (0, [])
+    # One more branch than the cap: the branches are checked on their own.
+    beyond = _choice("kind", [*tables, " FROM latest o"])
+    past = f'def read(kind):\n    return "SELECT o.value" + {beyond} + {ALIASED_BOUNDS}\n'
+    assert scan(past) == (1, [f"src/reader.py:2: {aliased('o')}"])
+
+
+def test_past_the_cap_each_conditional_part_is_checked_on_its_own(scan: Scan) -> None:
+    columns = _choice("column", [f"o.value_{n}" for n in range(pit._MAX_VARIANTS)])
+    code = f"""
+    def read(kind, column):
+        return (
+            "SELECT o.sid, "
+            + {columns}
+            + (" FROM pit_observations o" if kind else " FROM latest o")
+            + {ALIASED_BOUNDS}
+        )
+    """
+    assert scan(code) == (1, [f"src/reader.py:6: {aliased('o')}"])
+    # The parts that are not conditional stay in the query, so a fixed FROM is bounded.
+    fixed = f"""
+    def read(first, second):
+        return (
+            "SELECT o.sid, "
+            + {columns.replace("column", "first")}
+            + ", "
+            + {_choice("second", ["o.a", "o.b"])}
+            + " FROM pit_observations o"
+            + {ALIASED_BOUNDS}
+        )
+    """
+    assert scan(fixed) == (0, [])
+
+
+def test_a_long_concatenation_is_checked(scan: Scan) -> None:
+    long_sum = "Q = " + " + ".join(['" "'] * 5000 + ['"SELECT * FROM pit_observations"']) + "\n"
+    assert scan({"src/reader.py": long_sum}) == (1, [f"src/reader.py:1: {NO_BOUNDS}"])
+
+
+# --------------------------------------------------------------------------- files and settings
+
+
+LEAK = 'Q = "SELECT * FROM pit_observations"\n'
+
+
+def test_symlinked_directories_are_followed_once(tmp_path: Path, scan: Scan) -> None:
+    (tmp_path / "shared").mkdir()
+    (tmp_path / "shared" / "q.sql").write_text("SELECT * FROM pit_observations;\n")
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "queries").symlink_to(tmp_path / "shared", target_is_directory=True)
+    (tmp_path / "src" / "again").symlink_to(tmp_path / "shared", target_is_directory=True)
+    (tmp_path / "src" / "loop").symlink_to(tmp_path / "src", target_is_directory=True)
+    assert scan({"src/reader.py": "X = 1\n"}) == (1, [f"src/again/q.sql:1: {NO_BOUNDS}"])
+
+
+def test_a_directory_that_cannot_be_read_exits_2(scan: Scan, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Root may read any directory, so the denial is injected where the scan asks the OS.
+    real_scandir, real_exists = pit.os.scandir, Path.exists
+
+    def scandir(path: str) -> object:
+        if Path(path).name == "listing":
+            raise PermissionError(13, "Permission denied", path)
+        return real_scandir(path)
+
+    def exists(path: Path, **kwargs: bool) -> bool:
+        if path.parent.name == "search":
+            raise PermissionError(13, "Permission denied", str(path))
+        return real_exists(path, **kwargs)
+
+    files = {"src/reader.py": "X = 1\n", "src/listing/q.py": LEAK, "src/search/q.py": LEAK}
+    monkeypatch.setattr(pit.os, "scandir", scandir)
+    assert scan({**files, "src/search/q.py": "X = 1\n"}) == (2, [])
+    monkeypatch.setattr(pit.os, "scandir", real_scandir)
+    monkeypatch.setattr(Path, "exists", exists)
+    assert scan(files) == (2, [])
+
+
+def test_suffixes_match_in_any_case(scan: Scan) -> None:
+    assert scan({"src/LEGACY.SQL": "SELECT * FROM pit_observations;\n", "src/reader.py": "X = 1\n"}) == (
+        1,
+        [f"src/LEGACY.SQL:1: {NO_BOUNDS}"],
+    )
+
+
+@pytest.mark.parametrize("pattern", ["src/legacy/", "./src/legacy", "src/legacy"])
+def test_an_exclude_pattern_may_name_a_directory(scan: Scan, pattern: str) -> None:
+    files = {"src/reader.py": "X = 1\n", "src/legacy/old.py": LEAK}
+    assert scan(files, CONFIG + f'exclude = ["{pattern}"]\n') == (0, [])
+
+
+def test_an_absolute_exclude_pattern_exits_2(scan: Scan) -> None:
+    assert scan({"src/reader.py": "X = 1\n"}, CONFIG + 'exclude = ["/src/legacy"]\n') == (2, [])
+
+
+def test_a_python_pragma_with_no_sql_string_is_reported(scan: Scan) -> None:
+    code = """
+    X = 1  # pit: exempt stale, the query moved away
+    MESSAGE = "no rows yet"  # pit: exempt not SQL
+    Q = "SELECT count(*) FROM pit_observations"  # pit: exempt audit counts every version
+    """
+    assert scan(code) == (
+        1,
+        [
+            "src/reader.py:2: pit: exempt applies to no SQL string",
+            "src/reader.py:3: pit: exempt applies to no SQL string",
+        ],
+    )

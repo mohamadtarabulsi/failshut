@@ -167,7 +167,7 @@ Each finding goes to standard output as `path:line: message`; a summary goes to 
 | --- | --- |
 | 0 | Clean. |
 | 1 | Findings: an unbounded read, or an exemption marker that has no reason or no statement to attach to. |
-| 2 | The scan could not run: the section is missing, a key is unknown or malformed, a configured path does not exist or is a file that is neither `.py` nor `.sql`, there is nothing at all to scan, or a file cannot be read, parsed or checked (for example, it is nested too deeply). Never treat 2 as a pass. |
+| 2 | The scan could not run: the section is missing, a key is unknown or malformed, a configured path does not exist or is a file that is neither `.py` nor `.sql`, there is nothing at all to scan, a directory cannot be listed, or a file cannot be read, parsed or checked (for example, it is nested too deeply). Never treat 2 as a pass. |
 
 ### Configure
 
@@ -189,39 +189,41 @@ prices_bt = ["valid_from", "recorded_at"]   # [event column, knowledge column]
 | --- | --- |
 | `tables` | Table names without a schema. A read matches on the last part of its name, so `public.prices_bt` and `"prices_bt"` are both `prices_bt`. Names are case-insensitive. |
 | `paths` | Files or directories, relative to the repository root. |
-| `exclude` | `fnmatch` globs against repository-relative paths; `*` also matches `/`. |
+| `exclude` | `fnmatch` globs against repository-relative paths; `*` also matches `/`. A pattern that matches a directory skips everything below it. A leading `./` and a trailing `/` are ignored, so `src/legacy/` and `src/legacy` are the same; an absolute pattern is refused. |
 | `event_column`, `knowledge_column` | The time columns every table in `tables` has unless `columns` says otherwise. They must differ. |
 | `columns` | Per-table pairs `[event column, knowledge column]`. Each table named here must be in `tables`. |
 
-Below a configured path, `.git`, `.venv`, `site-packages`, `node_modules`, `__pycache__` and any directory that holds a `pyvenv.cfg` are always skipped, and so are `venv`, `build` and `dist` unless they hold an `__init__.py` (a package with one of those names is scanned). Unknown keys are refused, so a typo fails the build instead of being ignored.
+Below a configured path, `.git`, `.venv`, `site-packages`, `node_modules`, `__pycache__` and any directory that holds a `pyvenv.cfg` are always skipped, and so are `venv`, `build` and `dist` unless they hold an `__init__.py` (a package with one of those names is scanned). Symlinked directories are followed, and each real directory is scanned once. Suffixes match in any case, so `LEGACY.SQL` is scanned. Python files are read the way Python reads them (a UTF-8 BOM or a coding declaration is honoured); `.sql` files must be UTF-8, with or without a BOM. Unknown keys are refused, so a typo fails the build instead of being ignored.
 
 ### What it checks
 
-A query block reads a table through `FROM`, `JOIN`, a comma in the `FROM` list, `FROM ONLY`, `USING` in `DELETE` or `MERGE`, or `TABLE name`. Every block that reads a configured table must bound both of that table's time columns with conditions joined by `AND` in its `WHERE` or `ON` clause. An `OR` at the top of a condition voids the bounds in it.
+A query block reads a table through `FROM`, `JOIN`, a comma in the `FROM` list, `FROM ONLY`, `USING` in `DELETE` or `MERGE`, `TABLE name` where a query can start (at the start of a statement, after `AS`, after an `INSERT INTO` target or a CTE list, in `DECLARE ... CURSOR FOR`, and in PL/pgSQL `FOR ... IN`, `OPEN ... FOR` and `RETURN QUERY`), or `COPY name TO` (psql's `\copy` too). Every block that reads a configured table must bound both of that table's time columns with conditions joined by `AND` in its `WHERE` or `ON` clause. An `OR` at the top of a condition voids the bounds in it.
 
-- Accepted bounds: `col <= x`, `col < x`, `x >= col`, `x > col` and `col BETWEEN a AND b`, also in parentheses.
+- Accepted bounds: `col <= x`, `col < x`, `x >= col`, `x > col` and `col BETWEEN a AND b`, also in parentheses. A conjunct with `NOT` or `IS` outside parentheses is not a bound (`NOT $1 >= col`, `col <= $1 IS NOT TRUE`).
 - When the table has an alias, the bound must use that alias. An unqualified column counts only when the block reads a single source and has no `JOIN`.
-- A `WHERE` bound counts for every table in the block. An `ON` bound counts only for the tables that condition filters: both sides of an inner join, the joined side of `LEFT JOIN`, the preceding side of `RIGHT JOIN`, neither side of `FULL JOIN`, and never the `USING` source of `MERGE`.
+- A `WHERE` bound counts for every table its statement read before it. An `ON` bound counts only for the tables that condition filters: both sides of an inner join, the joined side of `LEFT JOIN`, the preceding side of `RIGHT JOIN`, neither side of `FULL JOIN`, and never the `USING` source of `MERGE`. The `WHERE` of `ON CONFLICT ... DO UPDATE` filters the update, not the rows read.
 - A comparison in the `SELECT` list, inside `CASE`, or on an interpolated qualifier (`{alias}.knowledge_time`) is not a bound. `IS [NOT] DISTINCT FROM` is read as a comparison, not as a `FROM` clause.
+- Statements are told apart by `;`, and also without one: a `SELECT` after a `WHERE`, an `INSERT`, `UPDATE`, `DELETE` or `MERGE` after a `FROM` list or `WHERE` (except `DO UPDATE`, `THEN UPDATE` and `FOR UPDATE`), and the body after the `LOOP` of a PL/pgSQL loop header start a new statement. So a named-query file without semicolons and a `FOR r IN SELECT ... LOOP UPDATE ... WHERE ...` body are checked statement by statement. For the same reason `loop` is not read as a table alias.
 
 It catches:
 
 - a table name that is interpolated: `{...}`, `{{ ... }}` (templated SQL), `${...}`, `%s` and `%(name)s`, also when quoted (`"{table}"`, `"{schema}"."{table}"`) or written against other text (`pit_{kind}`, `{prefix}_observations`). It is treated as a point-in-time table, so it must be bounded with one of the configured column pairs. A module-level string constant that is bound nowhere else in its module is substituted, so `f"... FROM {TABLE} ..."` is checked against the real table. A constant that the module binds again (an assignment, a parameter, an import, a function or class, `except ... as` or a match capture of the same name) is treated as unknown;
+- a table name that other code supplies, which is treated the same way: a psql variable (`FROM :tbl`), a `string.Template` name (`FROM $table`), and a `FROM` or `JOIN` at the end of a string that starts with `SELECT`, `WITH` or a write word, such as `sql.SQL("SELECT * FROM ") + sql.Identifier(name)`. A module constant that ends in `FROM` and that every use folds into a longer string is checked in those strings instead;
 - quoted and schema-qualified names, `FROM ONLY` and comma joins;
 - a bound that is commented out: `--` and `/* */` comments, nested ones included, are removed first;
 - a bound on another table's alias, or one that appears only in the `SELECT` list;
 - a bound in the `ON` clause of an outer join that does not filter the table, as above;
-- an unbounded read in any part of a query: each `UNION`, `INTERSECT` or `EXCEPT` branch, each `;`-separated statement, each subquery, each CTE body and each dollar-quoted function body is checked on its own;
-- reads inside `INSERT ... SELECT`, `CREATE VIEW ... AS SELECT`, `CREATE TABLE ... AS SELECT`, `UPDATE ... FROM`, `DELETE ... USING` and `MERGE ... USING`.
+- an unbounded read in any part of a query: each `UNION`, `INTERSECT` or `EXCEPT` branch, each statement, each subquery, each CTE body (data-modifying ones such as `WITH moved AS (INSERT ... SELECT ...)` included) and each dollar-quoted function or `DO` body is checked on its own;
+- reads inside `INSERT ... SELECT`, `CREATE VIEW ... AS SELECT`, `CREATE TABLE ... AS SELECT` or `AS TABLE`, `UPDATE ... FROM`, `DELETE ... USING`, `MERGE ... USING` and `COPY ... TO`.
 
 In Python, a string is checked as SQL when, with comments removed, it:
 
-- starts with `SELECT`, `(`, `INSERT INTO`, `DELETE FROM`, `MERGE INTO` or `TABLE name`;
+- starts with `SELECT`, `(`, `INSERT INTO`, `DELETE FROM`, `MERGE INTO`, `TABLE name`, `COPY name [(columns)] TO`, `COPY (`, `DO` followed by a quoted or dollar-quoted body, or `DECLARE name [...] CURSOR [WITH HOLD] FOR`;
 - starts like a statement: `UPDATE name [AS alias] SET`, `CREATE [OR REPLACE] [TEMP | TEMPORARY | UNLOGGED | MATERIALIZED ...] VIEW | TABLE | FUNCTION | PROCEDURE | RULE | TRIGGER`, or `WITH [RECURSIVE] name [(columns)] AS (`;
 - is a fragment: starts with `FROM` or a `JOIN` (`LEFT JOIN`, `CROSS JOIN` and so on), or starts with an interpolation and contains `FROM`, `JOIN` or `USING`;
 - or has `SELECT` before `FROM` anywhere.
 
-Docstrings are skipped. Strings built in these ways are read as one string: implicit and `+` concatenation, f-strings, `.format` and `%` templates (each interpolated part becomes a placeholder), `"sep".join([...])` of a literal list (inline, or through a name bound once in the same function), and `sql = "..."` followed directly by `sql += "..."` statements. A fragment is checked on its own: if it names the table and leaves the bounds to another part of the query, it is flagged. Put the bounds in the fragment that names the table, or exempt it.
+Docstrings are skipped. `bytes` literals that are valid UTF-8 are read like strings. Strings built in these ways are read as one string: implicit and `+` concatenation, f-strings, `.format` and `%` templates (each interpolated part becomes a placeholder), `"sep".join([...])` of a literal list (inline, or through a name bound once in the same function), and `sql = "..."` followed directly by `sql += "..."` statements. A conditional part (`"FROM a" if c else "FROM b"`) is read with each of its branches in turn; when one string has many such parts, each branch is checked on its own instead. Any other part that is not literal (a call, a variable) becomes a placeholder, and the strings inside it, such as a helper's argument, are checked on their own. A fragment is checked on its own: if it names the table and leaves the bounds to another part of the query, it is flagged. Put the bounds in the fragment that names the table, or exempt it.
 
 ### Exemptions
 
@@ -233,7 +235,7 @@ SELECT count(*) FROM pit_observations;
 ```
 
 - In SQL, a comment that starts with `pit: exempt <reason>` (`--` or `/* ... */`). At the end of a line it attaches to the token before it; on a line of its own, to the token after it. Parentheses, `;` and set operators are passed over. It exempts the statement or subquery that token belongs to, with that statement's own subqueries. A marker with nothing to attach to (for example, after the last statement) is reported.
-- In Python, a comment that starts with `# pit: exempt <reason>`, or that segment after another one, as in `# noqa: S608 # pit: exempt <reason>`. It exempts every string that has a line on that physical line, and every statement in those strings. Text such as `# TODO remove pit: exempt` is not a pragma.
+- In Python, a comment that starts with `# pit: exempt <reason>`, or that segment after another one, as in `# noqa: S608 # pit: exempt <reason>`. It exempts every string that has a line on that physical line, and every statement in those strings. A pragma on a line with no SQL string is reported, so a stale one does not linger. Text such as `# TODO remove pit: exempt` is not a pragma.
 
 ### Limits
 
@@ -241,11 +243,11 @@ The scan is a lint, not a SQL parser, and it does not prove a query correct.
 
 - It sees SQL only inside one string expression or one `.sql` file. It does not check queries assembled across functions or modules, built by a query builder (SQLAlchemy Core or ORM, for example), run as dynamic SQL in `EXECUTE format(...)`, or written as single-quoted function bodies. A constant imported from another module is treated as unknown.
 - Text that is added only on some paths is read as if it were always there: a bound inside a template block such as `{% if %} ... {% endif %}` counts as a bound.
-- It does not recognise a bound placed outside the block that names the table, such as in the query that wraps a CTE or a derived table. Equality, `IN`, row comparisons, arithmetic on the column (`col - interval '1 day' <= x`) and a column inside a function call are not bounds either. Such reads are flagged and need a rewrite or an exemption.
+- It does not recognise a bound placed outside the block that names the table, such as in the query that wraps a CTE or a derived table. Equality, `IN`, row comparisons, arithmetic on the column (`col - interval '1 day' <= x`), a cast on the column (`col::date <= x`, which also widens the bound to the whole day) and a column inside a function call are not bounds either. Such reads are flagged and need a rewrite or an exemption.
 - It does not check that the bound value is the decision instant: `event_time <= now()` passes.
 - An interpolated name followed by parentheses (`FROM {fn}($1)`) is read as a function call, not as a table.
-- Prose that starts like SQL (`Select rows from pit_observations to continue`, `From pit_observations, ...`) and an f-string that starts with an interpolation and mentions `FROM` (`f"{n} rows from {table}"`) are checked as SQL. Exempt such a line, or reword it.
-- A file nested too deeply to check (about a thousand levels of parentheses, or a `+` chain of thousands of strings) exits 2; exclude it with `exclude`.
+- Prose that starts like SQL (`Select rows from pit_observations to continue`, `From pit_observations, ...`, or the mailbox line `b"From " + sender`, read as a table supplied by other code) and an f-string that starts with an interpolation and mentions `FROM` (`f"{n} rows from {table}"`) are checked as SQL. Prose that starts with `Select` and ends in `from` (`Select the account to transfer from`) reads as a query whose table is appended elsewhere. Exempt such a line, or reword it.
+- A file nested too deeply to check (about a thousand levels of parentheses in SQL, or Python that the interpreter itself cannot parse, such as a `+` chain of about ten thousand operands) exits 2; exclude it with `exclude`.
 
 The runtime guards (`require_asof`, `PitStore`) and tests that read restated data as of earlier instants are the real check. Keep both.
 
