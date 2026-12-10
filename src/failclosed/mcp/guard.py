@@ -2,6 +2,10 @@
 
 Order, cheapest refusal first:
 
+0. Only HTTP reaches the MCP app (websockets are closed). When the server is configured
+   as an OAuth protected resource, ``GET /.well-known/oauth-protected-resource`` serves
+   its RFC 9728 metadata without a token, and every ``401`` names that document in
+   ``WWW-Authenticate`` so MCP clients can find the authorization server.
 1. Verify the bearer token (headers only, no body read): failure is ``401``.
 2. ``MCP-Protocol-Version`` other than the pinned version is ``400``.
 3. Read the body up to the cap: a larger ``Content-Length`` or a longer stream is ``413``.
@@ -13,8 +17,10 @@ Order, cheapest refusal first:
 from __future__ import annotations
 
 import json
-from collections.abc import Awaitable, Callable, MutableMapping
+from collections.abc import Awaitable, Callable, MutableMapping, Sequence
+from dataclasses import dataclass
 from typing import Any
+from urllib.parse import urlsplit
 
 import structlog
 
@@ -24,12 +30,61 @@ logger = structlog.get_logger(__name__)
 
 PINNED_PROTOCOL_VERSION = "2025-06-18"
 CLAIMS_STATE_KEY = "failclosed.claims"
+WELL_KNOWN = "/.well-known/oauth-protected-resource"
 
 Scope = MutableMapping[str, Any]
 Message = MutableMapping[str, Any]
 Receive = Callable[[], Awaitable[Message]]
 Send = Callable[[Message], Awaitable[None]]
 ASGIApp = Callable[[Scope, Receive, Send], Awaitable[None]]
+
+
+@dataclass(frozen=True)
+class ProtectedResource:
+    """This server as an OAuth 2.0 protected resource (RFC 9728), as MCP 2025-06-18 expects.
+
+    Attributes:
+        resource: The canonical URL clients use for this server, e.g.
+            ``https://mcp.example.com/mcp``. Tokens must be minted for it (their ``aud``).
+        authorization_servers: Issuer URLs of the authorization servers that mint tokens.
+        scopes_supported: Scopes the tools use, advertised to clients.
+    """
+
+    resource: str
+    authorization_servers: Sequence[str]
+    scopes_supported: Sequence[str] = ()
+
+    def __post_init__(self) -> None:
+        """Refuse a resource that is not an absolute http(s) URL, or no authorization server."""
+        parts = urlsplit(self.resource)
+        if parts.scheme not in {"https", "http"} or not parts.netloc or parts.query or parts.fragment:
+            raise ValueError("resource must be an absolute http(s) URL without query or fragment")
+        if not self.authorization_servers:
+            raise ValueError("at least one authorization server is required")
+
+    @property
+    def metadata_path(self) -> str:
+        """The well-known path for this resource (the resource's path appended, per RFC 9728)."""
+        return WELL_KNOWN + urlsplit(self.resource).path.rstrip("/")
+
+    @property
+    def metadata_url(self) -> str:
+        """Absolute URL of the metadata document."""
+        parts = urlsplit(self.resource)
+        return f"{parts.scheme}://{parts.netloc}{self.metadata_path}"
+
+    def document(self) -> dict[str, object]:
+        """The metadata document.
+
+        Returns:
+            RFC 9728 protected resource metadata.
+        """
+        return {
+            "resource": self.resource,
+            "authorization_servers": list(self.authorization_servers),
+            "scopes_supported": list(self.scopes_supported),
+            "bearer_methods_supported": ["header"],
+        }
 
 
 class _RejectError(Exception):
@@ -85,13 +140,40 @@ def _replay(body: bytes, receive: Receive) -> Receive:
     return replay
 
 
-async def _respond(send: Send, reject: _RejectError) -> None:
-    headers = [(b"content-type", b"application/json")]
+def _challenge(reject: _RejectError, resource: ProtectedResource | None) -> bytes:
+    params = ['realm="failclosed"']
+    if resource is not None:
+        params.append(f'resource_metadata="{resource.metadata_url}"')
+    if reject.error != "missing_token":
+        # RFC 6750: a request with no token gets no error code, only the challenge.
+        params.append('error="invalid_token"')
+    return ("Bearer " + ", ".join(params)).encode()
+
+
+async def _respond(send: Send, reject: _RejectError, resource: ProtectedResource | None = None) -> None:
+    headers = [(b"content-type", b"application/json"), (b"cache-control", b"no-store")]
     if reject.status == 401:
-        headers.append((b"www-authenticate", b'Bearer realm="failclosed", error="invalid_token"'))
+        headers.append((b"www-authenticate", _challenge(reject, resource)))
     body = json.dumps({"error": reject.error, "error_description": reject.detail}).encode()
     await send({"type": "http.response.start", "status": reject.status, "headers": headers})
     await send({"type": "http.response.body", "body": body})
+
+
+async def _send_json(send: Send, document: dict[str, object]) -> None:
+    await send(
+        {
+            "type": "http.response.start",
+            "status": 200,
+            "headers": [(b"content-type", b"application/json"), (b"cache-control", b"max-age=300")],
+        }
+    )
+    await send({"type": "http.response.body", "body": json.dumps(document).encode()})
+
+
+async def _close_websocket(receive: Receive, send: Send) -> None:
+    message = await receive()
+    if message["type"] == "websocket.connect":
+        await send({"type": "websocket.close", "code": 1008})
 
 
 class GuardMiddleware:
@@ -104,6 +186,7 @@ class GuardMiddleware:
         verifier: TokenVerifier,
         max_body_bytes: int,
         pinned_version: str = PINNED_PROTOCOL_VERSION,
+        resource: ProtectedResource | None = None,
     ) -> None:
         """Wrap ``app``.
 
@@ -112,16 +195,24 @@ class GuardMiddleware:
             verifier: Bearer-token verifier.
             max_body_bytes: Largest request body accepted.
             pinned_version: The only MCP protocol version served.
+            resource: OAuth protected-resource metadata to publish, if any.
         """
         self._app = app
         self._verifier = verifier
         self._limit = max_body_bytes
         self._pinned = pinned_version
+        self._resource = resource
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         """Guard one ASGI call."""
-        if scope["type"] != "http":
+        if scope["type"] == "lifespan":
             await self._app(scope, receive, send)
+            return
+        if scope["type"] != "http":
+            await _close_websocket(receive, send)
+            return
+        if self._is_metadata_request(scope):
+            await _send_json(send, self._resource.document() if self._resource else {})
             return
         try:
             claims, body = await self._admit(scope, receive)
@@ -129,7 +220,7 @@ class GuardMiddleware:
             logger.warning(
                 "mcp.http_rejected", status=reject.status, error=reject.error, path=scope.get("path")
             )
-            await _respond(send, reject)
+            await _respond(send, reject, self._resource)
             return
         except _ClientGoneError:
             return
@@ -137,9 +228,17 @@ class GuardMiddleware:
         guarded["state"] = {**scope.get("state", {}), CLAIMS_STATE_KEY: claims}
         await self._app(guarded, _replay(body, receive), send)
 
+    def _is_metadata_request(self, scope: Scope) -> bool:
+        if self._resource is None or scope.get("method") != "GET":
+            return False
+        return scope.get("path") in {WELL_KNOWN, self._resource.metadata_path}
+
     async def _admit(self, scope: Scope, receive: Receive) -> tuple[Claims, bytes]:
+        authorization = _header(scope, b"authorization")
+        if not authorization:
+            raise _RejectError(401, "missing_token", "a bearer token is required")
         try:
-            claims = self._verifier.verify(bearer_token(_header(scope, b"authorization")))
+            claims = await self._verifier.verify(bearer_token(authorization))
         except AuthError as exc:
             raise _RejectError(401, "invalid_token", str(exc)) from exc
         version = _header(scope, b"mcp-protocol-version")

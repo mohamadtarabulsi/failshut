@@ -52,8 +52,20 @@ class Settings(BaseModel):
     mcp_tool_timeout_s: float = Field(default=5.0, gt=0)
     mcp_token_max_lifetime_s: int = Field(default=3600, gt=0)
     max_loss_limit_usd: Decimal = Decimal("25000")
-    # PEM file holding the token issuer's PUBLIC key. The private key never reaches the server.
+    # Where token signing keys come from: a PEM file holding the issuer's PUBLIC key (the
+    # private key never reaches the server), or an identity provider's JWKS URL. One of them.
     mcp_public_key_file: str = ""
+    mcp_jwks_url: str = ""
+    mcp_jwks_timeout_s: float = Field(default=5.0, gt=0)
+    # Accepted signature algorithms, comma separated; asymmetric only.
+    mcp_algorithms: str = "RS256"
+    # The token claim naming the tenant, and the pattern a tenant id must match in full.
+    mcp_tenant_claim: str = Field(default="sub", min_length=1)
+    mcp_tenant_pattern: str = Field(default="[A-Z][A-Z0-9-]{2,63}", min_length=1)
+    # OAuth protected-resource metadata (RFC 9728), published when the resource URL is set:
+    # this server's canonical URL and the authorization servers' issuer URLs, comma separated.
+    mcp_resource_url: str = ""
+    mcp_authorization_servers: str = ""
     # Accepted ``Host`` headers, comma separated (DNS-rebinding protection).
     mcp_allowed_hosts: str = "127.0.0.1:*,localhost:*"
 

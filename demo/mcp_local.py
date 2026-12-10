@@ -20,11 +20,11 @@ from demo.synthetic_market import SyntheticMarket
 from failclosed.core.clock import Clock
 from failclosed.core.db import ConnectionSource
 from failclosed.mcp.audit import ToolAudit
-from failclosed.mcp.auth import KNOWN_SCOPES, TokenVerifier
+from failclosed.mcp.auth import TokenVerifier
 from failclosed.mcp.keys import KeyPair, generate_keypair, issue_token
 from failclosed.mcp.repository import TenantRepository
 from failclosed.mcp.server import ServerDeps, build_app
-from failclosed.mcp.tools import ToolDeps
+from failclosed.mcp.tools import BUILTIN_SCOPES, ToolDeps
 from failclosed.rails.kill_switch import KillSwitch
 
 ISSUER = "failclosed-demo-issuer"
@@ -40,7 +40,7 @@ class LocalServer:
     kill_switch: KillSwitch
     market: SyntheticMarket
 
-    def token(self, tenant: str, scopes: Iterable[str] = KNOWN_SCOPES) -> str:
+    def token(self, tenant: str, scopes: Iterable[str] = BUILTIN_SCOPES) -> str:
         """Mint a short-lived token for ``tenant``.
 
         Args:

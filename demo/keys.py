@@ -15,8 +15,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from failclosed.core.settings import Settings
-from failclosed.mcp.auth import KNOWN_SCOPES
 from failclosed.mcp.keys import KeyPair, generate_keypair, issue_token
+from failclosed.mcp.tools import BUILTIN_SCOPES
 
 PRIVATE_NAME = "issuer.pem"
 PUBLIC_NAME = "issuer.pub.pem"
@@ -72,7 +72,7 @@ def main(argv: list[str] | None = None) -> int:
     token = sub.add_parser("token")
     token.add_argument("dir", type=Path)
     token.add_argument("tenant")
-    token.add_argument("--scope", action="append", choices=sorted(KNOWN_SCOPES))
+    token.add_argument("--scope", action="append", choices=sorted(BUILTIN_SCOPES))
     args = parser.parse_args(argv)
     if args.action == "init":
         print(init_keys(args.dir))
@@ -82,7 +82,7 @@ def main(argv: list[str] | None = None) -> int:
         issue_token(
             load_keys(args.dir),
             tenant=args.tenant,
-            scopes=args.scope or sorted(KNOWN_SCOPES),
+            scopes=args.scope or sorted(BUILTIN_SCOPES),
             issuer=settings.mcp_issuer,
             audience=settings.mcp_audience,
             now=datetime.now(UTC),

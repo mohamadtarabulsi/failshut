@@ -1,23 +1,56 @@
-"""The three tools, over synthetic data. Each needs one scope; none takes a tenant argument."""
+"""The built-in tools, and the :class:`ToolSpec` shape for adding your own.
+
+Each tool needs one scope; none takes a tenant argument (the tenant comes from the
+verified token, see :func:`failclosed.mcp.tenancy.current_tenant`).
+"""
 
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from decimal import ROUND_CEILING, Decimal
+from typing import Protocol
 
 from mcp import types
 from pydantic import BaseModel
 
 from failclosed.mcp.market import MarketData, UnknownSymbolError
 from failclosed.mcp.params import CheckMaxLossParams, GetQuoteParams, ListPositionsParams
-from failclosed.mcp.repository import TenantRepository, UnknownTenantError
+from failclosed.mcp.repository import TenantBook, UnknownTenantError
 from failclosed.mcp.tenancy import current_tenant
 from failclosed.rails.bounded_loss import AccountSnapshot, Holding, OrderLeg, Side, check_order
 
 CENT = Decimal("0.01")
+READ_ONLY = types.ToolAnnotations(read_only_hint=True, open_world_hint=False)
 
-_CENT = Decimal("0.01")
+
+def money_text(amount: Decimal) -> str:
+    """Show an amount as a plain decimal string (never ``5E+4``).
+
+    Args:
+        amount: The amount.
+
+    Returns:
+        Fixed-point text.
+    """
+    return format(amount, "f")
+
+
+class TenantBookSource(Protocol):
+    """Where a tenant's cash and positions come from.
+
+    :class:`~failclosed.mcp.repository.TenantRepository` reads them from Postgres under
+    row-level security. A replacement (a broker API, another database) takes over
+    responsibility for returning only the named tenant's book.
+    """
+
+    async def book(self, tenant: str) -> TenantBook:
+        """Return ``tenant``'s book.
+
+        Raises:
+            UnknownTenantError: The tenant has no account.
+        """
+        ...
 
 
 class ToolRefusalError(Exception):
@@ -40,7 +73,7 @@ class ToolDeps:
     """What the tools read."""
 
     market: MarketData
-    tenants: TenantRepository
+    tenants: TenantBookSource
     max_loss_limit_usd: Decimal
 
 
@@ -57,13 +90,19 @@ Handler = Callable[[BaseModel, ToolDeps], Awaitable[ToolOutput]]
 
 @dataclass(frozen=True)
 class ToolSpec:
-    """One tool: its schema, the scope it needs and its handler."""
+    """One tool: its schema, the scope it needs, its handler and how it is described.
+
+    ``params`` should forbid extra fields (``model_config = ConfigDict(extra="forbid")``)
+    and take no tenant: the handler reads :func:`~failclosed.mcp.tenancy.current_tenant`.
+    ``annotations`` default to read-only; a tool that changes anything must say so.
+    """
 
     name: str
     description: str
     scope: str
     params: type[BaseModel]
     handler: Handler
+    annotations: types.ToolAnnotations = field(default_factory=READ_ONLY.model_copy)
 
     def as_tool(self) -> types.Tool:
         """Describe the tool for ``tools/list``.
@@ -75,13 +114,13 @@ class ToolSpec:
             name=self.name,
             description=self.description,
             input_schema=self.params.model_json_schema(),
-            annotations=types.ToolAnnotations(read_only_hint=True, open_world_hint=False),
+            annotations=self.annotations,
         )
 
 
 def _mark(market: MarketData, symbol: str) -> Decimal:
     try:
-        return market.quote(symbol).mid.quantize(_CENT)
+        return market.quote(symbol).mid.quantize(CENT)
     except UnknownSymbolError as exc:
         raise ToolRefusalError("no_mark", f"no current mark for held {symbol!r}") from exc
 
@@ -110,9 +149,9 @@ async def get_quote(args: BaseModel, deps: ToolDeps) -> ToolOutput:
     quote = deps.market.quote(args.symbol)
     payload: dict[str, object] = {
         "symbol": quote.symbol,
-        "bid": str(quote.bid),
-        "ask": str(quote.ask),
-        "last": str(quote.last),
+        "bid": money_text(quote.bid),
+        "ask": money_text(quote.ask),
+        "last": money_text(quote.last),
         "asof": quote.asof.isoformat(),
     }
     return ToolOutput(payload, note=quote.symbol)
@@ -131,9 +170,10 @@ async def list_positions(args: BaseModel, deps: ToolDeps) -> ToolOutput:
     if not isinstance(args, ListPositionsParams):
         raise TypeError("ListPositionsParams expected")
     tenant, cash, positions = await _book(deps)
-    rows = [{"symbol": s, "quantity": q, "mark": str(_mark(deps.market, s))} for s, q in positions]
+    rows = [{"symbol": s, "quantity": q, "mark": money_text(_mark(deps.market, s))} for s, q in positions]
     return ToolOutput(
-        {"tenant": tenant, "cash_usd": str(cash), "positions": rows}, note=f"{len(rows)} positions"
+        {"tenant": tenant, "cash_usd": money_text(cash.quantize(CENT)), "positions": rows},
+        note=f"{len(rows)} positions",
     )
 
 
@@ -179,7 +219,7 @@ async def check_max_loss(args: BaseModel, deps: ToolDeps) -> ToolOutput:
 TOOLS: tuple[ToolSpec, ...] = (
     ToolSpec(
         name="get_quote",
-        description="Quote a served ticker or OSI option symbol (synthetic data).",
+        description="Quote a served ticker or OSI option symbol.",
         scope="quotes:read",
         params=GetQuoteParams,
         handler=get_quote,
@@ -203,3 +243,6 @@ TOOLS: tuple[ToolSpec, ...] = (
         handler=check_max_loss,
     ),
 )
+
+BUILTIN_SCOPES: frozenset[str] = frozenset(spec.scope for spec in TOOLS)
+"""The scopes the built-in tools need."""

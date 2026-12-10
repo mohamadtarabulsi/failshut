@@ -34,13 +34,23 @@ from failclosed.core.clock import Clock
 from failclosed.core.db import DB_ERRORS
 from failclosed.mcp.audit import AuditEntry, Outcome, ToolAudit, args_sha256
 from failclosed.mcp.auth import Claims, TokenVerifier
-from failclosed.mcp.guard import CLAIMS_STATE_KEY, PINNED_PROTOCOL_VERSION, ASGIApp, GuardMiddleware
+from failclosed.mcp.guard import (
+    CLAIMS_STATE_KEY,
+    PINNED_PROTOCOL_VERSION,
+    ASGIApp,
+    GuardMiddleware,
+    ProtectedResource,
+)
 from failclosed.mcp.params import UNIVERSE_CONTEXT_KEY, argument_refusal
 from failclosed.mcp.tenancy import tenant_scope
 from failclosed.mcp.tools import TOOLS, ToolDeps, ToolRefusalError, ToolSpec
 from failclosed.rails.kill_switch import KillSwitch, KillSwitchEngagedError
 
 Ctx = ServerRequestContext[Any, Any]
+DEFAULT_INSTRUCTIONS = (
+    "Every call is authenticated, scoped to the caller's own account and audited. "
+    "Every tool refuses while the operator kill switch is engaged."
+)
 
 
 @dataclass(frozen=True)
@@ -177,21 +187,35 @@ class _Dispatcher:
         return await self._deps.audit.record(entry)
 
 
-def build_server(deps: ServerDeps, tools: Sequence[ToolSpec] = TOOLS) -> Server[Any]:
+def build_server(
+    deps: ServerDeps,
+    tools: Sequence[ToolSpec] = TOOLS,
+    *,
+    name: str = "failclosed",
+    instructions: str = DEFAULT_INSTRUCTIONS,
+) -> Server[Any]:
     """Build the MCP server.
 
     Args:
         deps: Dependencies.
-        tools: Tools to serve.
+        tools: Tools to serve (the built-in three by default).
+        name: Server name reported to clients.
+        instructions: Instructions reported to clients.
 
     Returns:
         The low-level MCP server.
+
+    Raises:
+        ValueError: Two tools share a name.
     """
+    names = [spec.name for spec in tools]
+    if len(names) != len(set(names)):
+        raise ValueError("tool names must be unique")
     dispatcher = _Dispatcher(deps, tools)
     return Server(
-        "failclosed",
+        name,
         version=__version__,
-        instructions="Read-only tools over synthetic data. Every call is authenticated and audited.",
+        instructions=instructions,
         on_list_tools=dispatcher.list_tools,
         on_call_tool=dispatcher.call_tool,
     )
@@ -204,6 +228,10 @@ def build_app(
     max_body_bytes: int,
     host: str = "127.0.0.1",
     allowed_hosts: Sequence[str] = ("127.0.0.1:*", "localhost:*"),
+    tools: Sequence[ToolSpec] = TOOLS,
+    name: str = "failclosed",
+    instructions: str = DEFAULT_INSTRUCTIONS,
+    resource: ProtectedResource | None = None,
 ) -> GuardMiddleware:
     """Build the guarded ASGI app (streamable HTTP, stateless, JSON responses).
 
@@ -213,11 +241,16 @@ def build_app(
         max_body_bytes: Request body cap.
         host: Bind host (for the transport's host checks).
         allowed_hosts: ``Host`` header values accepted (DNS-rebinding protection).
+        tools: Tools to serve; add your own :class:`~failclosed.mcp.tools.ToolSpec` here.
+        name: Server name reported to clients.
+        instructions: Instructions reported to clients.
+        resource: OAuth protected-resource metadata to publish (RFC 9728), if tokens come
+            from an authorization server that MCP clients should discover.
 
     Returns:
         The ASGI app.
     """
-    server = build_server(deps)
+    server = build_server(deps, tools, name=name, instructions=instructions)
     inner = server.streamable_http_app(
         stateless_http=True,
         json_response=True,
@@ -227,4 +260,6 @@ def build_app(
             enable_dns_rebinding_protection=True, allowed_hosts=list(allowed_hosts), allowed_origins=[]
         ),
     )
-    return GuardMiddleware(cast(ASGIApp, inner), verifier=verifier, max_body_bytes=max_body_bytes)
+    return GuardMiddleware(
+        cast(ASGIApp, inner), verifier=verifier, max_body_bytes=max_body_bytes, resource=resource
+    )

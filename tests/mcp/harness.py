@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import socket
-from collections.abc import AsyncIterator, Iterable
+from collections.abc import AsyncIterator, Iterable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -21,11 +21,12 @@ from demo.synthetic_market import SyntheticMarket
 from failclosed.core.clock import ManualClock
 from failclosed.core.db import ConnectionSource
 from failclosed.mcp.audit import ToolAudit
-from failclosed.mcp.auth import KNOWN_SCOPES, TokenVerifier
+from failclosed.mcp.auth import TokenVerifier
+from failclosed.mcp.guard import ProtectedResource
 from failclosed.mcp.keys import KeyPair, generate_keypair, issue_token
 from failclosed.mcp.repository import TenantRepository
 from failclosed.mcp.server import ServerDeps, build_app
-from failclosed.mcp.tools import ToolDeps
+from failclosed.mcp.tools import BUILTIN_SCOPES, TOOLS, ToolDeps, ToolSpec
 from failclosed.rails.kill_switch import KillSwitch
 
 ISSUER = "failclosed-test-issuer"
@@ -43,7 +44,7 @@ class Harness:
     kill_switch: KillSwitch
     market: SyntheticMarket
 
-    def token(self, tenant: str = TENANT_A, scopes: Iterable[str] = KNOWN_SCOPES, **kwargs: object) -> str:
+    def token(self, tenant: str = TENANT_A, scopes: Iterable[str] = BUILTIN_SCOPES, **kwargs: object) -> str:
         return issue_token(
             self.keys,
             tenant=tenant,
@@ -90,9 +91,17 @@ def _free_port() -> int:
 
 @asynccontextmanager
 async def running_server(
-    db: ConnectionSource, redis: aioredis.Redis, key_prefix: str, *, audit_db: ConnectionSource | None = None
+    db: ConnectionSource,
+    redis: aioredis.Redis,
+    key_prefix: str,
+    *,
+    audit_db: ConnectionSource | None = None,
+    tools: Sequence[ToolSpec] = TOOLS,
+    resource: ProtectedResource | None = None,
+    verifier: TokenVerifier | None = None,
+    keys: KeyPair | None = None,
 ) -> AsyncIterator[Harness]:
-    keys = generate_keypair()
+    keys = keys or generate_keypair()
     market = SyntheticMarket()
     kill_switch = KillSwitch(db, redis, confirmation_phrase=PHRASE, timeout_s=5, key_prefix=key_prefix)
     deps = ServerDeps(
@@ -104,8 +113,10 @@ async def running_server(
         tool_timeout_s=5,
         clock=ManualClock(),
     )
-    verifier = TokenVerifier(keys.public_pem, issuer=ISSUER, audience=AUDIENCE, max_lifetime_s=3600)
-    app = build_app(deps, verifier=verifier, max_body_bytes=BODY_CAP)
+    verifier = verifier or TokenVerifier(
+        keys.public_pem, issuer=ISSUER, audience=AUDIENCE, max_lifetime_s=3600
+    )
+    app = build_app(deps, verifier=verifier, max_body_bytes=BODY_CAP, tools=tools, resource=resource)
     port = _free_port()
     server = uvicorn.Server(
         uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning", lifespan="on")

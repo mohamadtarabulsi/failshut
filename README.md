@@ -57,7 +57,7 @@ flowchart TD
 
 ```mermaid
 flowchart TD
-    H[HTTP POST /mcp] --> A{bearer JWT valid?<br/>RS256, iss, aud, exp, lifetime}
+    H[HTTP POST /mcp] --> A{bearer JWT valid?<br/>asymmetric alg, iss, aud, exp, lifetime}
     A -- no --> E401[401]
     A -- yes --> V{protocol version header<br/>pinned to 2025-06-18?}
     V -- no --> E400[400]
@@ -65,7 +65,7 @@ flowchart TD
     SZ -- yes --> E413[413]
     SZ -- no --> ONE{one JSON-RPC message?}
     ONE -- no --> E400
-    ONE -- yes --> T[tenant := token sub, in a context variable]
+    ONE -- yes --> T[tenant := token tenant claim, in a context variable]
     T --> K{kill switch CLEAR?<br/>unknown or unreadable = HALT}
     K -- no --> REF[refused result]
     K -- yes --> S{tool in token scopes?}
