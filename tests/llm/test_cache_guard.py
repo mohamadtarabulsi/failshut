@@ -2,7 +2,7 @@
 
 import pytest
 
-from failclosed.llm.cache_guard import StaticBlockRegistry, build_cached_prefix
+from failclosed.llm.cache_guard import LIVE_DATA_KINDS, StaticBlockRegistry, build_cached_prefix
 from failclosed.llm.errors import CacheGuardError
 
 POLICY = "You are a careful assistant. Answer only from the supplied material."
@@ -51,6 +51,20 @@ def registry() -> StaticBlockRegistry:
         ("Figures for MAY 2026 follow.", "month_date"),
         ("The auction runs at 3 PM.", "clock_time"),
         ("Orders open at 9AM.", "clock_time"),
+        ("Account balance 25,000.00", "market_number"),
+        ("NAV 101.25", "market_number"),
+        ("Equity 125000", "market_number"),
+        ("ACME is trading at 101.25", "market_number"),
+        ("Portfolio value: 1,234,567.89", "market_number"),
+        ("VWAP 101.22", "market_number"),
+        ("Mid 101.25 on the book.", "market_number"),
+        ("Unrealized pnl 1520.25", "market_number"),
+        ("EURUSD 1.0845", "currency_pair"),
+        ("EUR/USD 1.08 at the fix.", "currency_pair"),
+        ("BTC 97000.50", "currency_amount"),
+        ("Positions: 300 ACME, 200 XYZ", "labelled_number"),
+        ("Data as of 1733832000.", "epoch_timestamp"),
+        ("Snapshot 1733832000123 ms.", "epoch_timestamp"),
     ],
 )
 def test_live_data_in_a_static_block_is_refused(text: str, finding: str) -> None:
@@ -106,6 +120,11 @@ def test_non_string_field_values_are_refused() -> None:
         "Use Python 3.12.10 and follow section 4.2.1.",
         "Close 15 tickets a day; the last 30 days matter.",
         "Rate limit: 10 requests per second. Answer in 2 or 3 sentences.",
+        "Never trade more than 10 contracts. Keep a cash buffer.",
+        "Balance the portfolio quarterly; report P&L in the summary.",
+        "The NAV is published daily. Trading 100 shares is the limit.",
+        "The policy applies until mid 2027. Keep 3 positions at most.",
+        "TLS 1.3 is required.",
     ],
 )
 def test_ordinary_static_instructions_are_accepted(text: str) -> None:
@@ -168,3 +187,44 @@ def test_undeclared_or_repeated_blocks_are_refused_and_empty_prefix_has_no_hash(
     empty = build_cached_prefix(registry(), [])
     assert empty.system == ()
     assert empty.sha256 is None
+
+
+@pytest.mark.parametrize(
+    ("text", "allow"),
+    [
+        ("Format dates as ISO 8601, for example 2026-01-15.", ("iso_timestamp",)),
+        ("US equities trade from 9:30 to 16:00 ET.", ("clock_time",)),
+        ("Fees are $0.65 per contract.", ("dollar_amount",)),
+        ("Escalate losses over 500 USD to a human.", ("currency_amount",)),
+        ("Assume a risk-free rate of 4.5%.", ("market_number",)),
+        ("The fiscal year ends 31 March.", ("month_date",)),
+        ("Reports are due by 5pm on Fridays.", ["clock_time"]),
+        ("Sessions run 9:30 to 16:00, fees are $0.65.", frozenset({"clock_time", "dollar_amount"})),
+    ],
+)
+def test_a_block_may_hold_the_live_data_kinds_it_allows(text: str, allow: tuple[str, ...]) -> None:
+    with pytest.raises(CacheGuardError, match="live data"):
+        StaticBlockRegistry().declare("policy", text)
+    assert StaticBlockRegistry().declare("policy", text, allow=allow).text == text
+
+
+def test_allowing_one_kind_does_not_allow_another() -> None:
+    with pytest.raises(CacheGuardError, match=r"live data: \['dollar_amount'\]"):
+        StaticBlockRegistry().declare("policy", "Trade 9:30 to 16:00 for $5.", allow=("clock_time",))
+
+
+def test_an_unknown_allowed_kind_is_refused() -> None:
+    with pytest.raises(CacheGuardError, match=r"unknown live-data kinds: \['clock_tme'\]"):
+        StaticBlockRegistry().declare("policy", "Trade from 9:30.", allow=("clock_tme",))
+    with pytest.raises(CacheGuardError, match="unknown"):
+        StaticBlockRegistry().declare("policy", "Reach ops by email.", allow=("email",))
+
+
+def test_pii_is_refused_whatever_the_block_allows() -> None:
+    with pytest.raises(CacheGuardError, match="PII"):
+        StaticBlockRegistry().declare("policy", "Page oncall@example.com from 9:30.", allow=LIVE_DATA_KINDS)
+
+
+def test_a_single_kind_may_be_given_as_a_string() -> None:
+    text = "US equities trade from 9:30 to 16:00 ET."
+    assert StaticBlockRegistry().declare("policy", text, allow="clock_time").text == text

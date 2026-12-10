@@ -158,17 +158,27 @@ finally:
 - **A request id is billed once.** `LLMRequest.request_id` defaults to a fresh UUID. Pass
   your own idempotency key to make retries safe: a second request with the same id is
   refused (`DuplicateRequestError`) unless every earlier attempt was certainly not billed.
-- **PII and secrets are scrubbed, best effort.** Every message is matched on a normalised
-  copy (zero-width and other format characters dropped, fullwidth forms folded) and only
-  the matched spans are replaced with typed placeholders such as `[redacted:api_key]`:
-  values after secret-named keys, `Authorization` headers, JWTs, common token prefixes,
-  emails, SSNs, card numbers, IPv4 addresses and phone numbers. Names, postal addresses,
-  bank account numbers and secrets written as prose are not caught; the module docstring
-  of `failclosed.llm.pii` has the full table. Keep secrets out of prompts anyway.
+- **PII and secrets are scrubbed, best effort.** Every message is matched on normalised
+  copies (zero-width and other format characters dropped, or read as spaces; fullwidth
+  forms folded) and only the matched spans are replaced with typed placeholders such as
+  `[redacted:api_key]`: values after secret-named keys (`API_KEY=`, `API Key:`,
+  `**Password:**`), `Authorization` headers, JWTs, common token prefixes, emails, SSNs,
+  card numbers, IPv4 addresses and phone numbers. The scan repeats until it finds nothing
+  new, so scrubbing is idempotent. Names, postal addresses, bank account numbers and
+  secrets written as prose are not caught; the module docstring of `failclosed.llm.pii`
+  has the full table. It errs on the side of redacting, and ordinary financial numbers
+  are sometimes caught: on synthetic text, about 70% of random ten-digit ids or volumes
+  read as phone numbers, a line of six four-digit index levels holds a Luhn-valid "card"
+  27% of the time, and dotted four-part numbers read as IPv4 addresses (epoch timestamps,
+  ISO dates, prices, signed P&L and option symbols are left alone). Keep secrets out of
+  prompts anyway.
 - **Static blocks are for static text.** Blocks declared for the prompt cache are refused
-  when they look like live data (dates, times, amounts, prices), and template field values
-  that read as a number, a date or a time are refused too. The text check is a heuristic,
-  so put live data in `messages`.
+  when they look like live data (dates, times, amounts, prices, account values, epoch
+  timestamps), and template field values that read as a number, a date or a time are
+  refused too. The text check is a heuristic, so put live data in `messages`. When a
+  reviewed block of fixed text trips it (`US equities trade from 9:30 to 16:00 ET.`),
+  name the kinds it may hold: `blocks.declare("hours", text, allow=("clock_time",))`; the
+  kinds are listed in `failclosed.llm.cache_guard.LIVE_DATA_KINDS`. PII is always refused.
 - **Prices** are `ModelPrice` per million tokens; a model that charges more for long
   prompts takes a `LongContextPrice` as well, used for the whole call above its threshold
   and for the worst case reserved before it.

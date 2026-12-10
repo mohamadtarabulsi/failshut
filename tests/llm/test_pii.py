@@ -12,10 +12,11 @@ import pytest
 from failclosed.llm import pii
 from failclosed.llm.pii import MAX_DEPTH, MAX_SCRUB_CHARS, luhn_valid, scrub, scrub_text
 
-VISA_TEST = "4111" + "1111" * 3  # the standard Luhn-valid test card number
+CARD_TEST = "4111" + "1111" * 3  # the standard Luhn-valid test card number
 SECOND_CARD = "55" + "0" * 13 + "4"  # Luhn-valid test numbers of other networks
 THIRD_CARD = "6011" + "1111" * 2 + "1117"
 AWS_SHAPED = "AKIA" + "TESTONLY" + "0" * 8
+AWS_SHAPED_LETTERS = "AKIA" + "TESTONLY" + "ABCDEFGH"
 # Fake values in the shapes real credentials take. None is a working key.
 LIVE_SHAPED_KEY = "sk_" + "live_" + "51Habcdef" + "GHIJKL0123"
 TEST_SHAPED_KEY = "sk_" + "test_" + "Demo0nly" + "NotARealKey0001"
@@ -46,7 +47,7 @@ ZWSP = "\u200b"  # zero-width space (a format character)
 NBSP = "\u00a0"  # no-break space
 SHY = "\u00ad"  # soft hyphen (a format character)
 EN_DASH = "\u2013"
-GROUPS = [VISA_TEST[i : i + 4] for i in range(0, 16, 4)]
+GROUPS = [CARD_TEST[i : i + 4] for i in range(0, 16, 4)]
 
 
 @pytest.mark.parametrize(
@@ -59,7 +60,7 @@ GROUPS = [VISA_TEST[i : i + 4] for i in range(0, 16, 4)]
         ("fax +49-30-1234-5678.", "fax [redacted:phone].", "phone"),
         ("mail ops.team+alerts@example.com now", "mail [redacted:email] now", "email"),
         (
-            f"card {VISA_TEST[:4]} {VISA_TEST[4:8]} {VISA_TEST[8:12]} {VISA_TEST[12:]}",
+            f"card {CARD_TEST[:4]} {CARD_TEST[4:8]} {CARD_TEST[8:12]} {CARD_TEST[12:]}",
             "card [redacted:card]",
             "card",
         ),
@@ -106,12 +107,12 @@ def test_lookalikes_are_left_alone(text: str) -> None:
 
 
 def test_luhn() -> None:
-    assert luhn_valid(VISA_TEST)
-    assert not luhn_valid(VISA_TEST[:-1] + "2")
+    assert luhn_valid(CARD_TEST)
+    assert not luhn_valid(CARD_TEST[:-1] + "2")
 
 
 def test_scrubbing_is_idempotent() -> None:
-    once, _ = scrub_text(f"a@example.com api_key={'k' * 9} {VISA_TEST}")
+    once, _ = scrub_text(f"a@example.com api_key={'k' * 9} {CARD_TEST}")
     twice, report = scrub_text(once)
     assert twice == once
     assert report.total == 0
@@ -223,9 +224,9 @@ def test_oversized_text_is_truncated_and_flagged() -> None:
         (f"card {ZWSP.join(GROUPS)} ok", "card [redacted:card] ok", "card"),
         (f"card {NBSP.join(GROUPS)} ok", "card [redacted:card] ok", "card"),
         (f"card {EN_DASH.join(GROUPS)} ok", "card [redacted:card] ok", "card"),
-        (f"card {VISA_TEST.translate(FULLWIDTH)} ok", "card [redacted:card] ok", "card"),
-        (f"INV-{VISA_TEST}", "INV-[redacted:card]", "card"),
-        (f"ref X{VISA_TEST} ok", "ref X[redacted:card] ok", "card"),
+        (f"card {CARD_TEST.translate(FULLWIDTH)} ok", "card [redacted:card] ok", "card"),
+        (f"INV-{CARD_TEST}", "INV-[redacted:card]", "card"),
+        (f"ref X{CARD_TEST} ok", "ref X[redacted:card] ok", "card"),
         (f"card {' '.join(GROUPS)} 12/28", "card [redacted:card] 12/28", "card"),
         (f"card {' '.join(GROUPS)} 123", "card [redacted:card] 123", "card"),
         ("card 3782 822463 10005", "card [redacted:card]", "card"),
@@ -375,7 +376,7 @@ def test_ordinary_text_passes_through_unchanged(text: str) -> None:
 def test_every_new_kind_is_idempotent() -> None:
     once, first = scrub_text(
         f"PAYMENTS_API_KEY={LIVE_SHAPED_KEY} Authorization: Bearer {OPAQUE_TOKEN} {JWT_SHAPED} "
-        f'{DASHED_KEY} {{"password": "{PASSPHRASE}"}} INV-{VISA_TEST}'
+        f'{DASHED_KEY} {{"password": "{PASSPHRASE}"}} INV-{CARD_TEST}'
     )
     assert set(first.counts) == {"api_key", "auth_header", "jwt", "secret_token", "card"}
     twice, second = scrub_text(once)
@@ -396,18 +397,18 @@ def _spaced(number: str) -> str:
     ("text", "expected"),
     [
         (
-            f"cards: {VISA_TEST} {SECOND_CARD} {THIRD_CARD}",
+            f"cards: {CARD_TEST} {SECOND_CARD} {THIRD_CARD}",
             "cards: [redacted:card] [redacted:card] [redacted:card]",
         ),
-        (" ".join([_spaced(VISA_TEST)] * 5), " ".join(["[redacted:card]"] * 5)),
-        (f"ACCT 12345678 {VISA_TEST}", "ACCT 12345678 [redacted:card]"),
-        (f"ref 5678 {_spaced(VISA_TEST)}", "ref 5678 [redacted:card]"),
-        (f"Jane 555-123-4567 {VISA_TEST} exp 12/28", "Jane [redacted:phone] [redacted:card] exp 12/28"),
-        (f"{_spaced(VISA_TEST)} 555-123-4567", "[redacted:card] [redacted:phone]"),
+        (" ".join([_spaced(CARD_TEST)] * 5), " ".join(["[redacted:card]"] * 5)),
+        (f"ACCT 12345678 {CARD_TEST}", "ACCT 12345678 [redacted:card]"),
+        (f"ref 5678 {_spaced(CARD_TEST)}", "ref 5678 [redacted:card]"),
+        (f"Jane 555-123-4567 {CARD_TEST} exp 12/28", "Jane [redacted:phone] [redacted:card] exp 12/28"),
+        (f"{_spaced(CARD_TEST)} 555-123-4567", "[redacted:card] [redacted:phone]"),
         (f"{_spaced(SECOND_CARD)} 0828 737", "[redacted:card] 0828 737"),
-        (f"card {VISA_TEST} 1228 123", "card [redacted:card] 1228 123"),
-        (f"card {_spaced(VISA_TEST)} 12 28", "card [redacted:card] 12 28"),
-        (f"card {' '.join(VISA_TEST)} exp 1 2 2 8", "card [redacted:card] exp 1 2 2 8"),
+        (f"card {CARD_TEST} 1228 123", "card [redacted:card] 1228 123"),
+        (f"card {_spaced(CARD_TEST)} 12 28", "card [redacted:card] 12 28"),
+        (f"card {' '.join(CARD_TEST)} exp 1 2 2 8", "card [redacted:card] exp 1 2 2 8"),
     ],
     ids=[
         "three-cards",
@@ -448,19 +449,19 @@ def test_a_fifteen_digit_card_starting_with_one_is_found() -> None:
 @pytest.mark.parametrize(
     ("text", "expected"),
     [
-        ("host 10.0.0.1 555-123-4567", "host [redacted:ipv4]"),
-        (f"+1 {_spaced(VISA_TEST)}", "[redacted:phone]"),
+        (f"123-45-6789 {_spaced(CARD_TEST)}", "[redacted:ssn]"),
+        (f"+1 {_spaced(CARD_TEST)}", "[redacted:phone]"),
         (f"x@example.{LIVE_SHAPED_KEY}", "[redacted:email]"),
     ],
-    ids=["ip-then-phone", "country-code-then-card", "email-then-key"],
+    ids=["ssn-then-card", "country-code-then-card", "email-then-key"],
 )
 def test_overlapping_matches_are_merged_not_dropped(text: str, expected: str) -> None:
     assert scrub_text(text)[0] == expected
 
 
 FRAGMENTS = [
-    VISA_TEST,
-    _spaced(VISA_TEST),
+    CARD_TEST,
+    _spaced(CARD_TEST),
     SECOND_CARD,
     "555-123-4567",
     "(555) 010-0199",
@@ -492,11 +493,12 @@ def test_every_match_of_every_rule_lies_inside_a_redaction() -> None:
         parts = rng.choices(FRAGMENTS, k=rng.randint(2, 5))
         glues = rng.choices(GLUES, k=len(parts))
         text = "".join(glue + part for glue, part in zip(glues, parts, strict=True))
-        shadow = pii._shadow(text).text
-        spans = pii._redactions(shadow)
-        for kind, finder in pii._RULES:
-            for start, end in finder(shadow):
-                assert any(first <= start and end <= stop for first, stop, _ in spans), (kind, text)
+        spans = pii._redactions(text)
+        for shadow in pii._shadows(text):
+            for kind, finder in pii._RULES:
+                for start, end in finder(shadow.text):
+                    first, stop = shadow.original_span(start, end)
+                    assert any(lo <= first and stop <= hi for lo, hi, _ in spans), (kind, text)
 
 
 @pytest.mark.parametrize(
@@ -571,8 +573,8 @@ def test_the_shadow_copy_is_never_more_than_twice_the_text() -> None:
     # U+FDFA folds to 18 characters and U+247D to four: both are copied as they are.
     for char in ("\ufdfa", "\u247d", "\ufb03", "\ufb00", ZWSP, "\uff21", NBSP):
         text = f"a{char}b" * 1000
-        assert len(pii._shadow(text).text) <= 2 * len(text)
-    assert pii._shadow("\ufdfa\u247d").text == "\ufdfa\u247d"
+        assert all(len(shadow.text) <= 2 * len(text) for shadow in pii._shadows(text))
+    assert [shadow.text for shadow in pii._shadows("\ufdfa\u247d")] == ["\ufdfa\u247d"]
 
 
 def test_a_megabyte_of_long_folding_code_points_is_scrubbed_quickly() -> None:
@@ -582,3 +584,275 @@ def test_a_megabyte_of_long_folding_code_points_is_scrubbed_quickly() -> None:
     assert time.perf_counter() - started < 3.0
     assert out == text
     assert report.total == 0
+
+
+@pytest.mark.parametrize(
+    ("text", "expected", "kind"),
+    [
+        (f"the{ZWSP}{AWS_SHAPED} was used", f"the{ZWSP}[redacted:aws_key] was used", "aws_key"),
+        (f"the\u200d{AWS_SHAPED}", "the\u200d[redacted:aws_key]", "aws_key"),
+        (f"call{ZWSP}555-123-4567", f"call{ZWSP}[redacted:phone]", "phone"),
+        (f"Total 101.25{ZWSP}{CARD_TEST}", f"Total 101.25{ZWSP}[redacted:card]", "card"),
+        (f"ref 2026{ZWSP}{CARD_TEST}", f"ref 2026{ZWSP}[redacted:card]", "card"),
+        (f"ref 2026\ufeff{CARD_TEST}\u2060 ok", "ref 2026\ufeff[redacted:card]\u2060 ok", "card"),
+        (f"order 300{SHY}177-47-6168", f"order 300{SHY}[redacted:ssn]", "ssn"),
+        (f"config{ZWSP}password={PLAIN_PASSWORD}", f"config{ZWSP}password=[redacted:api_key]", "api_key"),
+    ],
+    ids=[
+        "aws-after-zero-width-space",
+        "aws-after-zero-width-joiner",
+        "phone-after-word",
+        "card-after-decimal",
+        "card-after-year",
+        "card-between-other-format-characters",
+        "ssn-after-number",
+        "key-after-word",
+    ],
+)
+def test_a_format_character_at_the_edge_of_a_value_does_not_hide_it(
+    text: str, expected: str, kind: str
+) -> None:
+    out, report = scrub_text(text)
+    assert out == expected
+    assert report.counts == {kind: 1}
+
+
+def test_a_long_run_of_authorization_keys_is_scrubbed_in_linear_time() -> None:
+    text = ("authorization=" * 15_000)[:200_000]
+    started = time.perf_counter()
+    out, report = scrub_text(text)
+    # An illustrative budget: a scan that went back over the run for every key took minutes.
+    assert time.perf_counter() - started < 2.0
+    assert out == text
+    assert report.total == 0
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        (f"Authorization: {OPAQUE_TOKEN}==", "Authorization: [redacted:auth_header]"),
+        ("authorization=" + "abc123def456ghi", "authorization=[redacted:auth_header]"),
+        ("authorization = base64.decodebytes(raw1234567)", "authorization = base64.decodebytes(raw1234567)"),
+    ],
+    ids=["padded-token", "token-after-equals", "call"],
+)
+def test_a_bare_authorization_value_is_a_token_with_only_trailing_padding(text: str, expected: str) -> None:
+    assert scrub_text(text)[0] == expected
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        f"API Key: {OPAQUE_TOKEN}",
+        f"api key: {OPAQUE_TOKEN}",
+        f"Your API key: {OPAQUE_TOKEN}",
+        f"Secret Key: {OPAQUE_TOKEN}",
+        f"Access Key: {OPAQUE_TOKEN}",
+        f"Private Key: {OPAQUE_TOKEN}",
+        f"**Password:** {PLAIN_PASSWORD}",
+        f"*Password*: {PLAIN_PASSWORD}",
+        f"__Password__: {PLAIN_PASSWORD}",
+        f"`password`: {PLAIN_PASSWORD}",
+        f"DBPassword={PLAIN_PASSWORD}",
+        f'"JWTSecret": "{OPAQUE_TOKEN}"',
+        f"SMTPPassword: {PLAIN_PASSWORD}",
+        f'"HMACSecret": "{OPAQUE_TOKEN}"',
+    ],
+    ids=[
+        "api-key-words",
+        "api-key-lower-case-words",
+        "api-key-in-a-sentence",
+        "secret-key-words",
+        "access-key-words",
+        "private-key-words",
+        "markdown-bold",
+        "markdown-italic",
+        "markdown-underscores",
+        "backticks",
+        "acronym-db",
+        "acronym-jwt",
+        "acronym-smtp",
+        "acronym-hmac",
+    ],
+)
+def test_secret_labels_in_words_emphasis_and_acronyms_are_redacted(text: str) -> None:
+    out, report = scrub_text(text)
+    assert report.counts == {"api_key": 1}
+    assert OPAQUE_TOKEN not in out
+    assert PLAIN_PASSWORD not in out
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        '{"time": 1733832000, "pnl": "+152340.25"}',
+        "Unrealized P&L: +646031.21",
+        "Net +1234567.89 USD today",
+        "notional 2345678901.38 and ratio 0.2345678901",
+        "delta +12345678 lots",
+        "Bars at 1733832000, 1733832060 and 1733832120.",
+        "client v2.16.15.2 and version 1.2.3.4",
+    ],
+    ids=[
+        "epoch-and-pnl",
+        "signed-pnl",
+        "signed-amount",
+        "decimals",
+        "signed-delta",
+        "epoch-list",
+        "versions",
+    ],
+)
+def test_financial_numbers_are_not_phone_numbers_or_addresses(text: str) -> None:
+    out, report = scrub_text(text)
+    assert out == text
+    assert report.total == 0
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "+44 20 7946 0123",
+        "(555) 123-4567",
+        "Phone(555) 123-4567",
+        "+44 (0)20 7946 0123",
+        "+49 (30) 1234-5678",
+        "+14155550123",
+        "call 2345678901",
+        "call 1-555-123-4567",
+    ],
+    ids=[
+        "intl",
+        "us-parens",
+        "us-parens-after-word",
+        "trunk-prefix",
+        "area-in-parens",
+        "e164",
+        "nanp",
+        "us-1",
+    ],
+)
+def test_phone_numbers_are_still_redacted(text: str) -> None:
+    out, report = scrub_text(text)
+    assert report.counts == {"phone": 1}
+    assert not any(char.isdigit() for char in out)
+
+
+@pytest.mark.parametrize(
+    ("text", "expected", "kind"),
+    [
+        ("SSN-123-45-6789", "SSN-[redacted:ssn]", "ssn"),
+        ("ssn:123-45-6789-", "ssn:[redacted:ssn]-", "ssn"),
+        ("user jos\u00e9@example.com", "user [redacted:email]", "email"),
+        ("user jose\u0301@example.com", "user [redacted:email]", "email"),
+        ("mail jane@b\u00fcro.example.com", "mail [redacted:email]", "email"),
+        ("contact j\u00fcrgen.m\u00fcller@example.com", "contact [redacted:email]", "email"),
+        ("GET /unsubscribe?email=jane%40example.com", "GET /unsubscribe?email=[redacted:email]", "email"),
+        (f"password: |\n  {PLAIN_PASSWORD}", "password: |\n  [redacted:api_key]", "api_key"),
+        (f"password: >-\n  {PLAIN_PASSWORD}", "password: >-\n  [redacted:api_key]", "api_key"),
+    ],
+    ids=[
+        "ssn-after-label-dash",
+        "ssn-then-dash",
+        "email-accented-local-part",
+        "email-combining-accent",
+        "email-accented-subdomain",
+        "email-accented-dotted-local-part",
+        "email-percent-encoded-at",
+        "yaml-literal-block",
+        "yaml-folded-block",
+    ],
+)
+def test_more_shapes_of_covered_kinds_are_redacted(text: str, expected: str, kind: str) -> None:
+    out, report = scrub_text(text)
+    assert out == expected
+    assert report.counts == {kind: 1}
+
+
+@pytest.mark.parametrize(
+    "token",
+    [
+        "whsec_" + "abcdefghijklmnop" + "1234",
+        "glpat-" + "abcdefghij" + "1234567890",
+        "hf_" + "aBcDeFgHiJ" * 3 + "kLmN",
+    ],
+    ids=["webhook-secret", "repo-token", "model-hub-token"],
+)
+def test_more_token_prefixes_are_redacted(token: str) -> None:
+    out, report = scrub_text(f"use {token} here")
+    assert out == "use [redacted:secret_token] here"
+    assert report.counts == {"secret_token": 1}
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["order 300-177-47-6168 shipped", "ref 123-45-6789-01", "hf_compute_gradient_norm_for_layers_and_blocks"],
+    ids=["ssn-joined-to-digits-before", "ssn-joined-to-digits-after", "identifier-with-token-prefix"],
+)
+def test_longer_numbers_and_identifiers_are_not_ssns_or_tokens(text: str) -> None:
+    assert scrub_text(text) == (text, scrub_text(text)[1])
+    assert scrub_text(text)[1].total == 0
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        (f"123-45-6789{DASHED_KEY}", "[redacted:ssn][redacted:secret_token]"),
+        (f"{AWS_SHAPED_LETTERS}{_spaced(CARD_TEST)}", "[redacted:aws_key][redacted:card]"),
+        (f"10.0.0.1token: {OPAQUE_TOKEN}", "[redacted:ipv4]token: [redacted:api_key]"),
+        (
+            f"10.0.0.1{AWS_SHAPED_LETTERS}+44 20 7946 0123",
+            "[redacted:ipv4][redacted:aws_key][redacted:phone]",
+        ),
+    ],
+    ids=["ssn-then-key", "aws-key-then-card", "ip-then-secret-key", "three-in-a-chain"],
+)
+def test_values_glued_together_are_all_redacted_in_one_call(text: str, expected: str) -> None:
+    once, _ = scrub_text(text)
+    assert once == expected
+    assert scrub_text(once) == (once, scrub_text(once)[1])
+    assert scrub_text(once)[1].total == 0
+
+
+def test_a_chain_still_growing_after_the_last_scan_is_replaced_whole() -> None:
+    # Each value hides the next one until it is redacted, so every scan finds one more.
+    text = f"10.0.0.1{AWS_SHAPED_LETTERS}+44 20 7946 0123{AWS_SHAPED_LETTERS}"
+    assert pii.MAX_SCRUB_PASSES == 4
+    out, report = scrub_text(text)
+    assert out == "[redacted:unsettled]"
+    assert report.counts["unsettled"] == 1
+
+
+def test_scrubbing_glued_fragments_twice_changes_nothing() -> None:
+    rng = random.Random(20261211)
+    for _ in range(2000):
+        text = "".join(rng.choices(FRAGMENTS, k=rng.randint(2, 6)))
+        once, _ = scrub_text(text)
+        twice, report = scrub_text(once)
+        assert twice == once, text
+        assert report.total == 0, text
+
+
+def test_whole_numbers_that_read_as_cards_or_phone_numbers_are_scrubbed() -> None:
+    payload = {
+        "pan": int(CARD_TEST),
+        "phone": 2345678901,
+        "time": 1733832000,
+        "qty": 300,
+        "flag": True,
+        "ratio": 4111111111111111.0,
+        int(CARD_TEST): "keyed by a card",
+        "huge": 10**400,
+    }
+    out, report = scrub(payload)
+    assert out == {
+        "pan": "[redacted:card]",
+        "phone": "[redacted:phone]",
+        "time": 1733832000,
+        "qty": 300,
+        "flag": True,
+        "ratio": 4111111111111111.0,
+        "[redacted:card]": "keyed by a card",
+        "huge": 10**400,
+    }
+    assert report.counts == {"card": 2, "phone": 1}

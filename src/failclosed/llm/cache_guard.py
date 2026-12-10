@@ -9,7 +9,9 @@ gets served from cache. So:
   live-data field names (``price``, ``timestamp``, ``balance`` ...), template field
   values that read as a number, a date or a time (even ``{"retries": "3"}``: write a
   fixed number into the text instead), live-data text, PII, and ``str.format``
-  placeholders that could be filled per call.
+  placeholders that could be filled per call. A block whose fixed text trips a live-data
+  pattern on purpose (``US equities trade from 9:30 to 16:00 ET.``) names the kinds it
+  may hold, after review: ``declare(..., allow=("clock_time",))``. PII is never allowed.
 * A request names the blocks it wants; unknown names are refused. Free text cannot
   enter the prefix.
 * The last static block gets ``cache_control: {"type": "ephemeral"}``.
@@ -20,11 +22,15 @@ The live-data check on text is a heuristic, not a proof: a set of patterns for s
 common ways live values are written. Among others it refuses ISO and numeric dates
 (``2026-01-15``, ``01/15/2026``, ``15.01.2026``), dates with month names
 (``Jan 15 2026``, ``15 January``), clock times (``14:30``, ``3pm``, ``at 3 PM``),
-amounts with a currency symbol or an ISO currency code (``$12``, ``101.5 USD``,
-``EUR 250``), and market words with a price (``Spot: 101.5``, ``last close 99.2``,
-``bid 101``). Plenty of live data still passes: a bare number (``101.5``), a percentage
-on its own, a value in words (``ninety-nine and a quarter``) or in a layout the patterns
-do not know. Some harmless text is refused too (``Ask 10.``, ``1/2/10``). Declaration
+amounts with a currency symbol or a currency code (``$12``, ``101.5 USD``, ``EUR 250``,
+``BTC 97000.50``), currency pairs with a rate (``EURUSD 1.0845``), epoch timestamps
+(``1733832000``), and market and account words with a value (``Spot: 101.5``,
+``last close 99.2``, ``bid 101``, ``NAV 101.25``, ``balance 25,000.00``,
+``trading at 101.25``, ``Positions: 300 ACME``). Plenty of live data still passes: a bare
+number (``101.5``), a percentage on its own, a ticker and a price (``ACME 101.25``), a
+value in words (``ninety-nine and a quarter``) or in a layout the patterns do not know.
+Some harmless text is refused too (``Ask 10.``, ``1/2/10``, ``Fees are $0.65 per
+contract.``); declare such a block with the kinds it may hold in ``allow``. Declaration
 guards against accidents; it does not prove a block is static. Keep live data in
 ``messages``, after the cache breakpoint, where it belongs.
 """
@@ -34,7 +40,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, time
 from decimal import Decimal, InvalidOperation
@@ -105,24 +111,30 @@ _MONTH = (
     + "|".join(sorted({*_MONTHS, *(m.upper() for m in _MONTHS)} - {"MAY"}, key=len, reverse=True))
     + r")\.?"
 )
-# ISO 4217 codes of widely traded currencies (illustrative, not exhaustive). TRY is also an
-# English word, so it counts only after a number.
+# ISO 4217 codes of widely traded currencies, and two common crypto-asset tickers
+# (illustrative, not exhaustive). TRY is also an English word, so it counts only after a
+# number.
 _CURRENCY_CODES = (
     "USD",
     *("EUR", "GBP", "JPY", "CHF", "CAD", "AUD", "NZD", "CNY", "CNH", "HKD", "SGD", "SEK", "NOK"),
     *("DKK", "INR", "KRW", "BRL", "MXN", "ZAR", "PLN", "CZK", "HUF", "ILS", "TRY", "TWD", "THB"),
-    *("SAR", "AED"),
+    *("SAR", "AED", "BTC", "ETH"),
 )
+_ANY_CODE = "|".join(_CURRENCY_CODES)
 _WORDLESS_CODES = "|".join(code for code in _CURRENCY_CODES if code != "TRY")
 _CODE_AFTER_NUMBER = f"(?:{'|'.join(_CURRENCY_CODES)}|(?i:{_WORDLESS_CODES}))"  # 101.5 USD, 101.5 usd
 _CODE_BEFORE_NUMBER = f"(?:{_WORDLESS_CODES})"  # EUR 250
 _NUMBER = r"\d[\d,]*(?:\.\d+)?"
 _DAY_OR_MONTH = r"(?:0?[1-9]|[12]\d|3[01])"
-# Words that come before a quoted price. Any of them with a decimal number is live data;
-# the first group also with a whole number of two or more digits ("bid 101"). "Last",
-# "rate" and "yield" with a whole number read as instructions ("the last 25 messages").
-_QUOTE_WORDS = r"bid|ask|spot|close|mark|settle|price|quote"
-_MARKET_WORDS = rf"{_QUOTE_WORDS}|last|rate|yield"
+# Words that come before a quoted price or an account value. Any of them with a decimal
+# number is live data; the first group also with a whole number of two or more digits
+# ("bid 101", "Equity 125000"). "Last", "rate", "yield" and "mid" with a whole number read
+# as instructions ("the last 25 messages", "until mid 2027").
+_QUOTE_WORDS = (
+    r"bid|ask|spot|close|mark|settle|price|quote|vwap|nav|equity|balance|cash|pnl"
+    r"|trad(?:ing|es|ed)|(?:portfolio|market|account)\s+value"
+)
+_MARKET_WORDS = rf"{_QUOTE_WORDS}|last|rate|yield|mid"
 
 _LIVE_VALUE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("iso_timestamp", re.compile(r"\b\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2})?")),
@@ -164,9 +176,7 @@ _LIVE_VALUE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ),
     (
         "labelled_number",
-        re.compile(
-            rf"(?i)\b(?:{_QUOTE_WORDS}|last|balance|equity|cash|pnl|nav|buying power)\b\s*[:=]\s*[-+]?\d"
-        ),
+        re.compile(rf"(?i)\b(?:{_QUOTE_WORDS}|last|buying power|positions?|holdings?)\b\s*[:=]\s*[-+]?\d"),
     ),
     (
         # A market word and a number: "last close 99.2", "spot is 101.5", "Rate: 4.25%",
@@ -178,8 +188,14 @@ _LIVE_VALUE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
             r"(?![\d,]|\.\d|\s*[A-Za-z]))"
         ),
     ),
+    # EURUSD 1.0845, EUR/USD 1.08
+    ("currency_pair", re.compile(rf"\b(?:{_ANY_CODE})/?(?:{_ANY_CODE})\b\s*[:=]?\s*\d+\.\d")),
+    # Unix time in seconds, milliseconds or microseconds, from 2017 to 2033.
+    ("epoch_timestamp", re.compile(r"(?<!\d)(?<!\d\.)1[5-9]\d{8}(?:\d{3}){0,2}(?!\d)(?!\.\d)")),
     ("format_placeholder", re.compile(r"\{[A-Za-z_][A-Za-z0-9_]*\}")),
 )
+# Every kind live_data_findings can report, and so every kind ``allow`` may name.
+LIVE_DATA_KINDS: frozenset[str] = frozenset(kind for kind, _ in _LIVE_VALUE_PATTERNS)
 # Numeric date layouts a template value might use, beyond ISO 8601.
 _DATE_FORMATS = ("%m/%d/%Y", "%d/%m/%Y", "%m/%d/%y", "%d/%m/%y", "%d.%m.%Y", "%d.%m.%y", "%Y/%m/%d")
 _NUMBER_DECORATION = re.compile(r"^[\s+\-\u2212$\u20ac\u00a3\u00a5]+|[\s%]+$|[,_\s]")
@@ -262,7 +278,14 @@ class StaticBlockRegistry:
         """Create an empty registry."""
         self._blocks: dict[str, StaticBlock] = {}
 
-    def declare(self, name: str, text: str, *, fields: Mapping[str, str] | None = None) -> StaticBlock:
+    def declare(
+        self,
+        name: str,
+        text: str,
+        *,
+        fields: Mapping[str, str] | None = None,
+        allow: Collection[str] = (),
+    ) -> StaticBlock:
         """Declare a static block, optionally rendered from named fields.
 
         Args:
@@ -270,18 +293,27 @@ class StaticBlockRegistry:
             text: Block text; with ``fields`` it is a ``str.format`` template.
             fields: Values for the template. Names are checked against live-data names;
                 a value must be a string that does not read as a number, a date or a time.
+            allow: Live-data kinds (from :data:`LIVE_DATA_KINDS`) this block's text may
+                hold, after a review that it is fixed text: ``("clock_time",)`` for
+                ``US equities trade from 9:30 to 16:00 ET.`` Field names, field values
+                and PII are checked whatever it says.
 
         Returns:
             The declared block.
 
         Raises:
-            CacheGuardError: The name is invalid or taken, a field name or value looks live,
-                or the text holds live data or PII.
+            CacheGuardError: The name is invalid or taken, ``allow`` names an unknown kind,
+                a field name or value looks live, or the text holds live data that
+                ``allow`` does not name, or PII.
         """
         if not _NAME_RE.match(name):
             raise CacheGuardError(f"invalid static block name {name!r}")
         if name in self._blocks:
             raise CacheGuardError(f"static block {name!r} already declared")
+        allowed = frozenset([allow] if isinstance(allow, str) else allow)
+        unknown = sorted(allowed - LIVE_DATA_KINDS)
+        if unknown:
+            raise CacheGuardError(f"static block {name!r} allows unknown live-data kinds: {unknown}")
         rendered = text
         if fields is not None:
             bad = _field_name_violations(fields)
@@ -291,7 +323,7 @@ class StaticBlockRegistry:
             if bad:
                 raise CacheGuardError(f"static block {name!r} has live-data field values: {sorted(bad)}")
             rendered = text.format_map(dict(fields))
-        findings = live_data_findings(rendered)
+        findings = [kind for kind in live_data_findings(rendered) if kind not in allowed]
         if findings:
             raise CacheGuardError(f"static block {name!r} contains live data: {findings}")
         if not rendered.strip():

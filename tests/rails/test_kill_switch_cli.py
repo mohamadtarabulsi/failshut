@@ -25,7 +25,11 @@ def test_a_custom_scope_needs_saying_so() -> None:
 
 
 COMMANDS = [("kill_switch", ["status"]), ("spend_cap", ["status"]), ("migrate", [])]
-BAD = [("FAILCLOSED_MAX_LOS_LIMIT_USD", "1"), ("FAILCLOSED_DB_STATEMENT_TIMEOUT_S", "inf")]
+BAD = [
+    ("FAILCLOSED_MAX_LOS_LIMIT_USD", "1"),
+    ("FAILCLOSED_DB_STATEMENT_TIMEOUT_S", "inf"),
+    ("FAILCLOSED_KILL_SWITCH_CONFIRMATION", " " * 8),
+]
 
 
 @pytest.mark.parametrize("command", COMMANDS, ids=[c[0] for c in COMMANDS])

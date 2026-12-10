@@ -288,7 +288,8 @@ async def test_create_mcp_app_serves_from_settings_alone(
         await service.aclose()
     with pytest.raises(ValueError, match="exactly one"):
         await create_mcp_app(
-            settings.model_copy(update={"mcp_jwks_url": "http://localhost:1/jwks"}), market=SyntheticMarket()
+            Settings(**{**settings.model_dump(), "mcp_jwks_url": "http://localhost:1/jwks"}),
+            market=SyntheticMarket(),
         )
 
 

@@ -55,8 +55,11 @@ class Settings(BaseModel):
 
     Float settings refuse infinity and NaN; timeouts refuse more than
     :data:`MAX_TIMEOUT_S` and the breaker's window and cooldown more than
-    :data:`MAX_WINDOW_S`. Money settings refuse negative amounts. All of this holds
-    whether the settings come from the environment or are constructed directly.
+    :data:`MAX_WINDOW_S`. Money settings refuse negative amounts, and confirmation
+    phrases blank ones. All of this holds whether the settings come from the environment
+    or are constructed directly (``Settings(...)``, ``Settings.model_validate``). Pydantic's
+    ``model_copy(update=...)`` and ``model_construct`` skip validation: to change a field
+    of existing settings, build new ones, ``Settings(**{**settings.model_dump(), ...})``.
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
@@ -115,9 +118,10 @@ class Settings(BaseModel):
     # Accepted ``Host`` headers, comma separated (DNS-rebinding protection).
     mcp_allowed_hosts: str = "127.0.0.1:*,localhost:*"
 
-    # Kill switch: the exact phrase an operator types to clear it.
+    # Kill switch: the exact phrase an operator types to clear it; it must not be blank.
+    # Default and minimum length are illustrative, not production: set your own.
     kill_switch_confirmation: str = Field(
-        default="I confirm the cause is fixed and it is safe to resume", min_length=8
+        default="I confirm the cause is fixed and it is safe to resume", min_length=8, pattern=r"\S"
     )
     # Global spend cap: the exact phrase an operator types to clear it. A separate phrase,
     # so the kill switch's cannot resume spending by habit; it must not be blank. Default

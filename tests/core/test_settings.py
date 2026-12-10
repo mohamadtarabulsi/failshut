@@ -39,6 +39,8 @@ def test_defaults_are_illustrative_and_overridable() -> None:
         ("FAILCLOSED_KILL_SWITCH_CONFIRMATION", "short"),
         ("FAILCLOSED_SPEND_CAP_CONFIRMATION", "short"),
         ("FAILCLOSED_SPEND_CAP_CONFIRMATION", " " * 8),
+        ("FAILCLOSED_KILL_SWITCH_CONFIRMATION", " " * 8),
+        ("FAILCLOSED_KILL_SWITCH_CONFIRMATION", "\t\n" * 4),
         ("FAILCLOSED_REDIS_KEY_PREFIX", ""),
         ("FAILCLOSED_REDIS_KEY_PREFIX", "two words"),
     ],
@@ -86,6 +88,20 @@ def test_money_settings_refuse_negative_or_non_finite_amounts_when_constructed_d
 ) -> None:
     with pytest.raises(ValidationError):
         Settings(**{name: Decimal(amount)})  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("name", ["kill_switch_confirmation", "spend_cap_confirmation"])
+def test_a_blank_confirmation_phrase_is_refused_when_constructed_directly(name: str) -> None:
+    with pytest.raises(ValidationError, match="pattern"):
+        Settings(**{name: " " * 12})  # type: ignore[arg-type]
+
+
+def test_changing_a_setting_through_a_new_instance_is_validated() -> None:
+    settings = Settings()
+    changed = Settings(**{**settings.model_dump(), "provider_timeout_s": 12.5})
+    assert changed.provider_timeout_s == 12.5
+    with pytest.raises(ValidationError):
+        Settings(**{**settings.model_dump(), "provider_timeout_s": -5})
 
 
 def test_a_bad_money_variable_is_named_in_the_error() -> None:

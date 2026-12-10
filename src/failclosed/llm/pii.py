@@ -15,37 +15,54 @@ and joiners, soft hyphens, direction marks) are dropped, every Unicode space bec
 plain space, and a code point whose NFKC form is one or two ASCII characters takes that
 form (fullwidth letters and digits, mathematical letters, the ``fi`` ligature). Every
 other code point is copied as it is, so the shadow is at most twice as long as the text.
-An index map leads each shadow position back to the original. Every rule below is matched on the
-shadow. Overlapping matches are merged into one span, labelled by the match that starts
-first (then the longest, then the rule listed first). The merged spans of the original,
-including any invisible characters inside them, are replaced.
+When the text holds a format character, a second shadow is built in which each one
+becomes a space instead: the first finds a value split by one (``4111<ZWSP>1111...``),
+the second a value glued to a word by one (``the<ZWSP>AKIA...``). An index map leads each
+shadow position back to the original. Every rule below is matched on every shadow.
+Overlapping matches are merged into one span of the original, labelled by the match that
+starts first (then the longest, then the rule listed first), and replaced, including any
+invisible characters inside it.
+
+The scan is then repeated on its own output until it finds nothing, so a value glued to
+one redacted before it (``123-45-6789sk-...``) is found as well, and scrubbing scrubbed
+text changes nothing. A later scan may take an earlier placeholder into a longer span.
+Text that still holds new matches after :data:`MAX_SCRUB_PASSES` scans (a chain of
+values glued to each other) is replaced whole by ``[redacted:unsettled]``.
 
 ============  ==========================================================================
 kind          covered shapes
 ============  ==========================================================================
 api_key       the value after a secret-named key: ``api_key=...``, ``secret: ...``,
               ``"token": "..."``. The key may carry identifier prefixes (``DB_PASSWORD``,
-              ``GITHUB_TOKEN``, ``aws_secret_access_key``, ``X-Api-Key``) or be written in
-              camelCase (``accessToken``, ``clientSecret``). Key names end in api key,
-              access/secret/private/signing/encryption key, secret, token, password,
-              passwd or passphrase. A quoted value may contain spaces and escaped quotes
-              and ends at its closing quote on the same line (without one, only its first
-              word counts); an unquoted value ends at the first space, quote, comma,
-              semicolon or brace. The value may start on the next line when the key's
-              line ends at the separator and the next line is indented and holds only the
-              value (a YAML block). A lone ``None``, ``null``, ``true``, ``false``,
-              ``enabled`` or ``disabled`` is left alone.
+              ``GITHUB_TOKEN``, ``aws_secret_access_key``, ``X-Api-Key``), be written in
+              camelCase or PascalCase (``accessToken``, ``clientSecret``, ``DBPassword``,
+              ``JWTSecret``), as words (``API Key:``, ``Secret Key:``), in backticks or
+              in markdown emphasis (``**Password:**``, ``*Password*:``). Key names end in
+              api key, access/secret/private/signing/encryption key, secret, token,
+              password, passwd or passphrase. A quoted value may contain spaces and escaped
+              quotes and ends at its closing quote on the same line (without one, only its
+              first word counts); an unquoted value ends at the first space, quote, comma,
+              semicolon or brace. The value may start on the next line when the key's line
+              ends at the separator or at a YAML block indicator (``|``, ``>-``), and the
+              next line is indented and holds only the value. A lone ``None``, ``null``,
+              ``nil``, ``undefined``, ``true``, ``false``, ``enabled`` or ``disabled`` is
+              left alone.
 auth_header   the credentials after ``Authorization:`` with a scheme (``Bearer``,
               ``Basic``, ``Token``, ``Digest``...) or, without one, a token-like value of
-              12+ characters with a digit that is not a function call; and, anywhere,
-              ``Bearer`` followed by a token of 16+ characters with a digit
+              12+ characters with a digit, then only ``=`` padding, that is not a function
+              call; and, anywhere, ``Bearer`` followed by a token of 16+ characters with a
+              digit
 jwt           three base64url segments, the first two starting ``eyJ``
 secret_token  prefixed keys and tokens: ``sk-...``, ``sk_live_``/``sk_test_``/
               ``rk_live_``..., ``ghp_``/``gho_``/``ghu_``/``ghs_``/``ghr_``,
-              ``github_pat_``, ``xoxb-``/``xoxp-``/``xoxa-``...
+              ``github_pat_``, ``xoxb-``/``xoxp-``/``xoxa-``..., ``glpat-``, ``hf_``,
+              ``whsec_``
 aws_key       ``AKIA``/``ASIA`` + 16 upper-case alphanumerics
-email         bounded-length local part and labels (linear-time regex)
-ssn           ``123-45-6789`` or ``123 45 6789`` (SSA-invalid area/group/serial excluded)
+email         bounded-length local part (64) and labels, letters of any script, ``@`` or
+              its URL form ``%40``; found from each ``@``, so linear time
+ssn           ``123-45-6789`` or ``123 45 6789`` (SSA-invalid area/group/serial excluded),
+              also with a dash right before or after it (``SSN-123-45-6789``) but not one
+              that joins it to more digits
 card          13-19 digits, Luhn-checked, alone or in groups joined by one or two spaces
               or by a dash. In a run of groups, every window of whole groups that holds
               13-19 digits and starts with a group of four or more digits (or is written
@@ -57,8 +74,13 @@ card          13-19 digits, Luhn-checked, alone or in groups joined by one or tw
               window must start like a payment card number: not with 0 or 7, with 1 only
               when 15 digits long, with 2 only in 2200-2204 or 2221-2720, and with 4 when
               13 digits long.
-ipv4          dotted quad with octets 0-255
-phone         US formats; international with a country code (``+44 20 7946 0123``)
+ipv4          dotted quad with octets 0-255, not right after ``v`` or ``version ``
+phone         US: ``(555) 123-4567``, ``555-123-4567``, ``555.123.4567``, ``555 123 4567``,
+              with an optional ``1``/``+1``; ten digits with no separator only in the NANP
+              shape (area code and exchange start with 2-9). International with a country
+              code: 10-15 digits written together, or 8-15 with single spaces, dots or
+              dashes and a trunk prefix or area code in parentheses (``+44 20 7946 0123``,
+              ``+44 (0)20 7946 0123``). Never part of a decimal number (``+152340.25``).
 ============  ==========================================================================
 
 Not covered, and passed through unchanged:
@@ -71,29 +93,46 @@ Not covered, and passed through unchanged:
   one-digit groups; and card numbers outside the prefixes above: those starting with 0
   or 7 (some fleet and fuel cards), with 1 and not 15 digits long, with 2 outside the two
   ranges, and 13-digit numbers that do not start with 4;
+* US phone numbers written as ten digits with no separator outside the NANP shape
+  (``5551234567``), and international ones of fewer than ten digits written together;
 * secrets in free text (``the password is hunter2``), in XML elements, inside URLs
   (``scheme://user:password@host``), in PEM blocks, or after a key whose name ends
-  otherwise (``SECRET_KEY_BASE=``, ``session=``, cookies) or is written in one case with
-  no separator (``DBPASSWORD``);
+  otherwise (``SECRET_KEY_BASE=``, ``session=``, cookies), is written in one case with no
+  separator (``DBPASSWORD``) or with more than one space (``API  Key``); and tokens with
+  prefixes other than those listed;
 * the rest of an unquoted value after its first space, of an unclosed quoted value after
-  its first word, and of any value that continues on the next line; a value on the next
-  line that is not indented or shares that line with other text;
-* emails written out in words (``jane at example dot com``);
+  its first word, and of any value that continues on the next line (a YAML block keeps
+  only its first line); a value on the next line that is not indented or shares that line
+  with other text;
+* emails written out in words (``jane at example dot com``), and the start of a local
+  part longer than 64 characters;
 * look-alike letters from other scripts (Cyrillic small a, U+0430, is not Latin ``a``),
-  invisible code points that are not format characters (combining marks, fillers), and
-  compatibility forms that are not short ASCII (``1/2`` written as one code point).
+  invisible code points that are not format characters (fillers, and combining marks
+  outside U+0300-U+036F), compatibility forms that are not short ASCII (``1/2`` written
+  as one code point), and a value with a format character inside it that another one
+  also glues to a word or number.
 
 It also errs the other way: a value after a secret-named key is redacted even when it is
-harmless (``token = get_token()``, ``max_token=1024``); a Luhn-valid number with a card
-prefix is redacted whatever it really is; and a list of numbers joined by spaces or
-dashes (four-digit codes, single digits) can hold a window that passes the checks by
-chance, which is redacted too.
+harmless (``token = get_token()``, ``max_token=1024``, ``Secret Key: rotate monthly``);
+a Luhn-valid number with a card prefix is redacted whatever it really is; a list of
+numbers joined by spaces or dashes can hold a window that passes the checks by chance,
+which is redacted too; and a phone shape is redacted whatever it is. Measured on
+synthetic financial text (rates are of lines altered, and illustrative): six
+space-separated four-digit index levels on a line, 27%; rows of five four-digit numbers
+aligned with two spaces, 13.5%; random 16-digit order ids, 6.6% (card); random ten-digit
+order ids or volumes, about 70% (phone, NANP-shaped); dotted quads that are not
+addresses (``2.16.15.2``), always (ipv4); hex hashes and UUIDs, under 0.5% (a digit run
+inside them). Epoch seconds and milliseconds, ISO timestamps, prices, signed P&L,
+comma-formatted amounts, option symbols, ``ACCT-DEMO-0001`` style ids and short quantity
+lists were not altered.
 
 :func:`scrub` walks nested payloads and **never raises**. It only descends into exact
 ``dict``/``list``/``tuple``/``set``/``frozenset`` structures via the built-in methods
 (user code such as an overridden ``items()`` or ``__str__`` is never run). Anything it
 cannot inspect is replaced by a placeholder rather than passed through. Cycles and
-excessive depth are cut. Strings over 1 MiB are truncated before scanning, which bounds
+excessive depth are cut. A whole number that reads as a card or a phone number is
+replaced by its placeholder string; other numbers pass unchanged. Strings longer than
+1 Mi code points (:data:`MAX_SCRUB_CHARS`) are truncated before scanning, which bounds
 the work; the dropped tail is never sent.
 """
 
@@ -115,6 +154,9 @@ from typing import cast
 
 MAX_SCRUB_CHARS = 1 << 20
 MAX_DEPTH = 32
+# Scans of one string, the last of which must find nothing new (see scrub_text). The count
+# is an illustrative example value: raise it if real text keeps ending as unsettled.
+MAX_SCRUB_PASSES = 4
 
 
 def _placeholder(kind: str) -> str:
@@ -205,58 +247,78 @@ class _Shadow:
         return self.origin(start), self.origin(end - 1) + 1
 
 
-def _shadow(text: str) -> _Shadow:
-    """Build the shadow copy of ``text`` that the rules are matched on."""
+def _shadow(text: str, folds: dict[str, str]) -> _Shadow:
+    """Build one shadow copy of ``text``, each code point in ``folds`` replaced by its fold."""
     starts, origins, lengths = array("q"), array("q"), array("q")
-    if text.isascii():  # ASCII folds to itself
-        return _Shadow(text, starts, origins, lengths)
-    chars = set(text)
-    _learn_folds(chars)
-    folding = [char for char in chars if ord(char) in _FOLDS]
-    if not folding:
-        return _Shadow(text, starts, origins, lengths)
-    uneven = {char: len(_FOLDS[ord(char)]) for char in folding if len(_FOLDS[ord(char)]) != 1}
+    uneven = {char: len(fold) for char, fold in folds.items() if len(fold) != 1}
     if uneven:
         pattern = re.compile("[" + "".join(re.escape(char) for char in uneven) + "]")
         origins.extend(map(re.Match.start, pattern.finditer(text)))
         lengths.extend(map(uneven.__getitem__, map(text.__getitem__, origins)))
         starts.extend(map(operator.add, origins, accumulate(map((-1).__add__, lengths), initial=0)))
-    return _Shadow(text.translate(_FOLDS), starts, origins, lengths)
+    table = {ord(char): fold for char, fold in folds.items()}
+    return _Shadow(text.translate(table) if table else text, starts, origins, lengths)
+
+
+def _shadows(text: str) -> tuple[_Shadow, ...]:
+    """The shadow copies of ``text`` that the rules are matched on.
+
+    The first drops format characters, so a value split by one is whole. When the text
+    holds any, a second turns each into a space instead, so a value glued to a word or a
+    number by one still starts and ends at a boundary.
+    """
+    if text.isascii():  # ASCII folds to itself
+        return (_shadow(text, {}),)
+    chars = set(text)
+    _learn_folds(chars)
+    folds = {char: _FOLDS[ord(char)] for char in chars if ord(char) in _FOLDS}
+    if "" not in folds.values():
+        return (_shadow(text, folds),)
+    spaced = {char: fold or " " for char, fold in folds.items()}
+    return _shadow(text, folds), _shadow(text, spaced)
 
 
 # --------------------------------------------------------------------------- rules
 
 _NOT_A_PLACEHOLDER = r"(?!\[redacted:)"
 _KEY_NAME_ENDINGS = (
-    r"(?:api[_-]?key|apikey|(?:access|secret|private|signing|encryption)[_-]?key"
+    r"(?:api[ _-]?key|(?:access|secret|private|signing|encryption)[ _-]?key"
     r"|secret|token|password|passwd|passphrase)"
 )
 # The key name ends an identifier: nothing alphanumeric before it (DB_PASSWORD, X-Api-Key),
-# or a camelCase hump (accessToken, clientSecret).
-_KEY_NAME_START = r"(?:(?<![A-Za-z0-9])|(?-i:(?<=[a-z0-9])(?=[A-Z])))"
+# a camelCase hump (accessToken, clientSecret) or the last capital of an acronym before a
+# capitalised word (DBPassword, JWTSecret).
+_KEY_NAME_START = r"(?:(?<![A-Za-z0-9])|(?-i:(?<=[a-z0-9])(?=[A-Z]))|(?-i:(?<=[A-Z])(?=[A-Z][a-z])))"
+# Between the key and its value: a closing quote or backtick, or markdown emphasis
+# (``**Password:**``, ``*Password*:``), then the separator.
+_KEY_SEPARATOR = r"(?:[\"'`]|[*_]{1,2})?\s*(?:=>|:=|[:=])(?:[*_]{1,2}(?=\s))?[ \t]*"
 _NOT_A_LITERAL = r"(?!(?:none|null|nil|true|false|undefined|enabled|disabled)(?:[\s\"',;{})\]]|$))"
-# A value may start on the next line when the key's line ends at the separator, the next
-# line is indented, and the value is all that line holds (a YAML block, not prose).
+# A value may start on the next line when the key's line ends at the separator (or at a
+# YAML block indicator, ``|`` or ``>``), the next line is indented, and the value is all
+# that line holds (a YAML block, not prose).
+_BLOCK_INDICATOR = r"(?:[|>][1-9+-]{0,2}[ \t]*(?=\r?\n))?"
 _NEXT_LINE = r"(?P<next_line>\r?\n[ \t]+(?![A-Za-z_][\w.-]*[ \t]*[:=]))?"
 _WHOLE_LINE = r"(?(next_line)(?=[ \t]*(?:\r?\n|$)))"
 _API_KEY_RE = re.compile(
-    rf"(?i){_KEY_NAME_START}{_KEY_NAME_ENDINGS}[\"']?\s*(?:=>|:=|[:=])[ \t]*{_NEXT_LINE}"
+    rf"(?i){_KEY_NAME_START}{_KEY_NAME_ENDINGS}{_KEY_SEPARATOR}{_BLOCK_INDICATOR}{_NEXT_LINE}"
     rf"(?:\"{_NOT_A_PLACEHOLDER}(?P<double>(?:[^\"\\\n]|\\.)+)\""
     rf"|'{_NOT_A_PLACEHOLDER}(?P<single>(?:[^'\\\n]|\\.)+)'"
     rf"|[\"']{_NOT_A_PLACEHOLDER}(?P<unclosed>[^\s\"',;{{}}]{{4,}})"
     rf"|{_NOT_A_PLACEHOLDER}{_NOT_A_LITERAL}(?P<bare>[^\s\"',;{{}}]{{4,}})){_WHOLE_LINE}"
 )
 # With a known scheme any credential counts; without one, only a token-like value does
-# (12+ token characters with a digit, not followed by a call's parenthesis), so
-# ``authorization: see below`` and ``authorization = base64.decodebytes(raw)`` are left alone.
+# (12+ token characters with a digit, then only ``=`` padding, not followed by a call's
+# parenthesis), so ``authorization: see below`` and ``authorization =
+# base64.decodebytes(raw)`` are left alone. Every scan stops at the next ``=`` or space,
+# which keeps the rule linear on a long run of keys.
 _AUTH_HEADER_RE = re.compile(
     r"(?i)(?<![A-Za-z0-9])authorization[\"']?[ \t]*[:=][ \t]*[\"']?"
     rf"(?:(?:bearer|basic|token|digest|negotiate|apikey|dpop)[ \t]+{_NOT_A_PLACEHOLDER}"
     r"(?P<value>[^\s\"',;]{4,})"
-    r"|(?P<bare>(?=[A-Za-z0-9._~+/=-]*\d)[A-Za-z0-9._~+/=-]{12,}+(?!\()))"
+    r"|(?P<bare>(?=[A-Za-z0-9._~+/-]*\d)[A-Za-z0-9._~+/-]{12,}+=*+(?!\()))"
 )
 _BEARER_RE = re.compile(
-    r"(?i)(?<![A-Za-z0-9_-])bearer[ \t]+(?P<value>(?=[A-Za-z0-9._~+/-]*\d)[A-Za-z0-9._~+/-]{16,}=*)"
+    r"(?i)(?<![A-Za-z0-9_-])bearer[ \t]+(?P<value>(?=[A-Za-z0-9._~+/-]*\d)[A-Za-z0-9._~+/-]{16,}+=*+)"
 )
 _JWT_RE = re.compile(r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_=-]*")
 _SECRET_TOKEN_RE = re.compile(
@@ -266,14 +328,24 @@ _SECRET_TOKEN_RE = re.compile(
     r"|gh[pousr]_[A-Za-z0-9]{20,}"
     r"|github_pat_[A-Za-z0-9_]{20,}"
     r"|xox[abposr]-(?=[A-Za-z0-9-]*\d)[A-Za-z0-9-]{10,}"
+    r"|glpat-[A-Za-z0-9_-]{20,}"
+    r"|hf_[A-Za-z0-9]{30,}"
+    r"|whsec_[A-Za-z0-9+/=]{20,}"
     r")"
 )
 _AWS_KEY_RE = re.compile(r"(?<![A-Za-z0-9])(?:AKIA|ASIA)[A-Z0-9]{16}(?![A-Za-z0-9])")
-_EMAIL_RE = re.compile(r"[A-Za-z0-9._%+\-]{1,64}@(?:[A-Za-z0-9\-]{1,63}\.){1,8}[A-Za-z]{2,24}")
+# Emails are found from each ``@``, or ``%40`` (an ``@`` written in a URL): the labels
+# after it, then up to 64 local-part characters before it. Letters of any script, and the
+# combining accents of U+0300-U+036F, count in both.
+_EMAIL_AT_RE = re.compile(r"@|%40")
+_EMAIL_DOMAIN_RE = re.compile(r"(?:[\w\-\u0300-\u036f]{1,63}\.){1,8}[^\W\d_]{2,24}")
+_EMAIL_LOCAL_MAX = 64  # illustrative; the longest local part the email standard allows
 _DASHES = "\\-\u2010-\u2015\u2212"
+# A dash may stand right before or after the number (``SSN-123-45-6789``), but not one that
+# joins it to more digits (``300-177-47-6168``).
 _SSN_RE = re.compile(
-    rf"(?<![\d{_DASHES}])(?!000|666|9\d\d)\d{{3}}(?P<sep>[ {_DASHES}])(?!00)\d{{2}}(?P=sep)"
-    rf"(?!0000)\d{{4}}(?![\d{_DASHES}])"
+    rf"(?<!\d)(?<!\d[{_DASHES}])(?!000|666|9\d\d)\d{{3}}(?P<sep>[ {_DASHES}])(?!00)\d{{2}}(?P=sep)"
+    rf"(?!0000)\d{{4}}(?!\d)(?![{_DASHES}]\d)"
 )
 # Digit groups joined by one or two spaces, or by a dash with optional spaces around it,
 # up to _RUN_GROUPS of them at a time. Digits on either side of a decimal point belong to
@@ -287,12 +359,24 @@ _DIGIT_RUN_RE = re.compile(
 )
 _DIGIT_GROUP_RE = re.compile(r"\d+")
 _OCTET = r"(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)"
-_IPV4_RE = re.compile(rf"(?<![\d.]){_OCTET}(?:\.{_OCTET}){{3}}(?![\d.])")
+# Not right after a ``v`` or ``version ``: ``v2.16.15.2`` is a release, not an address.
+_IPV4_RE = re.compile(rf"(?<![\d.vV])(?<!(?i:version) ){_OCTET}(?:\.{_OCTET}){{3}}(?![\d.])")
+_US_START = r"(?<![\w+])(?<!\d\.)"
 _PHONE_RE = re.compile(
-    r"(?<![\w+])(?:\+?1[ .-]?)?(?:\(\d{3}\)\s?|\d{3}[ .-]?)\d{3}[ .-]?\d{4}(?!\d)"
-    # International, with a country code: 8-15 digits, single separators allowed between
-    # them (``+14155550123``, ``+44 20 7946 0123``, ``+49-30-1234-5678``).
-    r"|(?<![\w+])\+[1-9](?:[ .-]?\d){7,14}(?![\d])"
+    # US: ``(555) 123-4567``, ``555-123-4567``, ``555.123.4567``, ``555 123 4567``, with an
+    # optional ``1`` or ``+1`` in front. Ten digits with no separator count only in the
+    # shape of a NANP number (area code and exchange start with 2-9), so epoch seconds,
+    # which start with 1, are left alone. Never part of a decimal number. An opening
+    # parenthesis is boundary enough, whatever stands before it.
+    rf"(?:{_US_START}\+?1[ .-]?)?\(\d{{3}}\)\s?\d{{3}}[ .-]?\d{{4}}(?!\d)(?!\.\d)"
+    rf"|{_US_START}(?:\+?1[ .-]?)?(?:\d{{3}}[ .-]\d{{3}}[ .-]?|\d{{6}}[ .-]|[2-9]\d{{2}}[2-9]\d{{2}})"
+    r"\d{4}(?!\d)(?!\.\d)"
+    # International, with a country code: 10-15 digits written together (``+14155550123``),
+    # or 8-15 digits with single separators between them, a trunk prefix or an area code
+    # in parentheses (``+44 20 7946 0123``, ``+44 (0)20 7946 0123``, ``+49-30-1234-5678``).
+    # A signed decimal (``+152340.25``) is not a phone number.
+    r"|(?<![\w+])\+(?!\d+\.\d+(?![ .-]?\d))[1-9]"
+    r"(?:\d{9,14}|(?=\d{0,13}[ .()-]\(?\d)(?:\)?[ .-]?\(?\d){7,14})(?!\d)(?!\.\d)"
 )
 
 _Span = tuple[int, int]
@@ -428,6 +512,28 @@ def _cards_among(text: str, groups: list[_Span]) -> Iterator[_Span]:
             yield piece[first][0], piece[stop - 1][1]
 
 
+def _in_email_local_part(char: str) -> bool:
+    """Whether ``char`` may stand in an email's local part: a word character, ``.%+-`` or an accent."""
+    return char.isalnum() or char in "_.%+-" or "\u0300" <= char <= "\u036f"
+
+
+def _find_emails(text: str) -> Iterator[_Span]:
+    """Emails, found from each ``@`` so the cost does not depend on the length of words."""
+    floor = 0
+    for at in _EMAIL_AT_RE.finditer(text):
+        if at.start() < floor:
+            continue
+        domain = _EMAIL_DOMAIN_RE.match(text, at.end())
+        if domain is None:
+            continue
+        start, limit = at.start(), max(floor, at.start() - _EMAIL_LOCAL_MAX)
+        while start > limit and _in_email_local_part(text[start - 1]):
+            start -= 1
+        if start < at.start():
+            yield start, domain.end()
+            floor = domain.end()
+
+
 def _find_cards(text: str) -> Iterator[_Span]:
     position = 0
     while (run := _DIGIT_RUN_RE.search(text, position)) is not None:
@@ -445,7 +551,7 @@ _RULES: tuple[tuple[str, Callable[[str], Iterator[_Span]]], ...] = (
     ("jwt", _regex_finder(_JWT_RE)),
     ("secret_token", _regex_finder(_SECRET_TOKEN_RE)),
     ("aws_key", _regex_finder(_AWS_KEY_RE)),
-    ("email", _regex_finder(_EMAIL_RE)),
+    ("email", _find_emails),
     ("ssn", _regex_finder(_SSN_RE)),
     ("card", _find_cards),
     ("ipv4", _regex_finder(_IPV4_RE)),
@@ -453,17 +559,20 @@ _RULES: tuple[tuple[str, Callable[[str], Iterator[_Span]]], ...] = (
 )
 
 
-def _redactions(shadow: str) -> list[tuple[int, int, str]]:
-    """Every rule's matches, overlapping ones merged into one span.
+def _redactions(text: str) -> list[tuple[int, int, str]]:
+    """Every rule's matches on every shadow of ``text``, as merged spans of ``text``.
 
-    A merged span is labelled by the match that starts first, then the longest, then the
-    rule listed first. Every match of every rule lies wholly inside one returned span.
+    Overlapping matches are merged into one span, labelled by the match that starts first,
+    then the longest, then the rule listed first. Every match of every rule lies wholly
+    inside one returned span.
     """
     found = sorted(
-        (start, start - end, priority, kind)
+        (first, first - stop, priority, kind)
+        for shadow in _shadows(text)
         for priority, (kind, finder) in enumerate(_RULES)
-        for start, end in finder(shadow)
+        for start, end in finder(shadow.text)
         if end > start
+        for first, stop in (shadow.original_span(start, end),)
     )
     spans: list[tuple[int, int, str]] = []
     for start, negative_length, _, kind in found:
@@ -499,41 +608,53 @@ class ScrubReport:
 def scrub_text(text: str) -> tuple[str, ScrubReport]:
     """Scrub one string.
 
-    Matching runs on a normalised shadow copy; the result differs from the input only
-    inside the redacted spans (see the module docstring).
+    Matching runs on normalised shadow copies; the result differs from the input only
+    inside the redacted spans (see the module docstring). The scan is repeated on its own
+    output until it finds nothing, so a value glued to one redacted before it is found too.
+    Text that still holds new matches after :data:`MAX_SCRUB_PASSES` scans is replaced
+    whole by ``[redacted:unsettled]``.
 
     Args:
-        text: Input text (truncated to 1 MiB first).
+        text: Input text (truncated to its first 1 Mi code points first).
 
     Returns:
         The scrubbed text and a report.
     """
     report = ScrubReport()
     plain = str.__str__(text)
-    original = plain[:MAX_SCRUB_CHARS]
+    current = plain[:MAX_SCRUB_CHARS]
     if len(plain) > MAX_SCRUB_CHARS:
         report.counts["truncated"] += 1
-    shadow = _shadow(original)
-    pieces: list[str] = []
-    cursor = 0
-    for start, end, kind in _redactions(shadow.text):
-        first, stop = shadow.original_span(start, end)
-        # Two spans can meet inside one original code point that folded to several.
-        first = max(first, cursor)
-        if stop <= first:
-            continue
-        pieces += (original[cursor:first], _placeholder(kind))
-        cursor = stop
-        report.counts[kind] += 1
-    pieces.append(original[cursor:])
-    return "".join(pieces), report
+    for _ in range(MAX_SCRUB_PASSES):
+        spans = _redactions(current)
+        if not spans:
+            return current, report
+        pieces: list[str] = []
+        cursor = 0
+        for first, stop, kind in spans:
+            pieces += (current[cursor:first], _placeholder(kind))
+            cursor = stop
+            report.counts[kind] += 1
+        pieces.append(current[cursor:])
+        current = "".join(pieces)
+    report.counts["unsettled"] += 1
+    return _placeholder("unsettled"), report
 
 
 _PASSTHROUGH = (bool, int, float, Decimal, type(None))
+# Whole numbers with this many digits are read as text: a card (13-19 digits) or a phone
+# number (10 or 11) can be stored as a number. Shorter or longer ones cannot be either.
+_NUMBER_TEXT_RANGE = (10**9, 10**19)
 
 
 def scrub(value: object) -> tuple[object, ScrubReport]:
     """Scrub any JSON-like payload. Never raises.
+
+    Strings are scrubbed with :func:`scrub_text`. A whole number (``int``) of 10 to 19
+    digits is read as its digits, and replaced by the placeholder string when they are a
+    card or a phone number (``4111111111111111`` becomes ``"[redacted:card]"``). Other
+    numbers, ``bool`` and ``None`` pass unchanged: a float or a ``Decimal`` is never a
+    covered value, so serialise a payload and scrub the text if its numbers may be one.
 
     Args:
         value: A string, number, ``None``, or nested dict/list/tuple/set of those.
@@ -553,7 +674,7 @@ def _walk(value: object, report: ScrubReport, *, depth: int, seen: set[int]) -> 
         report.merge(sub)
         return text
     if type(value) in _PASSTHROUGH:
-        return value
+        return _number(value, report)
     if depth >= MAX_DEPTH:
         report.counts["too_deep"] += 1
         return _placeholder("too_deep")
@@ -598,9 +719,21 @@ def _key(key: object, report: ScrubReport) -> object:
         report.merge(sub)
         return text
     if type(key) in _PASSTHROUGH:
-        return key
+        return _number(key, report)
     report.counts["unsupported"] += 1
     return _placeholder("unsupported_key")
+
+
+def _number(value: object, report: ScrubReport) -> object:
+    """A passthrough value, or the scrubbed text of a whole number that reads as a covered value."""
+    low, high = _NUMBER_TEXT_RANGE
+    if type(value) is not int or not low <= abs(value) < high:
+        return value
+    text, sub = scrub_text(str(value))
+    if not sub.total:
+        return value
+    report.merge(sub)
+    return text
 
 
 def _hashable(value: object) -> object:

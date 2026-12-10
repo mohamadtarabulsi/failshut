@@ -89,6 +89,32 @@ async def test_listed_cards_and_camel_case_keys_never_reach_the_provider(infra: 
     assert response.pii_redactions == 5
 
 
+async def test_labels_glued_values_and_live_numbers_reach_the_provider_as_intended(infra: Fixtures) -> None:
+    stack = build_stack(*infra)
+    aws_shaped = "AKIA" + "TESTONLY" + "ABCDEFGH"  # the shape of a key, not a key
+    token = "abcd1234" + "efgh5678"
+    prompt = (
+        f"Rotate this. API Key: {token}\n**Password:** {token}\n"
+        f"creds for the job\u200b{aws_shaped}\ncall me\u200b555-123-4567\n"
+        '{"time": 1733832000, "pnl": "+152340.25"}'
+    )
+    response = await stack.gateway.complete(ask(prompt))
+    assert stack.primary.calls[0].messages[0].content == (
+        "Rotate this. API Key: [redacted:api_key]\n**Password:** [redacted:api_key]\n"
+        "creds for the job\u200b[redacted:aws_key]\ncall me\u200b[redacted:phone]\n"
+        '{"time": 1733832000, "pnl": "+152340.25"}'
+    )
+    assert response.pii_redactions == 4
+
+
+async def test_a_long_message_of_authorization_keys_does_not_stall_the_gateway(infra: Fixtures) -> None:
+    stack = build_stack(*infra)
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    await stack.gateway.complete(ask(("authorization=" * 15_000)[:200_000]))
+    assert loop.time() - started < 5.0  # an illustrative budget, far under the old stall
+
+
 # Illustrative rates: the long-context card doubles every rate above 2,000 prompt tokens.
 LONG_PRICED = ModelPrice(
     input_per_mtok=Decimal("3"),
