@@ -81,6 +81,8 @@ max-complexity = 10
 
 [tool.ruff.lint.per-file-ignores]
 "tests/**" = ["D", "ANN", "S101", "S106", "S105", "S311", "PLR0915", "PLC0415"]
+# Fixed argv lists for git in throwaway repositories.
+"tests/tools/**" = ["S603", "S607"]
 "tools/**" = ["S603", "S607"]
 
 # --------------------------------------------------------------------------- mypy
@@ -115,5 +117,12 @@ src_paths = ["src/failclosed"]
 test_paths = ["tests"]
 test_command = ["python", "-m", "pytest", "-x", "-q", "-p", "no:cacheprovider"]
 mutant_timeout_s = 120
+# The gate's own tests build throwaway repositories; they never execute src/.
+exclude_tests = ["tests/tools/*"]
 # Leave empty to run tests on the host; set to an image name to run each mutant inside it.
 runner_image = ""
+
+# --------------------------------------------------------------------------- point-in-time check
+[tool.failclosed.pit]
+tables = ["pit_observations"]
+paths = ["src", "demo", "tools"]
