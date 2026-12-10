@@ -314,9 +314,12 @@ Each decision has an ADR in [`docs/adr`](docs/adr).
   than per test, every run is a fresh interpreter, and a mutant that breaks collection is
   reported as undecidable (exit 2), never as killed.
 - **The point-in-time scan is lexical.** It is not a SQL parser: the obvious parser is
-  GPL-licensed and this project keeps to permissive dependencies. It catches the common
-  mistake (a read bounded on event time but not on knowledge time). The bitemporal store
-  and its tests cover the semantics.
+  GPL-licensed and this project keeps to permissive dependencies. It checks every query
+  block in Python strings and `.sql` files, treats an interpolated table name as a
+  point-in-time table, and counts a bound only where it filters the table (an outer
+  join's `ON` clause does not filter its preserved side). It catches unbounded reads in
+  the shapes listed in [`docs/ci-gates.md`](docs/ci-gates.md) and states its limits there.
+  The bitemporal store and its tests cover the semantics.
 
 ## How to run this repository
 

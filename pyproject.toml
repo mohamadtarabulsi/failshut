@@ -102,8 +102,8 @@ max-complexity = 10
 
 [tool.ruff.lint.per-file-ignores]
 "tests/**" = ["D", "ANN", "S101", "S106", "S105", "S311", "PLR0915", "PLC0415"]
-# Fixed argv lists for git in throwaway repositories.
-"tests/tools/**" = ["S603", "S607"]
+# Fixed argv lists for git in throwaway repositories; SQL text is the scanner's test input.
+"tests/tools/**" = ["S603", "S607", "S608"]
 "tools/**" = ["S603", "S607"]
 "src/failclosed/tools/**" = ["S603", "S607"]
 
@@ -145,4 +145,9 @@ runner_image = ""
 # --------------------------------------------------------------------------- point-in-time check
 [tool.failclosed.pit]
 tables = ["pit_observations"]
-paths = ["src", "demo", "tools"]
+# Python and .sql files. .git, .venv, site-packages, node_modules, __pycache__ and directories
+# that hold a pyvenv.cfg are always skipped; build, dist and venv unless they hold an __init__.py.
+paths = ["src", "demo", "tools", "examples"]
+exclude = []
+event_column = "event_time"
+knowledge_column = "knowledge_time"
