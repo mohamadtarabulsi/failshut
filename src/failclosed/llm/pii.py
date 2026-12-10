@@ -17,17 +17,26 @@ form (fullwidth letters and digits, mathematical letters, the ``fi`` ligature). 
 other code point is copied as it is, so the shadow is at most twice as long as the text.
 When the text holds a format character, a second shadow is built in which each one
 becomes a space instead: the first finds a value split by one (``4111<ZWSP>1111...``),
-the second a value glued to a word by one (``the<ZWSP>AKIA...``). When the text holds a
-backslash, a third shadow reads it as escaped text (a JSON string, a structured log
-record, a string literal, or one of those inside another): every backslash is dropped
-and an escaped ``n``, ``r`` or ``t`` becomes that line break or tab, so
-``{\"password\": \"...\"}`` reads as ``{"password": "..."}`` and the ``n`` of ``\n``
-is not glued to the value after it. An index map leads each shadow position back to the
-original. Every rule below is matched on every shadow. A match takes in the backslashes
-right before it (so no ``\[redacted:...]`` is left), and overlapping matches are merged
-into one span of the original, labelled by the match that starts first (then the
-longest, then the rule listed first), and replaced, including any invisible characters
-inside it.
+the second a value glued to a word by one (``the<ZWSP>AKIA...``). When the first holds an
+escape (a backslash before ASCII punctuation, before ``n``, ``r`` or ``t``, or before the
+``u`` of ``\uXXXX``), more shadows read it as escaped text (a JSON string, a structured
+log record, a string literal, or one of those inside another): each escape loses its
+backslash, and an escaped ``n``, ``r`` or ``t`` becomes that line break or tab, so
+``{\"password\": \"...\"}`` reads as ``{"password": "..."}`` and the ``n`` of ``\n`` is
+not glued to the value after it. One such shadow drops every run of backslashes before an
+escaped character at once, which reads any number of levels, and layers that escape
+differently (a Python repr doubles backslashes but leaves double quotes alone). Up to
+three more read one level at a time, so a quote escaped inside a value one level down
+(``\\\"``) is still an escaped quote there, not the value's end, while an escaped
+backslash right before a quote that is not escaped (``\\"``, a value that ends in a
+backslash) does not escape it. A backslash before anything else escapes nothing and stays
+(``C:\Users``, the ``\`` a LaTeX row break ``\\`` reads as), so the numbers it separates
+stay apart. An index map leads each shadow position back to the original. Every rule is
+matched on every shadow. A match takes in the backslashes right before it (so no
+``\[redacted:...]`` is left) and the character escaped by a backslash it ends with (so
+no quote is left bare), and overlapping matches are merged into one span of the original,
+labelled by the match that starts first (then the longest, then the rule listed first),
+and replaced, including any invisible characters inside it.
 
 The scan is then repeated on its own output until it finds nothing, so a value glued to
 one redacted before it (``123-45-6789sk-...``) is found as well, and scrubbing scrubbed
@@ -52,11 +61,17 @@ api_key       the value after a secret-named key: ``api_key=...``, ``secret: ...
               first word counts); it may be a prefixed or triple-quoted literal
               (``b'...'``, ``r"..."``, C# ``@"..."``, ``'''...'''``). An unquoted value ends
               at the first space, quote, comma, semicolon or brace; one that holds an
-              opening parenthesis is a call, and the rest of its line goes with it
-              (``os.getenv("API_KEY", "...")``). In a typed declaration
+              opening parenthesis is a call, which runs to its closing parenthesis, with
+              the quoted strings and up to three levels of parentheses inside it
+              (``os.getenv("API_KEY", "...")``), or, when that is not on its line, to the
+              end of the line (an escaped line break ends one too). In a typed declaration
               (``apiKey: string = "..."``, ``password: &str = ...``,
               ``api_key: SecretStr = SecretStr("...")``) the type and the value after ``=``
-              are redacted together. The value may start on the next line when the key's line
+              are redacted together; a type is a name with type arguments or ``?``, ``*``
+              and ``[]`` after it, or a few of those joined by ``|`` or ``&``
+              (``str | None``, ``Map<string, number>``), never two plain words in a row.
+              A value that starts with a PEM private-key BEGIN line is the private_key
+              rule's. The value may start on the next line when the key's line
               ends at the separator or at a YAML block indicator (``|``, ``>-``), and the
               next line is indented and holds only the value. A lone ``None``, ``null``,
               ``nil``, ``undefined``, ``true``, ``false``, ``enabled`` or ``disabled`` is
@@ -77,10 +92,13 @@ private_key   a PEM private-key block: ``-----BEGIN ... PRIVATE KEY-----`` (RSA,
               ``-----END ... PRIVATE KEY-----`` line, whatever lies between (escaped line
               breaks and quotes of a JSON string, string literals joined across lines, a
               prefix on every log line, ``<br>`` breaks), as long as no other BEGIN line
-              comes first and the END line starts within 16 KiB (an illustrative bound).
-              Without such an END line it runs to the first character that cannot be in
-              the block (anything but base64 characters, white space, escaped or real
-              line breaks and header lines such as ``Proc-Type:``)
+              comes first, the END line starts within 16 KiB (an illustrative bound), and
+              what lies between reads as a key body: at least half of its lines that hold
+              a letter or a digit hold a run of 16 or more base64 characters (so prose
+              that names a BEGIN line and later an END line does not). Without such an
+              END line it runs to the first character that cannot be in the block
+              (anything but base64 characters, white space, escaped or real line breaks
+              and header lines such as ``Proc-Type:``)
 email         bounded-length local part (64) and labels, letters of any script, ``@`` or
               its URL form ``%40``; found from each ``@``, so linear time. The local part
               may hold ``_.%+-``, combining marks and an apostrophe between two letters
@@ -116,7 +134,8 @@ Not covered, and passed through unchanged:
 * personal names and postal addresses;
 * IBANs, bank account numbers and routing numbers;
 * 9-digit SSNs written without separators;
-* card numbers split by other characters (dots, slashes, tabs, three or more spaces),
+* card numbers split by other characters (dots, slashes, backslashes, tabs, three or more
+  spaces),
   written in groups of two or three digits, or one digit at a time among more than 40
   one-digit groups; and card numbers outside the prefixes above: those starting with 0
   or 7 (some fleet and fuel cards), with 1 and not 15 digits long, with 2 outside the two
@@ -140,8 +159,11 @@ Not covered, and passed through unchanged:
   next line that is not indented or shares that line with other text, and a
   triple-quoted value that starts on the next line;
 * percent-encoded text other than ``%40`` in an email and ``%2B`` in a phone number
-  (``api_key%3D...``), and JSON ``\uXXXX`` escapes of anything but a letter in an email
-  (an SSN with ``\u00a0`` between its groups);
+  (``api_key%3D...``), JSON ``\uXXXX`` escapes of anything but a letter in an email
+  (an SSN with ``\u00a0`` between its groups), and other escapes (``\x41``);
+* the rest of a quoted value after a quote escaped inside it, when the value is escaped
+  more than three levels deep or by layers that escape differently (a JSON string inside
+  a Python repr: ``'{"password": "a\\"b"}'``);
 * a token, a JWT or a phone number glued to a word by an underscore, which includes
   markdown emphasis written with underscores (``_sk-..._``);
 * emails written out in words (``jane at example dot com``), the start of a local part
@@ -154,23 +176,26 @@ Not covered, and passed through unchanged:
   character inside it that another one also glues to a word or number.
 
 It also errs the other way: a value after a secret-named key is redacted even when it is
-harmless (``token = get_token()``, ``max_token=1024``, ``Secret Key: rotate monthly``),
-a call takes the rest of its line with it, and a typed declaration loses its type too
-(``apiKey: string = ...``); a PEM private-key block takes everything up to its END line,
-up to 16 KiB of other text included; the escaped-text shadow reads every backslash as an
-escape, so ``C:\new`` holds a line break there; a Luhn-valid number with a card prefix is
-redacted whatever it really is; a list of numbers joined by spaces or dashes can hold a
-window that passes the checks by chance, which is redacted too; and a phone shape is
-redacted whatever it is. Measured on
-synthetic financial text (rates are of lines altered, and illustrative): six
+harmless (``token = get_token()``, ``max_token=1024``, ``Secret Key: rotate monthly``), a
+call takes its arguments with it, and one not closed on its line the rest of that line (in
+a one-line JSON document, the rest of the document), and a typed declaration loses its
+type too (``apiKey: string = ...``); a PEM private-key block whose body reads as one takes
+everything up to its END line, up to 16 KiB of other text included; escaped text is read
+wherever a backslash stands before punctuation or ``n``, ``r`` or ``t``, so ``C:\new``
+holds a line break there, and a value after an escaped line break counts as one at the
+start of a line; a Luhn-valid number with a card prefix is redacted whatever it really
+is; a list of numbers joined by spaces or dashes can hold a window that passes the checks
+by chance, which is redacted too; and a phone shape is redacted whatever it is. Measured
+on synthetic financial text (rates are of lines altered, and illustrative): six
 space-separated four-digit index levels on a line, 27%; rows of five four-digit numbers
 aligned with two spaces, 13.5%; random 16-digit order ids, 6.6% (card); random ten-digit
-order ids or volumes, about 70% (phone, NANP-shaped); dotted quads that are not
-addresses (``2.16.15.2``), always (ipv4), also at the end of a sentence; hex hashes and
-UUIDs, under 0.5% (a digit run inside them). Epoch seconds and milliseconds, ISO
-timestamps, prices, signed P&L, comma-formatted amounts, option symbols,
-``ACCT-DEMO-0001`` style ids, short quantity lists, certificates and public keys (also
-inside JSON strings) were not altered.
+order ids or volumes, about 70% (phone, NANP-shaped), also at the start of the rows of a
+CSV carried in a JSON string; dotted quads that are not addresses (``2.16.15.2``), always
+(ipv4), also at the end of a sentence; hex hashes and UUIDs, under 0.5% (a digit run
+inside them). Epoch seconds and milliseconds, ISO timestamps, prices, signed P&L,
+comma-formatted amounts, option symbols, ``ACCT-DEMO-0001`` style ids, short quantity
+lists, certificates and public keys (also inside JSON strings), Windows paths and LaTeX
+matrices of whole numbers were not altered.
 
 The cost is linear in the length of the text, and grows with the number of shadows and
 scans. Measured on one laptop core (illustrative): ordinary prose, logs and JSON take
@@ -185,7 +210,9 @@ cannot inspect is replaced by a placeholder rather than passed through. Cycles a
 excessive depth are cut. A whole number that reads as a card or a phone number is
 replaced by its placeholder string; other numbers pass unchanged. Two dict keys (or set
 elements) that scrub to the same string are kept apart, the later one with a suffix
-(``[redacted:email]#2``), and counted as ``renamed``: no entry is merged into another.
+(``[redacted:email]#2``), and counted as ``renamed``; a later set element that is a tuple
+or a frozenset and scrubs to one already in the set is replaced by its text (with a
+suffix if that is taken too), and counted the same way: no entry is merged into another.
 Strings longer than 1 Mi code points (:data:`MAX_SCRUB_CHARS`) are truncated before
 scanning, which bounds the work; the dropped tail is never sent.
 """
@@ -285,16 +312,19 @@ class _Shadow:
     starts: array[int]
     origins: array[int]
     lengths: array[int]
+    # The shadow this one was read from, when it was (a level of escaped text): positions
+    # are then led back through it as well.
+    base: _Shadow | None = None
 
     def origin(self, index: int) -> int:
         """The original position of the code point that produced shadow position ``index``."""
         entry = bisect_right(self.starts, index) - 1
         if entry < 0:
-            return index
-        start, origin, length = self.starts[entry], self.origins[entry], self.lengths[entry]
-        if index < start + length:
-            return origin
-        return origin + 1 + index - start - length
+            position = index
+        else:
+            start, origin, length = self.starts[entry], self.origins[entry], self.lengths[entry]
+            position = origin if index < start + length else origin + 1 + index - start - length
+        return position if self.base is None else self.base.origin(position)
 
     def original_span(self, start: int, end: int) -> tuple[int, int]:
         """The original span that produced the shadow span ``[start, end)``."""
@@ -314,12 +344,79 @@ def _shadow(text: str, folds: dict[str, str]) -> _Shadow:
     return _Shadow(text.translate(table) if table else text, starts, origins, lengths)
 
 
-def _with_escaped_breaks(text: str) -> str:
-    r"""``text`` with the letter of each escaped break (``\n``, ``\r``, ``\t``) made that break.
+# One escape of escaped text: a backslash before ASCII punctuation (``\"``, ``\\``, ``\/``,
+# ``\_``), before ``n``, ``r`` or ``t`` (a line break or a tab), or before the ``u`` of a
+# ``\uXXXX`` escape. A backslash before anything else (``C:\Users``, ``\begin``, a space)
+# escapes nothing and stays, so it still ends a digit run or a word.
+_ESCAPED = r"[!-/:-@\[-`{-~nrt]|u(?=[0-9A-Fa-f]{4})"
+_ESCAPE_RE = re.compile(rf"\\({_ESCAPED})")
+# A run of backslashes before an escaped character that is not a backslash: every level of
+# escapes at once.
+_ESCAPE_RUN_RE = re.compile(rf"(?<!\\)\\++((?!\\)(?:{_ESCAPED}))")
+_ESCAPED_BREAKS = {"n": "\n", "r": "\r", "t": "\t"}
+# Stands in a level of escaped text for a backslash that ends a value one level down (see
+# _read_escapes): a character no rule reads as an escape, a word or a digit.
+_LITERAL_BACKSLASH = "\x7f"
+# Levels of escaped text read one at a time, each in a shadow of its own: a value escaped
+# three times (JSON inside JSON inside JSON) is read whole (an illustrative bound).
+_ESCAPE_LEVELS = 3
 
-    Each replacement is one code point for one, so every position stays where it was.
+
+def _unescape(match: re.Match[str]) -> str:
+    char = match[1]
+    return _ESCAPED_BREAKS.get(char, char)
+
+
+def _flatten_escapes(shadow: _Shadow) -> _Shadow | None:
+    r"""``shadow`` with every run of backslashes before an escaped character dropped.
+
+    This reads every level of escapes at once (``\\\\\\\"`` reads as ``"``), so a value
+    escaped any number of times is found when it holds no quote of its own.
     """
-    return text.replace("\\n", "\\\n").replace("\\r", "\\\r").replace("\\t", "\\\t")
+    # One entry per run: where its escaped character lands, and the run's last backslash.
+    starts, origins = array("q"), array("q")
+    dropped = 0
+
+    def flatten(run: re.Match[str]) -> str:
+        nonlocal dropped
+        starts.append(run.start() - dropped)
+        origins.append(run.end() - 2)
+        dropped += run.end() - run.start() - 1
+        return _unescape(run)
+
+    text = _ESCAPE_RUN_RE.sub(flatten, shadow.text)
+    if not origins:
+        return None
+    lengths = array("q", bytes(origins.itemsize * len(origins)))
+    return _Shadow(text, starts, origins, lengths, base=shadow)
+
+
+def _read_escapes(shadow: _Shadow) -> _Shadow | None:
+    r"""``shadow`` read as escaped text one level down, or ``None`` when it holds no escape.
+
+    Each escape loses its backslash, and an escaped ``n``, ``r`` or ``t`` becomes the break
+    it stands for. ``\\\"`` (a quote escaped in a JSON string that is itself in a JSON
+    string) reads as ``\"``, so it is still an escaped quote inside a value, not the end of
+    it. An escaped backslash right before a double quote that is not escaped is a backslash
+    that ends a value one level down (``"...\\"`` in JSON), not an escape of that quote: it
+    reads as :data:`_LITERAL_BACKSLASH`, so the quote still ends the value.
+    """
+    text = shadow.text
+    drops = array("q")
+
+    def read(match: re.Match[str]) -> str:
+        drops.append(match.start())
+        char = match[1]
+        if char == "\\" and text.startswith('"', match.end()):
+            return _LITERAL_BACKSLASH
+        return _ESCAPED_BREAKS.get(char, char)
+
+    read_text = _ESCAPE_RE.sub(read, text)
+    if not drops:
+        return None
+    starts = array("q", map(operator.sub, drops, range(len(drops))))
+    lengths = array("q", bytes(drops.itemsize * len(drops)))
+    return _Shadow(read_text, starts, drops, lengths, base=shadow)
 
 
 def _shadows(text: str) -> tuple[_Shadow, ...]:
@@ -327,10 +424,11 @@ def _shadows(text: str) -> tuple[_Shadow, ...]:
 
     The first drops format characters, so a value split by one is whole. When the text
     holds any, a second turns each into a space instead, so a value glued to a word or a
-    number by one still starts and ends at a boundary. When the text holds a backslash, a
-    third reads it as escaped text (a JSON string, a log record, a string literal, or any
-    of those inside another): every backslash is dropped, and an escaped ``n``, ``r`` or
-    ``t`` becomes the break it stands for.
+    number by one still starts and ends at a boundary. When the first holds an escape, one
+    more drops every run of backslashes before an escaped character, and more read the
+    text as escaped text one level at a time (a JSON string, a log record, a string
+    literal), for up to :data:`_ESCAPE_LEVELS` levels (one of those inside another). A
+    level that reads as the flattened text is not matched again.
     """
     folds: dict[str, str] = {}
     if not text.isascii():  # ASCII folds to itself
@@ -340,8 +438,19 @@ def _shadows(text: str) -> tuple[_Shadow, ...]:
     shadows = [_shadow(text, folds)]
     if "" in folds.values():
         shadows.append(_shadow(text, {char: fold or " " for char, fold in folds.items()}))
-    if "\\" in text:
-        shadows.append(_shadow(_with_escaped_breaks(text), {**folds, "\\": ""}))
+    if "\\" not in shadows[0].text:
+        return tuple(shadows)
+    flat = _flatten_escapes(shadows[0])
+    if flat is None:
+        return tuple(shadows)
+    shadows.append(flat)
+    level: _Shadow | None = shadows[0]
+    for _ in range(_ESCAPE_LEVELS):
+        level = _read_escapes(level) if level is not None and "\\" in level.text else None
+        if level is None:
+            break
+        if level.text != flat.text:
+            shadows.append(level)
     return tuple(shadows)
 
 
@@ -371,13 +480,35 @@ _WHOLE_LINE = r"(?(next_line)(?=[ \t]*(?:\r?\n|$)))"
 _LITERAL_START = r"(?:[bBrRuUfF]{1,2}|@)?"
 _DOUBLE_QUOTED = r"(?:[^\"\\\n]|\\.)+"
 _SINGLE_QUOTED = r"(?:[^'\\\n]|\\.)+"
-# An unquoted value. One that holds an opening parenthesis is a call, and the rest of its
-# line goes with it, so a default argument (``os.getenv("API_KEY", "...")``) is covered.
-_BARE_VALUE = r"(?=[^\s\"',;{}]{4})[^\s\"',;{}(]*+(?:\([^\r\n]*+)?"
+# A call's arguments: quoted strings (any escape inside them, so ``"a)b"`` and ``"x\ny"``
+# are taken whole), other escapes, and any other character but a parenthesis or a line
+# break. An escaped line break (``\n`` in a JSON string) ends a line as a real one does.
+_CALL_STRING = r"\"(?:[^\"\\\r\n]|\\[^\r\n])*+\"|'(?:[^'\\\r\n]|\\[^\r\n])*+'"
+_CALL_ARGUMENT = rf"(?:{_CALL_STRING}|\\(?-i:[^nr\r\n])|[^()\\\r\n])"
+_REST_OF_LINE = r"(?:[^\\\r\n]|\\(?-i:[^nr\r\n]))*+"
+# A call runs to its closing parenthesis, through up to three levels of nested ones (an
+# illustrative bound). One not closed on its line takes the rest of that line, so a default
+# argument on it (``os.getenv("API_KEY", "...``) is covered either way.
+_CALL = (
+    rf"\((?:{_CALL_ARGUMENT}|\((?:{_CALL_ARGUMENT}|\((?:{_CALL_ARGUMENT})*+\))*+\))*+"
+    rf"(?:\)|{_REST_OF_LINE})"
+)
+# An unquoted value, ending at the first space, quote, comma, semicolon or brace, or a call.
+_BARE_VALUE = rf"(?=[^\s\"',;{{}}]{{4}})[^\s\"',;{{}}(]*+(?:{_CALL})?"
 # A type annotation between the key and ``=`` (``apiKey: string = "..."``, ``password: &str
 # = "..."``, ``api_key: SecretStr = SecretStr("...")``): the type and the value are redacted
-# together. A type of up to 60 characters is looked for (an illustrative bound).
-_TYPE = r"&?(?:'[A-Za-z_]\w*[ \t]+)?[A-Za-z_][\w.:\[\]<>|,?& \t]{0,60}?"
+# together. A type is a name (``str``, ``std::string``, ``&'static str``) with type
+# arguments (``Map<string, number>``, ``Optional[str]``, up to 60 characters: an
+# illustrative bound) or ``?``, ``*`` and ``[]`` after it, or a few of those joined by ``|``
+# or ``&`` (``str | None``). Two plain words in a row are never one, so prose with an
+# ``=`` later on (``Token: an expiry of t = 3600``) is not read as a type.
+_TYPE_NAME = r"(?:&(?:'[A-Za-z_]\w*[ \t]+)?(?:mut[ \t]+)?)?[A-Za-z_][\w.:]*+"
+_TYPE_SUFFIX = r"(?:<[\w.:&'|,?*<>\[\] \t]{1,60}>|\[[\w.:&'|,?*<>\[\] \t]{0,60}\]|[?*])*+"
+_TYPE = rf"{_TYPE_NAME}{_TYPE_SUFFIX}(?:[ \t]*[|&][ \t]*{_TYPE_NAME}{_TYPE_SUFFIX}){{0,4}}"
+# A value that starts with a PEM private-key BEGIN line is left to the private_key rule,
+# which reads the block to its END line, however the value is escaped or quoted.
+_PEM_LABEL = r"(?:[A-Z0-9]+ ){0,3}PRIVATE KEY(?: BLOCK)?"
+_NOT_A_KEY_BLOCK = rf"(?!{_LITERAL_START}(?:\"{{1,3}}|'{{1,3}})?(?-i:-----BEGIN {_PEM_LABEL}-----))"
 _TYPED_VALUE = (
     rf"{_TYPE}[ \t]*=(?![=>])[ \t]*"
     rf"(?:{_LITERAL_START}\"{_NOT_A_PLACEHOLDER}{_DOUBLE_QUOTED}\""
@@ -386,7 +517,7 @@ _TYPED_VALUE = (
 )
 _API_KEY_RE = re.compile(
     rf"(?i){_KEY_NAME_START}{_KEY_NAME_ENDINGS}{_KEY_SEPARATOR}{_BLOCK_INDICATOR}{_NEXT_LINE}"
-    rf"(?:{_NOT_A_PLACEHOLDER}{_NOT_A_LITERAL}(?P<typed>{_TYPED_VALUE})"
+    rf"{_NOT_A_KEY_BLOCK}(?:{_NOT_A_PLACEHOLDER}{_NOT_A_LITERAL}(?P<typed>{_TYPED_VALUE})"
     rf"|{_LITERAL_START}(?:\"\"(?=\"))?\"{_NOT_A_PLACEHOLDER}(?P<double>{_DOUBLE_QUOTED})\""
     rf"|{_LITERAL_START}(?:''(?='))?'{_NOT_A_PLACEHOLDER}(?P<single>{_SINGLE_QUOTED})'"
     rf"|{_LITERAL_START}[\"']{_NOT_A_PLACEHOLDER}(?P<unclosed>[^\s\"',;{{}}]{{4,}})"
@@ -420,14 +551,13 @@ _SECRET_TOKEN_RE = re.compile(
     r")"
 )
 _AWS_KEY_RE = re.compile(r"(?<![A-Za-z0-9])(?:AKIA|ASIA)[A-Z0-9]{16}(?![A-Za-z0-9])")
-# A PEM private-key block runs from its BEGIN line to the next END line, whatever lies
-# between (quotes and escapes of a JSON string, string literals joined across lines, a
-# prefix on every log line), provided no other BEGIN line comes first and the END line is
-# at most _PEM_REACH characters on. Without one, the block runs over what a key body holds:
-# white space or escaped line breaks (``\n`` in a JSON string), header lines
-# (``Proc-Type: 4,ENCRYPTED``) and base64 runs. Every part is possessive, so that costs
-# linear time.
-_PEM_LABEL = r"(?:[A-Z0-9]+ ){0,3}PRIVATE KEY(?: BLOCK)?"
+# A PEM private-key block runs from its BEGIN line to the next END line, whatever wraps
+# its body (quotes and escapes of a JSON string, string literals joined across lines, a
+# prefix on every log line), provided no other BEGIN line comes first, the END line is at
+# most _PEM_REACH characters on, and what lies between reads as a key body (see
+# _looks_like_key_body). Otherwise the block runs over what a key body holds: white space
+# or escaped line breaks (``\n`` in a JSON string), header lines (``Proc-Type:
+# 4,ENCRYPTED``) and base64 runs. Every part is possessive, so that costs linear time.
 _PEM_BEGIN_RE = re.compile(rf"-----BEGIN {_PEM_LABEL}-----")
 _PEM_END_RE = re.compile(rf"-----END {_PEM_LABEL}-----")
 _PEM_BODY_RE = re.compile(
@@ -436,6 +566,13 @@ _PEM_BODY_RE = re.compile(
 )
 # Room for an RSA-4096 key escaped twice, with a prefix on every line (illustrative).
 _PEM_REACH = 16 * 1024
+# Lines of a key body, however they are broken (a line break, escaped or not, or ``<br>``);
+# a line with a letter or a digit holds text, and a line of a key body holds a run of
+# base64 characters (also with ``\/`` escapes) as long as a quarter of a PEM line, or
+# longer (an illustrative bound).
+_PEM_LINE_BREAK_RE = re.compile(r"\r\n?|\n|\\+[rn]|<br\s*/?>", re.IGNORECASE)
+_PEM_TEXT_RE = re.compile(r"[A-Za-z0-9]")
+_PEM_RUN_RE = re.compile(r"[A-Za-z0-9+/=\\]{16}")
 # Emails are found from each ``@``, or ``%40`` (an ``@`` written in a URL): the labels
 # after it, then up to 64 local-part characters before it. Letters of any script count in
 # both, with the combining accents of U+0300-U+036F in the domain and any combining mark in
@@ -627,8 +764,9 @@ def _in_email_local_part(char: str) -> bool:
 
 
 # An apostrophe counts in a local part between two of its letters (``o'brien``), never at its
-# start, so ``name='jane@...'`` keeps its quote. A character after a backslash is escaped
-# (the ``n`` of ``\n``) and is never part of it.
+# start, so ``name='jane@...'`` keeps its quote. The letter of an escaped break (the ``n`` of
+# ``\n``) is never part of it; any other letter after a backslash is (``CORP\\jane@``).
+_ESCAPED_BREAK_LETTERS = "nrt"
 _EMAIL_APOSTROPHES = "'\u2019"
 
 
@@ -644,7 +782,7 @@ def _find_emails(text: str) -> Iterator[_Span]:
         start, limit = at.start(), max(floor, at.start() - _EMAIL_LOCAL_MAX)
         while (
             start > limit
-            and (start < 2 or text[start - 2] != "\\")
+            and (start < 2 or text[start - 2] != "\\" or text[start - 1] not in _ESCAPED_BREAK_LETTERS)
             and (
                 _in_email_local_part(text[start - 1])
                 or (
@@ -661,11 +799,22 @@ def _find_emails(text: str) -> Iterator[_Span]:
             floor = domain.end()
 
 
+def _looks_like_key_body(text: str) -> bool:
+    """Whether ``text``, found between a BEGIN line and an END line, reads as a key body.
+
+    At least half of its lines that hold text must hold a base64 run, whatever wraps them,
+    so prose that names a BEGIN line and later an END line is no key body.
+    """
+    lines = [line for line in _PEM_LINE_BREAK_RE.split(text) if _PEM_TEXT_RE.search(line)]
+    return 2 * sum(1 for line in lines if _PEM_RUN_RE.search(line)) >= len(lines)
+
+
 def _find_private_keys(text: str) -> Iterator[_Span]:
     """PEM private-key blocks, each from its BEGIN line to its END line or over its body.
 
-    Each search for an END line starts past the last one found, so the cost stays linear
-    however many BEGIN lines the text holds.
+    Each search for an END line starts past the last one found, and the text between a
+    BEGIN line and an END line is read for a key body at most once (no other BEGIN line lies
+    in it), so the cost stays linear however many BEGIN lines the text holds.
     """
     begins = list(_PEM_BEGIN_RE.finditer(text))
     end: re.Match[str] | None = None
@@ -677,7 +826,12 @@ def _find_private_keys(text: str) -> Iterator[_Span]:
         if not searched or (end is not None and end.start() < begin.end()):
             end, searched = _PEM_END_RE.search(text, begin.end()), True
         following = begins[index + 1].start() if index + 1 < len(begins) else len(text)
-        if end is not None and end.start() <= following and end.start() - begin.end() <= _PEM_REACH:
+        if (
+            end is not None
+            and end.start() <= following
+            and end.start() - begin.end() <= _PEM_REACH
+            and _looks_like_key_body(text[begin.end() : end.start()])
+        ):
             floor = end.end()
         else:
             body = _PEM_BODY_RE.match(text, begin.end())
@@ -728,15 +882,28 @@ def _escape_start(text: str, start: int) -> int:
     return start
 
 
+def _escape_end(text: str, end: int) -> int:
+    r"""Where a span ending at ``end`` ends once the character its last backslash escapes joins it.
+
+    A span that ended on such a backslash (``api_key=\\\"``: an odd run) would leave that
+    character unescaped (a bare quote inside a JSON string). It goes with the span.
+    """
+    run = 0
+    while run < _MAX_ESCAPES and run < end and text[end - run - 1] == "\\":
+        run += 1
+    return end + 1 if run % 2 and _ESCAPE_RE.match(text, end - 1) else end
+
+
 def _redactions(text: str) -> list[tuple[int, int, str]]:
     """Every rule's matches on every shadow of ``text``, as merged spans of ``text``.
 
-    A match takes in the backslashes right before it. Overlapping matches are merged into
-    one span, labelled by the match that starts first, then the longest, then the rule
-    listed first. Every match of every rule lies wholly inside one returned span.
+    A match takes in the backslashes right before it, and the character escaped by a
+    backslash it ends with. Overlapping matches are merged into one span, labelled by the
+    match that starts first, then the longest, then the rule listed first. Every match of
+    every rule lies wholly inside one returned span.
     """
     found = sorted(
-        (begin, begin - stop, priority, kind)
+        (begin, begin - _escape_end(text, stop), priority, kind)
         for shadow in _shadows(text)
         for priority, (kind, finder) in enumerate(_RULES)
         for start, end in finder(shadow.text)
@@ -897,14 +1064,20 @@ def _distinct(
 ) -> object:
     """``name``, or ``name#2``, ``name#3``... when an earlier key or element already scrubbed to it.
 
-    Two keys (or set elements) that scrub to one string would otherwise merge into one
-    entry, and a value would be lost without a trace. Only strings can collide: any other
-    key or element passes unchanged, and was already distinct.
+    Two keys (or set elements) that scrub to one value would otherwise merge into one entry,
+    and a value would be lost without a trace. A string gets the suffix. Any other value
+    can only collide as a set element that holds scrubbed strings (a tuple or a frozenset):
+    it is replaced by its text, scrubbed again, with the suffix. Every value here was built
+    by the walk from built-in types, so taking its text runs no caller code.
     """
-    if not issubclass(type(name), str) or name not in taken:
+    if name not in taken:
         return name
     report.counts["renamed"] += 1
-    text = cast(str, name)
+    if issubclass(type(name), str):
+        text = cast(str, name)
+    else:
+        text, sub = scrub_text(repr(name))
+        report.merge(sub)
     while text in taken:
         suffixes[text] += 1
         text = f"{text}#{suffixes[text] + 1}"

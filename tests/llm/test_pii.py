@@ -1196,3 +1196,215 @@ def test_scrub_keeps_every_entry_whose_key_scrubs_to_the_same_text() -> None:
     assert by_card == {"[redacted:card]": "first", "[redacted:card]#2": "second"}
     emails, _ = scrub(frozenset({"jane@example.com", "john@example.com"}))
     assert emails == frozenset({"[redacted:email]", "[redacted:email]#2"})
+
+
+# --------------------------------------------------------------------------- calls, types, levels
+
+
+@pytest.mark.parametrize(
+    ("text", "kept"),
+    [
+        (
+            json.dumps({"step": 3, "code": "token = auth.fetch_token()", "orders": [{"id": "ORD-000123"}]}),
+            '", "orders": [{"id": "ORD-000123"}]}',
+        ),
+        (
+            '{"detail":"token=refresh(old)","fill":{"id":"ORD-000124","qty":300,"px":"101.25"}}',
+            '","fill":{"id":"ORD-000124","qty":300,"px":"101.25"}}',
+        ),
+        (
+            "INFO password=check(user) ok; order=ORD-000123 qty=300 px=101.25",
+            " ok; order=ORD-000123 qty=300 px=101.25",
+        ),
+        (
+            json.dumps({"content": "self.token = client.refresh(self.token)\nqty = 300\n"}),
+            "\\nqty = 300\\n",
+        ),
+    ],
+    ids=["one-line-json", "json-log-record", "log-line", "escaped-line-break"],
+)
+def test_a_call_ends_at_its_closing_parenthesis(text: str, kept: str) -> None:
+    # A one-line JSON document or log record has no line break after the call: the rest of
+    # it (the open orders a tool returned) is not the call's.
+    out, report = scrub_text(text)
+    assert kept in out
+    assert report.counts == {"api_key": 1}
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        f'api_key = os.getenv("API_KEY", "{SECRET_VALUE}")  # the default for tests',
+        f'api_key = os.getenv("API_KEY", "a)b{SECRET_VALUE}")',
+        f"token = get(cfg.get('t'), default=load('{SECRET_VALUE}'))",
+        f'password = f(g(h(i("{SECRET_VALUE}"))))',
+        f'secret = load("{SECRET_VALUE}"',
+        json.dumps({"content": f'api_key = os.getenv("API_KEY", "a)b{SECRET_VALUE}")\nqty = 300\n'}),
+        json.dumps({"body": json.dumps({"content": f'token = load("{SECRET_VALUE}")\nqty = 300'})}),
+    ],
+    ids=["comment", "parenthesis-in-string", "nested", "too-deep", "unclosed", "escaped", "escaped-twice"],
+)
+def test_a_value_inside_a_call_is_redacted_with_the_call(text: str) -> None:
+    out, report = scrub_text(text)
+    assert SECRET_VALUE[:6] not in out.replace("\\", "")
+    assert SECRET_VALUE[-6:] not in out.replace("\\", "")
+    assert report.counts == {"api_key": 1}
+    assert scrub_text(out) == (out, pii.ScrubReport())
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("Token: an expiry of t = 3600 seconds, then refresh", None),
+        ("Password: at most 3 tries, then lockout = 15min for ACCT-DEMO-0001", None),
+        ("Token: refresh, then t = 3600", "Token: [redacted:api_key], then t = 3600"),
+        (
+            "API key: used for signing, e.g. signature = HMAC(secret, payload); price = 101.25",
+            "API key: [redacted:api_key] for signing, e.g. signature = HMAC(secret, payload); price = 101.25",
+        ),
+    ],
+    ids=["expiry", "lockout", "comma", "first-word"],
+)
+def test_prose_before_an_equals_sign_is_not_read_as_a_type(text: str, expected: str | None) -> None:
+    assert scrub_text(text)[0] == (text if expected is None else expected)
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        (f'api_key: Optional[str] = "{SECRET_VALUE}"', "api_key: [redacted:api_key]"),
+        (f'const API_KEY: &\'static str = "{SECRET_VALUE}";', "const API_KEY: [redacted:api_key];"),
+        (f'token: str | None = os.getenv("T", "{SECRET_VALUE}")', "token: [redacted:api_key]"),
+        (f'apiKey: Map<string, Array<number>> = "{SECRET_VALUE}";', "apiKey: [redacted:api_key];"),
+        (f'private token: string[] | undefined = "{SECRET_VALUE}";', "private token: [redacted:api_key];"),
+    ],
+    ids=["optional", "lifetime", "union-and-call", "nested-generic", "array-or-undefined"],
+)
+def test_types_with_arguments_and_unions_are_redacted_with_the_value(text: str, expected: str) -> None:
+    assert scrub_text(text) == (expected, pii.ScrubReport(Counter({"api_key": 1})))
+
+
+@pytest.mark.parametrize("depth", [1, 2, 3])
+@pytest.mark.parametrize(
+    "password",
+    [
+        "Q7mZ" + '"' + "p4vXw9tLk2s",
+        "Q7mZ" + "\\" + "p4vXw9tLk2s",
+        "Q7mZ" + "'/\t" + "p4vXw9tLk2s",
+        "Q7mZp4vXw9tLk2s" + "\\",
+    ],
+    ids=["quote", "backslash", "apostrophe-slash-tab", "ends-in-backslash"],
+)
+def test_a_secret_holding_an_escaped_character_is_redacted_whole_at_any_level(
+    depth: int, password: str
+) -> None:
+    # One level of escapes is read at a time, so a quote escaped inside the value one level
+    # down is still escaped, not the value's end, and a backslash that ends the value does
+    # not escape the quote after it: the field after it is kept, and every level parses.
+    text = json.dumps({"password": password, "account": "ACCT-DEMO-0001"})
+    for _ in range(depth - 1):
+        text = json.dumps({"level": "info", "body": text})
+    out, report = scrub_text(text)
+    assert "p4vXw9tLk2s" not in out
+    assert "Q7mZ" not in out
+    assert report.counts == {"api_key": 1}
+    for _ in range(depth - 1):
+        out = json.loads(out)["body"]
+    assert json.loads(out) == {"password": "[redacted:api_key]", "account": "ACCT-DEMO-0001"}
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        json.dumps({"log": repr(json.dumps({"value": f'api_key="{SECRET_VALUE}"'}))}),
+        json.dumps({"log": repr(json.dumps({"api_key": SECRET_VALUE}))}),
+        json.dumps({"a": json.dumps({"b": json.dumps({"c": json.dumps({"client_secret": SECRET_VALUE})})})}),
+    ],
+    ids=["repr-of-json-value", "repr-of-json", "four-levels"],
+)
+def test_a_value_escaped_by_layers_of_any_kind_is_redacted(text: str) -> None:
+    # A Python repr doubles backslashes but leaves double quotes alone, and four levels are
+    # more than are read one at a time: dropping every run of backslashes before an escaped
+    # character reads both.
+    out, report = scrub_text(text)
+    assert SECRET_VALUE not in out
+    assert report.total >= 1
+    json.loads(out)
+
+
+def test_random_passwords_in_json_inside_json_never_leave_a_piece() -> None:
+    rng = random.Random(20261214)
+    alphabet = "".join(map(chr, range(33, 127)))
+    for _ in range(400):
+        password = "".join(rng.choice(alphabet) for _ in range(16))
+        text = json.dumps(
+            {"msg": "login", "body": json.dumps({"user": "ACCT-DEMO-0001", "password": password})}
+        )
+        out, _ = scrub_text(text)
+        inner = json.loads(json.loads(out)["body"])
+        assert inner == {"user": "ACCT-DEMO-0001", "password": "[redacted:api_key]"}, text
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        r"$w = \begin{bmatrix} 15608 \\ 49487 \\ 14064 \\ 45314 \end{bmatrix}$",
+        r"path=C:\Users\analyst\nav\8965\3938\3723\9156.txt",
+        json.dumps({"path": r"D:\exports\nav\8965\3938\3723\9156.txt"}),
+    ],
+    ids=["latex-vector", "windows-path", "escaped-windows-path"],
+)
+def test_numbers_split_by_a_backslash_stay_apart(text: str) -> None:
+    # A backslash before a space or a digit escapes nothing: it stays between the numbers,
+    # which are not joined into a card.
+    assert scrub_text(text) == (text, pii.ScrubReport())
+
+
+def test_prose_that_names_a_begin_line_and_later_an_end_line_keeps_the_text_between() -> None:
+    orders = "\n".join(f"ORD-{i:06d} ACME BUY 300 @ 101.{i:02d}" for i in range(40))
+    text = (
+        f"Runbook: a key file starts with {DASHES}BEGIN PRIVATE KEY{DASHES} on its first line.\n"
+        f"Open orders for ACCT-DEMO-0001:\n{orders}\n"
+        f"The file ends with {DASHES}END PRIVATE KEY{DASHES} on its last line."
+    )
+    # The BEGIN line pairs with no END line: it runs over what a key body may hold, to the
+    # full stop, and the orders and the END line are kept.
+    out, report = scrub_text(text)
+    assert out == text.replace(
+        f"{DASHES}BEGIN PRIVATE KEY{DASHES} on its first line", "[redacted:private_key]"
+    )
+    assert report.counts == {"private_key": 1}
+
+
+def test_a_private_key_under_a_secret_named_key_is_labelled_a_private_key_at_any_level() -> None:
+    text = json.dumps({"private_key": KEY_PEM})
+    for _ in range(3):
+        out, report = scrub_text(text)
+        assert report.counts == {"private_key": 1}
+        assert all(line not in out for line in KEY_LINES)
+        text = json.dumps({"payload": text})
+
+
+@pytest.mark.parametrize("depth", [1, 2])
+def test_an_email_after_an_escaped_backslash_is_redacted_whole(depth: int) -> None:
+    # Only the letter of an escaped break (the n of \n) is no part of a local part: the first
+    # letter of a user after a domain and an escaped backslash is.
+    text = json.dumps({"user": "CORP\\jane@example.com"})
+    for _ in range(depth - 1):
+        text = json.dumps({"body": text})
+    out, report = scrub_text(text)
+    assert report.counts == {"email": 1}
+    for _ in range(depth - 1):
+        out = json.loads(out)["body"]
+    assert json.loads(out) == {"user": "CORP[redacted:email]"}
+
+
+def test_set_elements_that_scrub_alike_are_kept_apart() -> None:
+    pairs = frozenset({("jane@example.com", "ORD-000123"), ("john@example.com", "ORD-000123")})
+    out, report = scrub(pairs)
+    assert out == frozenset({("[redacted:email]", "ORD-000123"), "('[redacted:email]', 'ORD-000123')"})
+    assert report.counts == {"email": 2, "renamed": 1}
+    cards, report = scrub({("ACCT-DEMO-0001", CARD_TEST), ("ACCT-DEMO-0001", SECOND_CARD)})
+    assert isinstance(cards, set)
+    assert len(cards) == 2
+    assert report.counts == {"card": 2, "renamed": 1}

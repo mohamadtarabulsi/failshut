@@ -243,6 +243,11 @@ def test_a_single_kind_may_be_given_as_a_string() -> None:
         "ACME closed at 101.25 yesterday",
         "Last fill: BUY 300 ACME @ 101.25",
         "10-year yield rose to 4.25%",
+        "Margin: 45000",
+        "Exposure: 1,250,000",
+        "Notional: 101250.00",
+        "Fills: 1,200",
+        "P&L: -250",
     ],
 )
 def test_account_values_and_fills_are_refused(text: str) -> None:
@@ -258,6 +263,10 @@ def test_account_values_and_fills_are_refused(text: str) -> None:
         "Closed positions are listed after open ones.",
         "Round the price to 10 decimal places at most.",
         "Explain VaR in plain words.",
+        "Margin: 25% of the position value must be held as collateral.",
+        "Maximum exposure: 5 positions per symbol.",
+        "Notional: 2 decimal places, in USD.",
+        "Orders are filled to 100% before the next one is sent.",
     ],
 )
 def test_instructions_about_account_values_are_accepted(text: str) -> None:
@@ -274,3 +283,10 @@ def test_allow_none_allows_nothing() -> None:
 def test_an_allow_that_is_not_a_collection_of_kinds_is_refused(allow: object) -> None:
     with pytest.raises(CacheGuardError, match="allow"):
         StaticBlockRegistry().declare("policy", "Trade from 9:30.", allow=allow)  # type: ignore[arg-type]
+
+
+def test_an_example_fill_is_refused_unless_the_block_allows_market_numbers() -> None:
+    text = "Use limit orders; e.g. buy 100 ACME @ 10 means a limit of 10."
+    with pytest.raises(CacheGuardError, match="market_number"):
+        StaticBlockRegistry().declare("policy", text)
+    assert StaticBlockRegistry().declare("policy", text, allow=("market_number",)).text == text

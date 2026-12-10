@@ -33,8 +33,11 @@ Plenty of live data still passes: a bare number (``101.5``), a percentage on its
 ticker and a price (``ACME 101.25``), greeks, volumes and open interest
 (``Delta 0.45``), a value in words (``ninety-nine and a quarter``) or in a layout the
 patterns do not know. Some harmless text is refused too (``Ask 10.``, ``1/2/10``,
-``Fees are $0.65 per contract.``); declare such a block with the kinds it may hold in
-``allow``. The PII check cannot be allowed, so text the scrubber mistakes for PII (a
+``Fees are $0.65 per contract.``, an example fill such as ``buy 100 ACME @ 10``, which
+reads as ``market_number``); declare such a block with the kinds it may hold in
+``allow``. Margin, exposure, notional, fills, P&L and VaR after a colon count only before
+an amount (``Margin: 45,000.00``), so a rule (``Margin: 25% of the position value``) is
+not refused. The PII check cannot be allowed, so text the scrubber mistakes for PII (a
 list of strike prices that reads as a phone number, ``Secret: never share it.``) must be
 reworded; the error names the kind. Declaration guards against accidents; it does not
 prove a block is static. Keep live data in ``messages``, after the cache breakpoint,
@@ -135,13 +138,23 @@ _DAY_OR_MONTH = r"(?:0?[1-9]|[12]\d|3[01])"
 # Words that come before a quoted price or an account value. Any of them with a decimal
 # number is live data; the first group also with a whole number of two or more digits
 # ("bid 101", "Equity 125000"). "Last", "rate", "yield" and "mid" with a whole number read
-# as instructions ("the last 25 messages", "until mid 2027").
-_QUOTE_WORDS = (
-    r"bid|ask|spot|clos(?:e|ed|ing)|mark|settle|price|quote|vwap|nav|equity|balance|cash"
-    r"|pnl|p&l|p/l|margin|exposure|notional|fill(?:ed|s)?|trad(?:ing|es|ed)"
-    r"|(?:portfolio|market|account)\s+value|net\s+liq(?:uidation)?(?:\s+value)?|mark[\s-]+to[\s-]+market"
-    r"|(?-i:VaR|VAR)"
+# as instructions ("the last 25 messages", "until mid 2027"). A whole number followed by a
+# percent sign is a percentage ("filled to 100%"), not a value.
+_PRICE_WORDS = (
+    r"bid|ask|spot|close|mark|settle|price|quote|vwap|nav|equity|balance|cash|pnl|trad(?:ing|es|ed)"
+    r"|(?:portfolio|market|account)\s+value"
 )
+# Account words that also head rules ("Margin: 25% of the position value", "Maximum
+# exposure: 5 positions", "Notional: 2 decimal places"): after a colon they count only
+# before an amount, not before any digit.
+_ACCOUNT_WORDS = (
+    r"clos(?:ed|ing)|p&l|p/l|margin|exposure|notional|fill(?:ed|s)?"
+    r"|net\s+liq(?:uidation)?(?:\s+value)?|mark[\s-]+to[\s-]+market|(?-i:VaR|VAR)"
+)
+_QUOTE_WORDS = rf"{_PRICE_WORDS}|{_ACCOUNT_WORDS}"
+# An amount: a decimal, a number with thousands separators, or a whole number of two or
+# more digits that no other digit, percent sign or word follows.
+_AMOUNT = r"[-+]?(?:\d[\d,]*\.\d|\d{1,3}(?:,\d{3})+|\d{2,}+(?![,%]|\.\d|\s*[A-Za-z]))"
 _MARKET_WORDS = rf"{_QUOTE_WORDS}|last|rate|yield|mid"
 # Between a market word and its value: a qualifier in parentheses ("VaR (95%): 125,000")
 # and filler words ("P&L today: +3,400.00", "Margin used: 45,000.00", "yield rose to 4.25").
@@ -189,7 +202,8 @@ _LIVE_VALUE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "labelled_number",
         re.compile(
-            rf"(?i)\b(?:{_QUOTE_WORDS}|last|buying power|positions?|holdings?)\b{_QUALIFIER}\s*[:=]\s*[-+]?\d"
+            rf"(?i)\b(?:(?:{_PRICE_WORDS}|last|buying power|positions?|holdings?)\b{_QUALIFIER}"
+            rf"\s*[:=]\s*[-+]?\d|(?:{_ACCOUNT_WORDS})\b{_QUALIFIER}\s*[:=]\s*{_AMOUNT})"
         ),
     ),
     (
@@ -200,7 +214,7 @@ _LIVE_VALUE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         re.compile(
             rf"(?i)\b(?:(?:{_MARKET_WORDS})\b{_QUALIFIER}{_FILLER}\s*[:=]?\s*[-+]?\d[\d,]*\.\d"
             rf"|(?:{_QUOTE_WORDS})\b{_QUALIFIER}{_FILLER}\s+[-+]?\d[\d,]*\d"
-            r"(?![\d,]|\.\d|\s*[A-Za-z])"
+            r"(?![\d,%]|\.\d|\s*[A-Za-z])"
             r"|\d[\d,]*(?:\.\d+)?\s+(?-i:[A-Z][A-Z0-9.]{0,9})\s*@\s*\d)"
         ),
     ),
