@@ -60,13 +60,15 @@ flowchart TD
 
 ```mermaid
 flowchart TD
-    H[HTTP POST /mcp] --> A{bearer JWT valid?<br/>asymmetric alg, iss, aud, exp, lifetime}
+    H[HTTP request to /mcp] --> A{bearer JWT valid?<br/>asymmetric alg, iss, aud, exp, lifetime}
     A -- no --> E401[401]
     A -- yes --> V{protocol version header<br/>pinned to 2025-06-18?}
     V -- no --> E400[400]
-    V -- yes --> SZ{body over the cap?}
+    V -- yes --> PO{POST?}
+    PO -- no --> E405[405]
+    PO -- yes --> SZ{body over the cap?}
     SZ -- yes --> E413[413]
-    SZ -- no --> ONE{one JSON-RPC message?}
+    SZ -- no --> ONE{one JSON-RPC 2.0 request or notification?}
     ONE -- no --> E400
     ONE -- yes --> T[tenant := token tenant claim, in a context variable]
     T --> K{kill switch CLEAR?<br/>unknown or unreadable = HALT}
@@ -75,10 +77,163 @@ flowchart TD
     S -- no --> REF
     S -- yes --> P{arguments match the closed-set model?}
     P -- no --> REF
-    P -- yes --> TOOL[tool runs with a timeout<br/>tenant reads under RLS as a non-bypass role]
-    TOOL --> AU[(audit row + JSON log line)]
+    P -- yes --> TOOL[tool runs with a timeout<br/>tenant reads under RLS as a non-bypass role, checked per read]
+    TOOL --> K2{kill switch still CLEAR?}
+    K2 -- no --> REF
+    K2 -- yes --> AU[(audit row + JSON log line)]
     REF --> AU
     AU -- row not written --> REF2[refused: audit_unavailable]
+```
+
+## Use it in your project
+
+failclosed is a library first; the demo services are thin wrappers around it. It needs
+Python 3.12+, Postgres and Redis (CI tests Postgres 16 and Redis 7). Both stores are on the
+admission path by design: when either cannot be read, calls are refused.
+
+### Install and create the tables
+
+```bash
+pip install "failclosed @ git+https://github.com/mohamadtarabulsi/failclosed"
+# extras: failclosed[anthropic] for the hosted-model adapter, failclosed[gate] for the mutation gate
+
+export FAILCLOSED_DATABASE_URL=postgresql://app@localhost:5432/app?search_path=failclosed
+export FAILCLOSED_REDIS_URL=redis://localhost:6379/0
+failclosed-migrate            # applies the packaged migrations, once each
+failclosed-migrate --print-sql > failclosed.sql   # or hand the SQL to your own migration tool
+```
+
+The `failclosed` name on PyPI belongs to an unrelated project, so install from the
+repository or from a wheel you build with `pip wheel .`. Naming a schema in
+`search_path` (create it first) keeps the tables out of yours; the suite passes with every
+table in one. The tenant-data migration creates `failclosed_app`, a `NOLOGIN` role
+without `BYPASSRLS`, so its first run needs a role with `CREATEROLE` (or a DBA runs the
+printed SQL), and it refuses to reuse an existing role of that name that can log in or
+bypass row-level security.
+
+Every setting is a `FAILCLOSED_*` environment variable read by `Settings.from_env()`;
+[`.env.example`](.env.example) lists them with their example values. Processes that share
+caps and switches must share `FAILCLOSED_REDIS_KEY_PREFIX`; two deployments on one Redis
+must not.
+
+### The LLM gateway
+
+```python
+from failclosed.core import Settings, configure_logging
+from failclosed.llm import LLMRequest, Message, ModelSpec, create_gateway
+
+configure_logging()
+service = await create_gateway(
+    Settings.from_env(),
+    providers=[MyProvider("primary"), MyProvider("backup")],
+    models=[
+        ModelSpec(name="main", provider="primary", price=PRICE),
+        ModelSpec(name="fallback", provider="backup", price=PRICE),
+    ],
+    tiers={"standard": ["main", "fallback"]},
+)
+try:
+    response = await service.gateway.complete(
+        LLMRequest(tier="standard", messages=(Message(role="user", content="..."),), max_output_tokens=200)
+    )
+finally:
+    await service.aclose()
+```
+
+[`examples/gateway_quickstart.py`](examples/gateway_quickstart.py) runs as is.
+
+- **A provider** is any object with a `name` and an async `complete(ProviderRequest)`
+  that honours `request.timeout_s` and returns text and token usage. Its errors say what
+  was billed: `ProviderUnavailableError`, `ProviderRateLimitedError` and
+  `ProviderValidationError` mean the request certainly was not, so its reservation is
+  released; a timeout, a lost connection or any other exception keeps the worst case.
+  `failclosed.llm.providers.anthropic.AnthropicProvider` is one (extra `anthropic`).
+- **Every refusal** raises a `GatewayRefusedError` subclass with a stable `reason`:
+  `spend_cap_engaged`, `spend_flag_unavailable`, `ledger_unavailable`,
+  `daily_cap_unavailable`, `duplicate_request`, `no_model_available` and a few more.
+  Nothing was sent to a provider unless the response says so.
+- **A request id is billed once.** `LLMRequest.request_id` defaults to a fresh UUID. Pass
+  your own idempotency key to make retries safe: a second request with the same id is
+  refused (`DuplicateRequestError`) unless every earlier attempt was certainly not billed.
+- **Text only.** The gateway sends text messages and returns text; tool use, images and
+  streaming are not proxied.
+- **Your own pool and client:** `build_gateway(db, redis, ...)` takes any connection
+  source and a `redis.asyncio` client instead of building them from settings.
+
+### The MCP server
+
+```python
+from failclosed.mcp import TOOLS, create_mcp_app
+
+service = await create_mcp_app(Settings.from_env(), market=MyMarket(), tools=[*TOOLS, MY_TOOL])
+# service.app is an ASGI app: serve it with uvicorn, and await service.aclose() on shutdown.
+```
+
+[`examples/mcp_server.py`](examples/mcp_server.py) adds a tool to the built-in three.
+
+- **Tokens** come from your identity provider: set `FAILCLOSED_MCP_JWKS_URL` (or
+  `FAILCLOSED_MCP_PUBLIC_KEY_FILE` for one PEM public key), the issuer and the audience,
+  and the claim and pattern that name the tenant. With `FAILCLOSED_MCP_RESOURCE_URL` and
+  `FAILCLOSED_MCP_AUTHORIZATION_SERVERS` set, the server publishes the OAuth metadata that
+  MCP clients use to find where to get a token.
+- **Your tools** are `ToolSpec`s: a name, a scope, a pydantic model with
+  `extra="forbid"` for the arguments, and an async handler. Each runs only for tokens
+  with its scope, inside the caller's tenant (`current_tenant()`), with the timeout, the
+  kill switch and the audit row around it.
+- **Tenant data** for the built-in tools is read from `tenant_accounts` and
+  `tenant_positions` under row-level security; pass `tenants=` to read it from elsewhere.
+
+### The rails and guards on their own
+
+- `failclosed.rails.bounded_loss.check_order(legs, account, max_loss_limit_usd=...)` is a
+  pure function: no database, no network. It returns a verdict with the structure, the
+  refusal and the worst-case loss.
+- `failclosed.rails.kill_switch.KillSwitch`: call `await switch.refuse_while_engaged()`
+  before any action your own services take, and operate it with the CLI below.
+- `failclosed.pit`: an as-of contract, a bitemporal store, a lookahead check and purged
+  k-fold splits with an embargo, for anything that learns from history.
+
+### Logs
+
+The library only emits [structlog](https://www.structlog.org) events and configures
+nothing on import. Call `configure_logging()` once for JSON lines on standard output, or
+`configure_logging(stdlib=True)` to hand them to `logging` under `failclosed.*` logger
+names. Events logged at `critical` need a person: `kill_switch.redis_unreadable`,
+`spend_cap.engaged`, `mcp.audit_write_failed`, `mcp.row_security_off` and the rest
+(`grep -rn 'logger.critical' src`).
+
+### In your CI
+
+- `failclosed-pit-check` fails the build when code reads a point-in-time table without
+  bounding both time axes (tables and paths under `[tool.failclosed.pit]` in
+  `pyproject.toml`).
+- `failclosed-mutation-gate --base origin/main` (extra `gate`) breaks the guards on the
+  changed lines one at a time and fails the build when no test notices (settings under
+  `[tool.failclosed.mutation]`).
+
+## Operating it
+
+Two switches stop an agent, and neither is an MCP tool: an agent can be stopped by them
+but can never clear them. Both commands read the same `FAILCLOSED_*` settings as the
+services, read the confirmation phrase for `clear` from standard input (so it stays out
+of shell history), and record every attempt, refused ones included.
+
+| Command | What it does |
+|---|---|
+| `failclosed-kill-switch status` | Prints the effective and the durable mode. Exit 0 when CLEAR, 3 otherwise. |
+| `failclosed-kill-switch engage --mode HALT --reason R --actor A` | Every MCP tool refuses (`PAUSE` or `HALT`). |
+| `failclosed-kill-switch clear --reason R --actor A` | Resumes, given the phrase in `FAILCLOSED_KILL_SWITCH_CONFIRMATION`. |
+| `failclosed-spend-cap status` | Prints the flag, month-to-date spend and the cap. Exit 0 CLEAR, 3 ENGAGED, 4 when Redis reads CLEAR but the durable record reads ENGAGED, 1 when unreadable. |
+| `failclosed-spend-cap engage --reason R --actor A` | The gateway refuses every call. |
+| `failclosed-spend-cap clear --reason R --actor A` | Resumes spending, given the phrase in `FAILCLOSED_SPEND_CAP_CONFIRMATION`. Refused while month-to-date spend is at or above the cap: raise `FAILCLOSED_GLOBAL_MONTHLY_CAP_USD` or wait for the UTC month to roll over. |
+
+Both act on scope `global`, the one the services read; another scope also needs
+`--custom-scope`, so a typo cannot engage a switch that nothing reads.
+
+```bash
+failclosed-kill-switch engage --reason "agent looping" --actor you
+failclosed-kill-switch clear --reason "loop fixed" --actor you \
+  <<< "I confirm the cause is fixed and it is safe to resume"
 ```
 
 ## Design decisions and trade-offs
@@ -89,13 +244,17 @@ Each decision has an ADR in [`docs/adr`](docs/adr).
   A success does not reset the failure count, so a flapping provider still trips it.
   After the cooldown exactly one caller probes. Trade-off: state is per process, so each
   instance pays up to the threshold in failed calls before it opens.
-- **Durable spend cap** ([0002](docs/adr/0002-durable-spend-cap.md)). The worst-case cost
-  is reserved atomically before each call and settled after. A timeout, a cancelled call
-  or a broken provider response keeps its reservation and is written to the ledger at
-  that worst case, so both totals can over-count but never under-count. The monthly cap
-  is computed from the Postgres ledger, and its flag survives a Redis flush. Only an
-  operator clears it. Trade-off: per call, three or four Redis round trips, a ledger
-  insert and a month-to-date sum.
+- **Durable spend cap** ([0002](docs/adr/0002-durable-spend-cap.md)). Each attempt's
+  ledger row is written before the provider is called, reserved at the worst-case cost
+  under a lock on the month's totals, so concurrent calls cannot pass the monthly cap
+  together. The row is settled to the exact cost, released at zero when the call
+  certainly was not billed, or kept at the worst case when billing is unknown (a
+  timeout, a dropped connection, a cancelled call): totals can over-count, never
+  under-count. A lost daily counter is rebuilt from the ledger. When settled spend leaves
+  no room for any model, a flag engages that survives a Redis flush, and only an operator
+  clears it. A request id is billed once. Trade-off: Postgres is on every call's path
+  (one locked transaction before the call, one update after), so an unreachable ledger
+  refuses calls.
 - **Fail-closed kill switch** ([0003](docs/adr/0003-fail-closed-kill-switch.md)). An
   unknown, missing or unreadable state reads as HALT. Engage writes Redis first, so it
   takes effect immediately; clear writes Postgres first, so the decision is on record
@@ -138,16 +297,17 @@ Each decision has an ADR in [`docs/adr`](docs/adr).
   mistake (a read bounded on event time but not on knowledge time). The bitemporal store
   and its tests cover the semantics.
 
-## How to run
+## How to run this repository
 
-Requirements: Python 3.12 and Docker (for Postgres 16 and Redis 7).
+Requirements: Python 3.12 and Docker with Compose 2.24+ (for Postgres 16 and Redis 7).
 
 ```bash
 make install   # .venv with the package and dev tools
 make up        # Postgres, Redis, the gateway on :8080 and the MCP server on :8765 (127.0.0.1 only)
 make test      # the suite, on real Postgres and Redis
-make demo      # four scenarios; `python -m demo.run --logs` also shows the alert lines
+make demo      # the four scenarios; `make demo-logs` also shows the log lines they emit
 make check     # lint, mypy --strict, point-in-time scan, tests, licences
+make secrets   # gitleaks 8.19+ over the tree and the history
 make down      # stop and delete volumes
 ```
 
@@ -155,8 +315,10 @@ make down      # stop and delete volumes
 
 1. **Provider outage.** The gateway falls back to the next model. After three failures the
    breaker stops calling the dead provider. After the cooldown, one probe closes it.
-2. **Spend cap.** A burst crosses a shared $0.01 cap (illustrative). The next request is
-   refused, and a second client is refused before any provider call.
+2. **Spend cap.** A concurrent burst against a shared $0.01 monthly cap (illustrative)
+   cannot pass it: calls that do not fit fall back to a cheaper model. Once settled spend
+   leaves room for no model, the flag engages, and a second client is refused before any
+   provider call.
 3. **Kill switch.** HALT makes all three MCP tools refuse. A wrong confirmation phrase is
    refused and recorded. The right one restores service, and the audit rows show every
    call.
@@ -167,47 +329,62 @@ make down      # stop and delete volumes
 Each scenario checks its own claims (the demo exits 1 if one fails) and rolls back what it
 wrote, so it can be rerun.
 
-With the stack up, you can talk to the MCP server directly. Tokens are signed with a
+With the stack up, you can call both services directly. MCP tokens are signed with a
 keypair made at startup:
 
 ```bash
+curl -s http://127.0.0.1:8080/v1/complete -H "Content-Type: application/json" \
+  -d '{"prompt":"Summarise the report for ops@example.com","max_output_tokens":200}'
+
 TOKEN=$(docker compose run --rm --no-deps setup python -m demo.keys token /keys ACCT-DEMO-0001)
 curl -s http://127.0.0.1:8765/mcp \
   -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
   -H "Accept: application/json, text/event-stream" -H "MCP-Protocol-Version: 2025-06-18" \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_quote","arguments":{"symbol":"ALFA"}}}'
 
-# The operator switch (reads the confirmation phrase from stdin when clearing):
 docker compose exec mcp-server failclosed-kill-switch engage --reason drill --actor you
 docker compose exec -T mcp-server failclosed-kill-switch clear --reason "drill over" --actor you \
   <<< "I confirm the cause is fixed and it is safe to resume"
 ```
 
-Without Docker, point `FAILCLOSED_TEST_DATABASE_URL` and `FAILCLOSED_TEST_REDIS_URL` (see
-`.env.example`) at your own Postgres 16 and Redis 7. The suite applies its migrations
-itself.
+Without Docker, use your own Postgres 16 and Redis 7 with two empty databases, one for the
+demo and one for the tests (the suite refuses a database that holds committed rows):
+
+```bash
+cp .env.example .env                        # then point the four URLs at your servers
+set -a && . ./.env && set +a
+make install && . .venv/bin/activate
+failclosed-migrate && python -m demo.seed   # the demo database
+make test demo                              # the suite applies its own migrations
+python -m demo.keys init /tmp/failclosed-keys
+python -m demo.serve_mcp &                  # reads FAILCLOSED_MCP_PUBLIC_KEY_FILE
+python -m demo.serve_gateway &
+```
 
 CI (`.github/workflows/ci.yml`) runs: ruff (Google docstrings, no blind excepts,
 annotations, complexity at most 10), `mypy --strict`, the point-in-time scan, pytest with
-Postgres 16 and Redis 7 service containers followed by the demo, the mutation gate on pull
-requests, a self-test that commits an unpinned guard in a scratch clone and expects the
-gate to go red, gitleaks over the tree and the history, and a permissive-licence check.
+Postgres 16 and Redis 7 service containers followed by the demo, the documented Compose
+stack end to end, the mutation gate on pull requests, a self-test that commits an
+unpinned guard in a scratch clone and expects the gate to go red, gitleaks over the tree
+and the history, and a permissive-licence check.
 
 ## Layout
 
 ```
 src/failclosed/
-  core/    Decimal money, clocks, atomic Redis counters, DB sources, settings, logging
-  llm/     gateway, breaker, daily cap, spend cap, ledger, PII scrub, cache guard, providers
-  mcp/     HTTP guard, JWT verification, tenancy, closed-set params, tools, audit, server
-  rails/   kill switch, bounded-loss check (OSI parser, payoff-based max loss)
-  pit/     asof contract, bitemporal store, lookahead check, purged k-fold with embargo
-  cli/     failclosed-migrate, failclosed-kill-switch
-migrations/  ledger, breaker transitions, kill switch, tool audit, tenants + RLS, PIT table
-demo/        synthetic market, local servers, the four scenarios
-tools/       mutation gate (+ self-test), point-in-time scan
-tests/       core, llm, mcp, rails, pit, infra (RLS), tools (gate, scan, no-skip meta tests)
-docs/adr/    five decision records
+  core/        Decimal money, clocks, atomic Redis counters, DB sources, settings, logging
+  llm/         gateway, breaker, daily cap, spend cap, ledger, PII scrub, cache guard, providers
+  mcp/         HTTP guard, JWT verification, tenancy, closed-set params, tools, audit, server
+  rails/       kill switch, bounded-loss check (OSI parser, payoff-based max loss)
+  pit/         asof contract, bitemporal store, lookahead check, purged k-fold with embargo
+  cli/         failclosed-migrate, failclosed-kill-switch, failclosed-spend-cap
+  tools/       failclosed-mutation-gate, failclosed-pit-check
+  migrations/  ledger, breaker transitions, kill switch, tool audit, tenants + RLS, PIT table
+examples/      the gateway and the MCP server in your own code
+demo/          synthetic market, local servers, the four scenarios
+tools/         the mutation gate's self-test
+tests/         core, llm, mcp, rails, pit, infra (RLS), tools (gate, scan, no-skip meta tests)
+docs/adr/      five decision records
 ```
 
 ## What is deliberately left out, and why

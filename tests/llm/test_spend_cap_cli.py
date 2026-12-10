@@ -178,7 +178,7 @@ async def _cli(
 async def test_status_reports_clear_with_month_to_date_spend_and_cap(
     flag: Flag, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    code, out, err = await _cli(monkeypatch, capsys, ["--scope", flag.scope, "status"])
+    code, out, err = await _cli(monkeypatch, capsys, ["--scope", flag.scope, "--custom-scope", "status"])
     assert code == 0
     status = json.loads(out)
     assert (status["state"], status["effective"], status["durable"]) == ("CLEAR", "CLEAR", "CLEAR")
@@ -193,13 +193,22 @@ async def test_engage_stops_spending_and_status_says_who_why_and_when(
     flag: Flag, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     before = datetime.now(UTC)
-    engage = ["--scope", flag.scope, "engage", "--reason", "runaway agent loop", "--actor", "ops-oncall"]
+    engage = [
+        "--scope",
+        flag.scope,
+        "--custom-scope",
+        "engage",
+        "--reason",
+        "runaway agent loop",
+        "--actor",
+        "ops-oncall",
+    ]
     code, out, _ = await _cli(monkeypatch, capsys, engage)
     assert code == 0
     assert f"spend cap engaged for scope {flag.scope!r}" in out
     assert await _redis_flag(flag) == "engaged"
 
-    code, out, err = await _cli(monkeypatch, capsys, ["--scope", flag.scope, "status"])
+    code, out, err = await _cli(monkeypatch, capsys, ["--scope", flag.scope, "--custom-scope", "status"])
     assert code == 3
     status = json.loads(out)
     assert (status["state"], status["effective"], status["durable"]) == ("ENGAGED", "ENGAGED", "ENGAGED")
@@ -213,7 +222,7 @@ async def test_engage_stops_spending_and_status_says_who_why_and_when(
 async def test_clear_needs_the_phrase_an_operator_and_a_reason_and_records_refusals(
     flag: Flag, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    base = ["--scope", flag.scope]
+    base = ["--scope", flag.scope, "--custom-scope"]
     assert (await _cli(monkeypatch, capsys, [*base, *ENGAGE_DRILL]))[0] == 0
     clear = [*base, "clear", "--operator", "ops-oncall", "--reason", "drill over"]
     refused: list[tuple[list[str], str | bytes]] = [
@@ -276,7 +285,7 @@ async def test_clear_is_refused_while_spend_is_at_the_cap_until_the_cap_is_raise
             )
         )
         monkeypatch.setenv("FAILCLOSED_GLOBAL_MONTHLY_CAP_USD", str(cap))
-        base = ["--scope", flag.scope]
+        base = ["--scope", flag.scope, "--custom-scope"]
         engage = [
             *base,
             "engage",
@@ -298,7 +307,7 @@ async def test_clear_is_refused_while_spend_is_at_the_cap_until_the_cap_is_raise
         code, out, err = await _cli(monkeypatch, capsys, clear, stdin=PHRASE + "\n")
         assert code == 1
         assert f"month-to-date spend ${cap} is at or above the cap ${cap}" in err
-        assert "would engage again after one more billed call" in err
+        assert "no call would fit and the next request would engage the flag again" in err
         assert "FAILCLOSED_GLOBAL_MONTHLY_CAP_USD" in err
         assert "(attempt recorded); nothing was changed" in err
         assert "cleared" not in out
@@ -326,7 +335,7 @@ async def test_status_never_reads_clear_when_state_is_unreachable(
     flag: Flag, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     monkeypatch.setenv("FAILCLOSED_REDIS_URL", DEAD_REDIS_URL)
-    code, out, err = await _cli(monkeypatch, capsys, ["--scope", flag.scope, "status"])
+    code, out, err = await _cli(monkeypatch, capsys, ["--scope", flag.scope, "--custom-scope", "status"])
     assert code == 1
     assert _no_status_printed(out)
     assert "state unreachable (SpendFlagUnavailableError): nothing was changed" in err
@@ -339,7 +348,7 @@ async def test_status_never_reads_clear_when_state_is_unreachable(
     finally:
         await redis.aclose()
     monkeypatch.setenv("FAILCLOSED_DATABASE_URL", DEAD_DATABASE_URL)
-    code, out, err = await _cli(monkeypatch, capsys, ["--scope", flag.scope, "status"])
+    code, out, err = await _cli(monkeypatch, capsys, ["--scope", flag.scope, "--custom-scope", "status"])
     assert code == 1
     assert _no_status_printed(out)
     assert "nothing was changed" in err
@@ -350,7 +359,16 @@ async def test_engage_with_redis_down_is_reported_and_still_holds_through_the_du
     flag: Flag, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     monkeypatch.setenv("FAILCLOSED_REDIS_URL", DEAD_REDIS_URL)
-    engage = ["--scope", flag.scope, "engage", "--reason", "redis drill", "--actor", "ops-oncall"]
+    engage = [
+        "--scope",
+        flag.scope,
+        "--custom-scope",
+        "engage",
+        "--reason",
+        "redis drill",
+        "--actor",
+        "ops-oncall",
+    ]
     code, out, err = await _cli(monkeypatch, capsys, engage)
     assert code == 1
     assert "write failed, flag may be partially set: redis (ConnectionError) not written" in err
@@ -358,7 +376,7 @@ async def test_engage_with_redis_down_is_reported_and_still_holds_through_the_du
     assert await _durable_engaged(flag.scope) is True
 
     monkeypatch.setenv("FAILCLOSED_REDIS_URL", REDIS_URL)
-    code, out, _ = await _cli(monkeypatch, capsys, ["--scope", flag.scope, "status"])
+    code, out, _ = await _cli(monkeypatch, capsys, ["--scope", flag.scope, "--custom-scope", "status"])
     assert code == 3, "Redis has no key, so the flag is restored from the durable row"
     assert json.loads(out)["effective"] == "ENGAGED"
 
@@ -367,7 +385,16 @@ async def test_engage_reports_a_durable_write_that_did_not_land(
     flag: Flag, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     monkeypatch.setenv("FAILCLOSED_DB_STATEMENT_TIMEOUT_S", "0.5")
-    engage = ["--scope", flag.scope, "engage", "--reason", "lock drill", "--actor", "ops-oncall"]
+    engage = [
+        "--scope",
+        flag.scope,
+        "--custom-scope",
+        "engage",
+        "--reason",
+        "lock drill",
+        "--actor",
+        "ops-oncall",
+    ]
     async with _row_locked(flag.scope):
         code, out, err = await _cli(monkeypatch, capsys, engage)
     assert code == 1
@@ -375,7 +402,7 @@ async def test_engage_reports_a_durable_write_that_did_not_land(
     assert "spend cap engaged for scope" not in out
     assert await _redis_flag(flag) == "engaged", "Redis was written first, so callers already refuse"
 
-    code, out, err = await _cli(monkeypatch, capsys, ["--scope", flag.scope, "status"])
+    code, out, err = await _cli(monkeypatch, capsys, ["--scope", flag.scope, "--custom-scope", "status"])
     assert code == 3
     status = json.loads(out)
     assert (status["state"], status["effective"], status["durable"]) == ("ENGAGED", "ENGAGED", "CLEAR")
@@ -388,7 +415,7 @@ async def test_an_engage_whose_own_record_did_not_land_fails_even_over_an_older_
     flag: Flag, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """The row already reads engaged (by the evaluator), but this operator's engage is not on record."""
-    base = ["--scope", flag.scope]
+    base = ["--scope", flag.scope, "--custom-scope"]
     evaluator = [*base, "engage", "--reason", "month spend reached the cap", "--actor", "spend-cap-evaluator"]
     assert (await _cli(monkeypatch, capsys, evaluator))[0] == 0
     monkeypatch.setenv("FAILCLOSED_DB_STATEMENT_TIMEOUT_S", "0.5")
@@ -409,7 +436,7 @@ async def test_engage_against_a_read_only_redis_fails_and_status_says_callers_ar
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     """Redis refuses writes but answers reads (a replica after a failover, or out of memory)."""
-    base = ["--scope", flag.scope]
+    base = ["--scope", flag.scope, "--custom-scope"]
     assert (await _cli(monkeypatch, capsys, [*base, "status"]))[0] == 0, "restores CLEAR into Redis"
     assert await _redis_flag(flag) == "clear"
     with monkeypatch.context() as patch:
@@ -445,7 +472,7 @@ async def test_engage_against_a_read_only_redis_fails_and_status_says_callers_ar
 async def test_a_clear_that_cannot_be_recorded_leaves_the_flag_engaged(
     flag: Flag, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    base = ["--scope", flag.scope]
+    base = ["--scope", flag.scope, "--custom-scope"]
     assert (await _cli(monkeypatch, capsys, [*base, *ENGAGE_DRILL]))[0] == 0
     monkeypatch.setenv("FAILCLOSED_DB_STATEMENT_TIMEOUT_S", "0.5")
     clear = [*base, "clear", "--operator", "ops-oncall", "--reason", "drill over"]
@@ -461,7 +488,7 @@ async def test_a_clear_that_cannot_be_recorded_leaves_the_flag_engaged(
 async def test_clear_with_postgres_down_changes_nothing(
     flag: Flag, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    base = ["--scope", flag.scope]
+    base = ["--scope", flag.scope, "--custom-scope"]
     assert (await _cli(monkeypatch, capsys, [*base, *ENGAGE_DRILL]))[0] == 0
     monkeypatch.setenv("FAILCLOSED_DATABASE_URL", DEAD_DATABASE_URL)
     clear = [*base, "clear", "--operator", "ops-oncall", "--reason", "drill over"]
@@ -479,7 +506,7 @@ async def test_clear_with_postgres_down_changes_nothing(
 async def test_clear_with_redis_down_is_recorded_but_callers_still_refuse(
     flag: Flag, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    base = ["--scope", flag.scope]
+    base = ["--scope", flag.scope, "--custom-scope"]
     assert (await _cli(monkeypatch, capsys, [*base, *ENGAGE_DRILL]))[0] == 0
     clear = [*base, "clear", "--operator", "ops-oncall", "--reason", "drill over"]
     monkeypatch.setenv("FAILCLOSED_REDIS_URL", DEAD_REDIS_URL)
@@ -546,3 +573,12 @@ async def test_a_cleared_flag_lets_the_gateway_service_serve_again(
         assert await redis.get(default_key) == untouched, "the default namespace was not touched"
     finally:
         await service.aclose()
+
+
+@pytest.mark.parametrize("scope", ["Global", "globl", "global\n", "a" * 33])
+def test_a_scope_the_gateway_does_not_read_is_refused(scope: str, capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit) as exit_:
+        cli.parse_args(["--scope", scope, "engage", "--reason", "drill", "--actor", "ops"])
+    assert exit_.value.code == 2
+    assert "scope" in capsys.readouterr().err
+    assert cli.parse_args(["--scope", "desk-2", "--custom-scope", "status"]).scope == "desk-2"

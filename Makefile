@@ -1,7 +1,7 @@
 # Targets assume a virtualenv at .venv (`make install`) and, for test/demo, Postgres
 # and Redis reachable at the URLs below (`make up` starts them with Docker). Values in
 # .env (copy .env.example) apply to every target unless your environment already sets
-# them; write them unquoted, without `#` or `$`.
+# them; write each bare or in one pair of quotes, without `#` or `$`.
 PY ?= python3.12
 PYTHON ?= .venv/bin/python
 BASE ?= origin/main

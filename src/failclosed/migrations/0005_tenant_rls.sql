@@ -45,8 +45,10 @@ BEGIN
         RAISE EXCEPTION 'role failclosed_app exists with SUPERUSER, BYPASSRLS or LOGIN; '
             'make it NOSUPERUSER NOBYPASSRLS NOLOGIN or drop it, then migrate again';
     END IF;
-    -- Let the connecting role switch to the app role.
+    -- Let the connecting role switch to the app role, and let the app role reach the
+    -- schema these tables were made in (search_path may name a dedicated one).
     EXECUTE format('GRANT failclosed_app TO %I', current_user);
+    EXECUTE format('GRANT USAGE ON SCHEMA %I TO failclosed_app', current_schema());
 END
 $$;
 

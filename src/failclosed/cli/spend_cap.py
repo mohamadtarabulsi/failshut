@@ -6,8 +6,8 @@ rollover: an operator clears it here. Like the kill switch, it is not an MCP too
 clearing reads the confirmation phrase from stdin, so it does not end up in shell
 history, and every attempt (refused ones included) is recorded.
 
-Clearing is refused while month-to-date spend is still at or above the cap: the flag
-would only engage again, after one more billed call per gateway worker. Raise
+Clearing is refused while month-to-date spend is still at or above the cap: no call
+would fit, and the next request would engage the flag again. Raise
 ``FAILCLOSED_GLOBAL_MONTHLY_CAP_USD`` for the services and for this command, or wait for
 the UTC month to roll over, then clear.
 
@@ -17,7 +17,8 @@ cannot be read; it never prints CLEAR then.
 
 Settings come from the same ``FAILCLOSED_*`` variables as the services, and the command
 addresses the flag the gateway reads: the key prefix from ``FAILCLOSED_REDIS_KEY_PREFIX``
-and scope ``global`` unless ``--scope`` names another.
+and scope ``global``. Another scope needs ``--custom-scope`` as well, so a typo cannot
+engage or clear a flag nothing reads.
 """
 
 from __future__ import annotations
@@ -26,6 +27,7 @@ import argparse
 import asyncio
 import hmac
 import json
+import re
 import sys
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -38,6 +40,11 @@ from failclosed.core.settings import Settings
 from failclosed.llm.errors import SpendFlagUnavailableError
 from failclosed.llm.ledger import CostLedger
 from failclosed.llm.spend_cap import CLEAR, ENGAGED, SpendCapGuard, SpendFlagRecord
+
+SERVED_SCOPE = "global"
+"""The scope the gateway from :func:`failclosed.llm.create_gateway` reads."""
+
+_SCOPE_RE = re.compile(r"[a-z][a-z0-9_-]{0,31}")
 
 
 @dataclass(frozen=True)
@@ -146,8 +153,8 @@ async def _clear(ctx: _Context, args: argparse.Namespace) -> int:
     spent, cap = await guard.month_to_date(), guard.cap_usd
     if spent >= cap:
         print(
-            f"month-to-date spend ${spent} is at or above the cap ${cap}: cleared now, the flag "
-            "would engage again after one more billed call per gateway worker. Raise "
+            f"month-to-date spend ${spent} is at or above the cap ${cap}: cleared now, no call "
+            "would fit and the next request would engage the flag again. Raise "
             "FAILCLOSED_GLOBAL_MONTHLY_CAP_USD for the services and for this command, or wait for the "
             "month to roll over (UTC), then clear.",
             file=sys.stderr,
@@ -180,7 +187,14 @@ def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="failclosed-spend-cap", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    parser.add_argument("--scope", default="global", help="flag scope (default: global, the gateway's)")
+    parser.add_argument(
+        "--scope", default=SERVED_SCOPE, type=_scope, help="flag scope (default: global, the gateway's)"
+    )
+    parser.add_argument(
+        "--custom-scope",
+        action="store_true",
+        help=f"allow a scope other than {SERVED_SCOPE!r}, for a gateway you built to read it",
+    )
     sub = parser.add_subparsers(dest="action", required=True)
     sub.add_parser(
         "status",
@@ -191,7 +205,7 @@ def _parser() -> argparse.ArgumentParser:
     engage.add_argument("--reason", required=True)
     engage.add_argument("--actor", required=True)
     clear = sub.add_parser("clear", help="resume spending (reads the confirmation phrase from stdin)")
-    clear.add_argument("--operator", required=True)
+    clear.add_argument("--actor", "--operator", dest="operator", required=True)
     clear.add_argument("--reason", required=True)
     return parser
 
@@ -222,6 +236,30 @@ async def _run(settings: Settings, args: argparse.Namespace) -> int:
         await redis.aclose()
 
 
+def _scope(value: str) -> str:
+    if not _SCOPE_RE.fullmatch(value):
+        raise argparse.ArgumentTypeError("a scope is 1-32 lowercase letters, digits, '_' or '-'")
+    return value
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    """Parse the command line, refusing a scope the gateway does not read unless asked.
+
+    Args:
+        argv: Command-line arguments (defaults to ``sys.argv[1:]``).
+
+    Returns:
+        The parsed arguments.
+    """
+    parser = _parser()
+    args = parser.parse_args(argv)
+    if args.scope != SERVED_SCOPE and not args.custom_scope:
+        parser.error(
+            f"the gateway reads the {SERVED_SCOPE!r} scope only; pass --custom-scope to use {args.scope!r}"
+        )
+    return args
+
+
 def main(argv: list[str] | None = None) -> int:
     """Run one spend cap action.
 
@@ -233,7 +271,7 @@ def main(argv: list[str] | None = None) -> int:
         write failed or the clear was refused; 3 when ``status`` finds the flag ENGAGED;
         4 when ``status`` finds Redis CLEAR (callers serving) but the durable record ENGAGED.
     """
-    args = _parser().parse_args(argv)
+    args = parse_args(argv)
     try:
         return asyncio.run(_run(Settings.from_env(), args))
     except _UNREACHABLE as exc:
