@@ -71,7 +71,7 @@ def test_kill_switch_cli_round_trip(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     scope = f"cli-{uuid.uuid4().hex[:8]}"
-    base = ["--scope", scope]
+    base = ["--scope", scope, "--custom-scope"]
     try:
         code, out = _run(monkeypatch, capsys, [*base, "status"])
         assert code == 3, "a scope with no durable row reads as HALT"
@@ -106,10 +106,11 @@ def test_engage_still_stops_tools_while_postgres_is_down(
     monkeypatch.setenv("FAILCLOSED_DATABASE_URL", "postgresql://nobody:nothing@localhost:1/none")
     monkeypatch.setenv("FAILCLOSED_DB_CONNECT_TIMEOUT_S", "0.5")
     try:
-        code = cli.main(["--scope", scope, "engage", "--reason", "db down", "--actor", "ops"])
+        engage = ["engage", "--reason", "db down", "--actor", "ops"]
+        code = cli.main(["--scope", scope, "--custom-scope", *engage])
         assert code == 1
         assert "partially set" in capsys.readouterr().err
-        code, _ = _run(monkeypatch, capsys, ["--scope", scope, "status"])
+        code, _ = _run(monkeypatch, capsys, ["--scope", scope, "--custom-scope", "status"])
         assert code == 1, "status cannot read the durable row, so it reports failure"
     finally:
         monkeypatch.setenv("FAILCLOSED_DATABASE_URL", DATABASE_URL)

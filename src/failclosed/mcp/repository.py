@@ -19,6 +19,15 @@ class UnknownTenantError(LookupError):
     """The verified tenant has no account."""
 
 
+class RowSecurityOffError(RuntimeError):
+    """Row-level security does not apply to the app role: reading would not be isolated.
+
+    A role with BYPASSRLS or SUPERUSER (created by someone else, or altered after the
+    migration), or a table with its policy disabled, would see every tenant's rows with
+    no error. The read is refused instead.
+    """
+
+
 @dataclass(frozen=True)
 class TenantBook:
     """A tenant's cash and positions (signed quantities)."""
@@ -51,10 +60,17 @@ class TenantRepository:
 
         Raises:
             UnknownTenantError: No account row is visible for the tenant.
+            RowSecurityOffError: Row-level security does not apply to the app role.
         """
         async with self._db.acquire() as conn, conn.transaction():
             await conn.execute(f"SET LOCAL ROLE {APP_ROLE}", timeout=self._timeout)
             await conn.execute("SELECT set_config('app.tenant_id', $1, true)", tenant, timeout=self._timeout)
+            isolated = await conn.fetchval(
+                "SELECT row_security_active('tenant_accounts') AND row_security_active('tenant_positions')",
+                timeout=self._timeout,
+            )
+            if isolated is not True:
+                raise RowSecurityOffError(f"row-level security is not active for {APP_ROLE}")
             cash = await conn.fetchval("SELECT cash_usd FROM tenant_accounts", timeout=self._timeout)
             rows = await conn.fetch(
                 "SELECT symbol, quantity FROM tenant_positions ORDER BY symbol", timeout=self._timeout

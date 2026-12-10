@@ -6,7 +6,8 @@
 -- the table owner too, so only a superuser or a BYPASSRLS role sees across tenants.
 CREATE TABLE IF NOT EXISTS tenant_accounts (
     tenant_id text PRIMARY KEY,
-    cash_usd  numeric NOT NULL CHECK (cash_usd >= 0)
+    -- In numeric, NaN sorts above Infinity, so "< 'Infinity'" refuses both.
+    cash_usd  numeric NOT NULL CHECK (cash_usd >= 0 AND cash_usd < 'Infinity')
 );
 
 CREATE TABLE IF NOT EXISTS tenant_positions (
@@ -35,6 +36,14 @@ DO $$
 BEGIN
     IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'failclosed_app') THEN
         CREATE ROLE failclosed_app NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS;
+    ELSIF EXISTS (
+        SELECT FROM pg_roles
+        WHERE rolname = 'failclosed_app' AND (rolsuper OR rolbypassrls OR rolcanlogin)
+    ) THEN
+        -- Roles are cluster-wide: one made elsewhere with these attributes would read every
+        -- tenant's rows. Stop rather than reuse it (the server also checks at each read).
+        RAISE EXCEPTION 'role failclosed_app exists with SUPERUSER, BYPASSRLS or LOGIN; '
+            'make it NOSUPERUSER NOBYPASSRLS NOLOGIN or drop it, then migrate again';
     END IF;
     -- Let the connecting role switch to the app role.
     EXECUTE format('GRANT failclosed_app TO %I', current_user);

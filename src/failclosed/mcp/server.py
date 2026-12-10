@@ -23,6 +23,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, cast
 
+import structlog
 from mcp import types
 from mcp.server.context import ServerRequestContext
 from mcp.server.lowlevel import Server
@@ -45,6 +46,8 @@ from failclosed.mcp.params import UNIVERSE_CONTEXT_KEY, argument_refusal
 from failclosed.mcp.tenancy import tenant_scope
 from failclosed.mcp.tools import TOOLS, ToolDeps, ToolRefusalError, ToolSpec
 from failclosed.rails.kill_switch import KillSwitch, KillSwitchEngagedError
+
+logger = structlog.get_logger(__name__)
 
 Ctx = ServerRequestContext[Any, Any]
 DEFAULT_INSTRUCTIONS = (
@@ -143,10 +146,14 @@ class _Dispatcher:
             try:
                 outcome = await self._run(ctx, claims, params.name, arguments)
             except Exception as exc:
+                # The class name goes to the audit row and the log, never to the caller:
+                # an exception's text can carry internals or data.
+                logger.exception("mcp.tool_failed", tool=params.name[:128], error=type(exc).__name__)
+                outcome = _refused("internal_error", "the call failed", "error")
                 await self._audit(
                     claims, params.name, arguments, _refused(type(exc).__name__, "", "error"), started
                 )
-                raise
+                return outcome.result
             if not await self._audit(claims, params.name, arguments, outcome, started):
                 return _refused("audit_unavailable", "the call could not be audited, so it is refused").result
         return outcome.result
@@ -166,6 +173,8 @@ class _Dispatcher:
             )
             async with asyncio.timeout(self._deps.tool_timeout_s):
                 output = await spec.handler(args, self._deps.tools)
+            # Read again: a switch engaged while the tool ran must stop its result too.
+            await self._deps.kill_switch.refuse_while_engaged()
         except _REFUSABLE as exc:
             return _refusal_for(exc)
         return _ok(output.payload, output.note)

@@ -27,6 +27,7 @@ from failclosed.mcp.market import (
     UnknownSymbolError,
 )
 from failclosed.mcp.repository import (
+    RowSecurityOffError,
     TenantBook,
     TenantRepository,
     UnknownTenantError,
@@ -61,6 +62,7 @@ __all__ = [
     "McpService",
     "ProtectedResource",
     "Quote",
+    "RowSecurityOffError",
     "ServerDeps",
     "SigningKeys",
     "StaticKey",

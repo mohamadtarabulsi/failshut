@@ -135,8 +135,8 @@ class KillSwitch:
         """
         try:
             raw = await self._redis.get(self._key)
-        except RedisError as exc:
-            logger.critical("kill_switch.redis_unreadable", scope=self._scope, error=str(exc))
+        except (RedisError, ValueError) as exc:  # ValueError: a value that does not decode
+            logger.critical("kill_switch.redis_unreadable", scope=self._scope, error=type(exc).__name__)
             return KillMode.HALT
         if raw is None:
             return await self._rehydrate()

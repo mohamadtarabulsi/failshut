@@ -8,10 +8,16 @@ Order, cheapest refusal first:
    ``WWW-Authenticate`` so MCP clients can find the authorization server.
 1. Verify the bearer token (headers only, no body read): failure is ``401``.
 2. ``MCP-Protocol-Version`` other than the pinned version is ``400``.
-3. Read the body up to the cap: a larger ``Content-Length`` or a longer stream is ``413``.
-4. The body must be one JSON-RPC message (no batches in 2025-06-18). ``initialize`` is
-   pinned to the server's version; every later request must carry the version header.
-5. The verified claims ride in the ASGI scope to the tool handlers.
+3. Only ``POST`` is served (``405`` otherwise): the server is stateless and answers in
+   JSON, so it opens no standing event streams that could pin connections past a token's
+   expiry.
+4. Read the body up to the cap: a larger ``Content-Length`` or a longer stream is ``413``.
+5. The body must be one JSON-RPC 2.0 request or notification (no batches in 2025-06-18),
+   with a string or integer id and object params. ``initialize`` is pinned to the
+   server's version; every later request must carry the version header. A method this
+   server does not serve gets a JSON-RPC "method not found" error (a notification, ``202``).
+6. The verified claims ride in the ASGI scope to the tool handlers. An error status from
+   the MCP app is sent with a fixed body, so no transport error echoes the caller's input.
 """
 
 from __future__ import annotations
@@ -87,6 +93,31 @@ class ProtectedResource:
         }
 
 
+_REQUESTS = frozenset({"initialize", "ping", "tools/list", "tools/call"})
+_NOTIFICATIONS = frozenset(
+    {
+        "notifications/initialized",
+        "notifications/cancelled",
+        "notifications/progress",
+        "notifications/roots/list_changed",
+    }
+)
+_MAX_ID_LENGTH = 128
+_MAX_INT_ID = 2**53  # the largest integer every JSON parser keeps exactly
+_FIXED_ERRORS = {
+    400: "invalid request",
+    404: "not found",
+    406: "the client must accept application/json and text/event-stream",
+    415: "the body must be application/json",
+}
+
+
+class _MethodNotServedError(Exception):
+    def __init__(self, ident: str | int | None) -> None:
+        super().__init__("method not served")
+        self.ident = ident
+
+
 class _RejectError(Exception):
     def __init__(self, status: int, error: str, detail: str) -> None:
         super().__init__(detail)
@@ -152,11 +183,65 @@ def _challenge(reject: _RejectError, resource: ProtectedResource | None) -> byte
 
 async def _respond(send: Send, reject: _RejectError, resource: ProtectedResource | None = None) -> None:
     headers = [(b"content-type", b"application/json"), (b"cache-control", b"no-store")]
+    if reject.status == 405:
+        headers.append((b"allow", b"POST"))
     if reject.status == 401:
         headers.append((b"www-authenticate", _challenge(reject, resource)))
     body = json.dumps({"error": reject.error, "error_description": reject.detail}).encode()
     await send({"type": "http.response.start", "status": reject.status, "headers": headers})
     await send({"type": "http.response.body", "body": body})
+
+
+async def _not_served(send: Send, ident: str | int | None) -> None:
+    if ident is None:  # a notification gets no answer
+        await send({"type": "http.response.start", "status": 202, "headers": []})
+        await send({"type": "http.response.body", "body": b""})
+        return
+    error = {"jsonrpc": "2.0", "id": ident, "error": {"code": -32601, "message": "Method not found"}}
+    await send(
+        {"type": "http.response.start", "status": 200, "headers": [(b"content-type", b"application/json")]}
+    )
+    await send({"type": "http.response.body", "body": json.dumps(error).encode()})
+
+
+def _fixed_errors(send: Send) -> Send:
+    """Send an error status from the MCP app with a fixed body instead of the app's own.
+
+    The SDK's validation errors quote the offending input; a fixed body keeps every
+    transport error free of caller input and of library internals.
+    """
+    replacing = False
+
+    async def guarded(message: Message) -> None:
+        nonlocal replacing
+        if message["type"] == "http.response.start" and message["status"] >= 400:
+            replacing = True
+            status = message["status"]
+            body = json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": None,
+                    "error": {"code": -32600, "message": _FIXED_ERRORS.get(status, "request refused")},
+                }
+            ).encode()
+            kept = [
+                (k, v)
+                for k, v in message.get("headers", [])
+                if k.lower() not in {b"content-length", b"content-type"}
+            ]
+            headers = [
+                *kept,
+                (b"content-type", b"application/json"),
+                (b"content-length", str(len(body)).encode()),
+            ]
+            await send({**message, "headers": headers})
+            await send({"type": "http.response.body", "body": body, "more_body": False})
+            return
+        if replacing and message["type"] == "http.response.body":
+            return
+        await send(message)
+
+    return guarded
 
 
 async def _send_json(send: Send, document: dict[str, object]) -> None:
@@ -168,6 +253,33 @@ async def _send_json(send: Send, document: dict[str, object]) -> None:
         }
     )
     await send({"type": "http.response.body", "body": json.dumps(document).encode()})
+
+
+def _check_envelope(message: dict[str, Any]) -> None:
+    """Refuse anything but a JSON-RPC 2.0 request or notification this server can parse.
+
+    Raises:
+        _RejectError: Not JSON-RPC 2.0, no method, a bad id or non-object params.
+        _MethodNotServedError: A well-formed message for a method this server does not serve.
+    """
+    if message.get("jsonrpc") != "2.0":
+        raise _RejectError(400, "invalid_request", "not a JSON-RPC 2.0 message")
+    method = message.get("method")
+    if not isinstance(method, str):
+        raise _RejectError(400, "invalid_request", "this server takes requests and notifications only")
+    ident = message.get("id")
+    if "id" in message and not _valid_id(ident):
+        raise _RejectError(400, "invalid_request", "id must be a string or an integer")
+    if "params" in message and not isinstance(message["params"], dict):
+        raise _RejectError(400, "invalid_request", "params must be an object")
+    if method not in (_REQUESTS if "id" in message else _NOTIFICATIONS):
+        raise _MethodNotServedError(ident if "id" in message else None)
+
+
+def _valid_id(ident: object) -> bool:
+    if isinstance(ident, str):
+        return 0 < len(ident) <= _MAX_ID_LENGTH
+    return type(ident) is int and abs(ident) <= _MAX_INT_ID
 
 
 async def _close_websocket(receive: Receive, send: Send) -> None:
@@ -224,9 +336,13 @@ class GuardMiddleware:
             return
         except _ClientGoneError:
             return
+        except _MethodNotServedError as not_served:
+            logger.warning("mcp.method_not_served", path=scope.get("path"))
+            await _not_served(send, not_served.ident)
+            return
         guarded = dict(scope)
         guarded["state"] = {**scope.get("state", {}), CLAIMS_STATE_KEY: claims}
-        await self._app(guarded, _replay(body, receive), send)
+        await self._app(guarded, _replay(body, receive), _fixed_errors(send))
 
     def _is_metadata_request(self, scope: Scope) -> bool:
         if self._resource is None or scope.get("method") != "GET":
@@ -247,17 +363,20 @@ class GuardMiddleware:
                 400, "unsupported_protocol_version", f"this server speaks MCP {self._pinned} only"
             )
         if scope.get("method") != "POST":
-            return claims, b""
+            raise _RejectError(405, "method_not_allowed", "this server answers POST only")
         body = await _read_capped(receive, _header(scope, b"content-length"), self._limit)
         return claims, self._pin(body, version)
 
     def _pin(self, body: bytes, version: str | None) -> bytes:
         try:
             message = json.loads(body)
-        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        except (ValueError, RecursionError) as exc:
+            # ValueError covers bad JSON, bad UTF-8 and integers past the digit limit;
+            # RecursionError, nesting deeper than the parser's stack.
             raise _RejectError(400, "parse_error", "body is not JSON") from exc
         if not isinstance(message, dict):
             raise _RejectError(400, "invalid_request", "one JSON-RPC message per request (no batches)")
+        _check_envelope(message)
         if message.get("method") != "initialize":
             if version is None:
                 raise _RejectError(400, "invalid_request", "MCP-Protocol-Version header is required")

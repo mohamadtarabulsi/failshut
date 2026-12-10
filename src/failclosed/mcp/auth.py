@@ -27,16 +27,19 @@ from dataclasses import dataclass
 from typing import Any, Protocol
 
 import jwt
+import structlog
 
 DEFAULT_TENANT_PATTERN = re.compile(r"[A-Z][A-Z0-9-]{2,63}")
+"""Tenant ids such as ``ACCT-DEMO-0001``, matched in full. Pass another pattern for UUIDs or IdP subjects."""
 MAX_TOKEN_ID = 128
-"""Tenant ids such as ``ACCT-DEMO-0001``. Pass another pattern for UUIDs or IdP subjects."""
 
 ASYMMETRIC_ALGORITHMS: frozenset[str] = frozenset(
     {"RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES256", "ES384", "ES512", "EdDSA"}
 )
 _MAX_SCOPES = 64
 _MAX_SCOPE_LEN = 128
+
+logger = structlog.get_logger(__name__)
 
 
 class AuthError(Exception):
@@ -213,7 +216,9 @@ class TokenVerifier:
                 options={"require": ["exp", "iat", "iss", "aud", self._tenant_claim]},
             )
         except jwt.PyJWTError as exc:
-            raise AuthError(f"invalid token: {type(exc).__name__}") from exc
+            # The class names the check that failed; it goes to the log, not the caller.
+            logger.info("mcp.token_rejected", error=type(exc).__name__)
+            raise AuthError("invalid token") from exc
         lifetime = int(payload["exp"]) - int(payload["iat"])
         if lifetime > self._max_lifetime:
             raise AuthError(f"token lifetime {lifetime}s exceeds {self._max_lifetime}s")

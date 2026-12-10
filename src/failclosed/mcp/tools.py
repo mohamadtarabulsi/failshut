@@ -11,17 +11,20 @@ from dataclasses import dataclass, field
 from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
 from typing import Protocol
 
+import structlog
 from mcp import types
 from pydantic import BaseModel
 
 from failclosed.mcp.market import MarketData, UnknownSymbolError
 from failclosed.mcp.params import CheckMaxLossParams, GetQuoteParams, ListPositionsParams
-from failclosed.mcp.repository import TenantBook, UnknownTenantError
+from failclosed.mcp.repository import RowSecurityOffError, TenantBook, UnknownTenantError
 from failclosed.mcp.tenancy import current_tenant
 from failclosed.rails.bounded_loss import AccountSnapshot, Holding, OrderLeg, Side, check_order
 
 CENT = Decimal("0.01")
 READ_ONLY = types.ToolAnnotations(read_only_hint=True, open_world_hint=False)
+
+logger = structlog.get_logger(__name__)
 
 
 def money_text(amount: Decimal) -> str:
@@ -131,6 +134,9 @@ async def _book(deps: ToolDeps) -> tuple[str, Decimal, tuple[tuple[str, int], ..
         book = await deps.tenants.book(tenant)
     except UnknownTenantError as exc:
         raise ToolRefusalError("unknown_tenant", "no account for this tenant") from exc
+    except RowSecurityOffError as exc:
+        logger.critical("mcp.row_security_off", error=str(exc))
+        raise ToolRefusalError("storage_unavailable", "tenant data could not be read") from exc
     return tenant, book.cash_usd, book.positions
 
 

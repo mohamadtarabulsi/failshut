@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import re
 import sys
 from collections.abc import Awaitable, Callable
 
@@ -26,6 +27,11 @@ from failclosed.rails.kill_switch import (
 )
 
 Action = Callable[[KillSwitch, argparse.Namespace], Awaitable[int]]
+
+SERVED_SCOPE = "global"
+"""The scope the MCP server from :func:`failclosed.mcp.create_mcp_app` reads."""
+
+_SCOPE_RE = re.compile(r"[a-z][a-z0-9_-]{0,31}")
 
 
 async def _status(switch: KillSwitch, _: argparse.Namespace) -> int:
@@ -46,7 +52,9 @@ async def _status(switch: KillSwitch, _: argparse.Namespace) -> int:
 
 async def _engage(switch: KillSwitch, args: argparse.Namespace) -> int:
     await switch.engage(KillMode(args.mode), reason=args.reason, actor=args.actor)
-    print(f"kill switch engaged: {args.mode}")
+    print(
+        f"kill switch engaged: {args.mode} (scope {args.scope}, effective mode {(await switch.mode()).value})"
+    )
     return 0
 
 
@@ -65,7 +73,17 @@ ACTIONS: dict[str, Action] = {"status": _status, "engage": _engage, "clear": _cl
 
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="failclosed-kill-switch", description=__doc__)
-    parser.add_argument("--scope", default="global", help="switch scope (default: global)")
+    parser.add_argument(
+        "--scope",
+        default=SERVED_SCOPE,
+        type=_scope,
+        help=f"switch scope (default: {SERVED_SCOPE}, the one the MCP server reads)",
+    )
+    parser.add_argument(
+        "--custom-scope",
+        action="store_true",
+        help=f"allow a scope other than {SERVED_SCOPE!r}, for a server you built to read it",
+    )
     sub = parser.add_subparsers(dest="action", required=True)
     sub.add_parser("status", help="print the effective and durable mode (exit 3 unless CLEAR)")
     engage = sub.add_parser("engage", help="PAUSE or HALT every tool")
@@ -102,6 +120,33 @@ async def _run(settings: Settings, args: argparse.Namespace) -> int:
         await redis.aclose()
 
 
+def _scope(value: str) -> str:
+    if not _SCOPE_RE.fullmatch(value):
+        raise argparse.ArgumentTypeError("a scope is 1-32 lowercase letters, digits, '_' or '-'")
+    return value
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    """Parse the command line, refusing a scope the server does not read unless asked.
+
+    A typo such as ``--scope Global`` or ``--scope globl`` would otherwise engage a switch
+    nothing reads and report success while the agent keeps running.
+
+    Args:
+        argv: Command-line arguments (defaults to ``sys.argv[1:]``).
+
+    Returns:
+        The parsed arguments.
+    """
+    parser = _parser()
+    args = parser.parse_args(argv)
+    if args.scope != SERVED_SCOPE and not args.custom_scope:
+        parser.error(
+            f"the MCP server reads the {SERVED_SCOPE!r} scope only; pass --custom-scope to use {args.scope!r}"
+        )
+    return args
+
+
 def main(argv: list[str] | None = None) -> int:
     """Run one kill switch action.
 
@@ -112,7 +157,7 @@ def main(argv: list[str] | None = None) -> int:
         0 on success; 1 when a write failed or the clear was refused; 3 when ``status``
         finds the switch engaged.
     """
-    args = _parser().parse_args(argv)
+    args = parse_args(argv)
     try:
         return asyncio.run(_run(Settings.from_env(), args))
     except KillSwitchConfirmationError:
