@@ -856,3 +856,60 @@ def test_whole_numbers_that_read_as_cards_or_phone_numbers_are_scrubbed() -> Non
         "huge": 10**400,
     }
     assert report.counts == {"card": 2, "phone": 1}
+
+
+# Assembled at runtime: the markers and a base64 body in the shape of a key, not a key.
+PEM_BODY = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASC" + "\n" + "AbCdEfGh+/aB1cD2eF3gH4=="
+DASHES = "-" * 5
+
+
+def _pem(label: str, body: str, newline: str = "\n") -> str:
+    return f"{DASHES}BEGIN {label}{DASHES}{newline}{body}{newline}{DASHES}END {label}{DASHES}"
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        (f"key:\n{_pem('PRIVATE KEY', PEM_BODY)}\nthanks.", "key:\n[redacted:private_key]\nthanks."),
+        (_pem("RSA PRIVATE KEY", PEM_BODY), "[redacted:private_key]"),
+        (_pem("OPENSSH PRIVATE KEY", PEM_BODY), "[redacted:private_key]"),
+        (
+            _pem(
+                "EC PRIVATE KEY",
+                "Proc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,0123456789ABCDEF\n\n" + PEM_BODY,
+            ),
+            "[redacted:private_key]",
+        ),
+        (_pem("PGP PRIVATE KEY BLOCK", "Version: 1\n\n" + PEM_BODY + "\n=AbCd"), "[redacted:private_key]"),
+        (
+            '{"pem": "' + _pem("PRIVATE KEY", PEM_BODY.replace("\n", "\\n"), newline="\\n") + '", "n": 1}',
+            '{"pem": "[redacted:private_key]", "n": 1}',
+        ),
+        (
+            f"cut off: {DASHES}BEGIN PRIVATE KEY{DASHES}\n{PEM_BODY}, sorry",
+            "cut off: [redacted:private_key], sorry",
+        ),
+    ],
+    ids=["pkcs8", "rsa", "openssh", "encrypted-headers", "pgp-block", "json-escaped", "no-end-line"],
+)
+def test_pem_private_key_blocks_are_redacted_whole(text: str, expected: str) -> None:
+    out, report = scrub_text(text)
+    assert out == expected
+    assert report.counts == {"private_key": 1}
+
+
+def test_certificates_and_public_keys_are_not_secrets() -> None:
+    for label in ("CERTIFICATE", "PUBLIC KEY"):
+        text = _pem(label, PEM_BODY)
+        assert scrub_text(text) == (text, pii.ScrubReport())
+
+
+def test_a_megabyte_of_unterminated_pem_markers_is_scrubbed_quickly() -> None:
+    for text in (
+        f"{DASHES}BEGIN PRIVATE KEY{DASHES}" * (MAX_SCRUB_CHARS // 27),
+        f"{DASHES}BEGIN PRIVATE KEY{DASHES}\nA:" + "\\x" * (MAX_SCRUB_CHARS // 2),
+    ):
+        started = time.perf_counter()
+        out, _ = scrub_text(text)
+        assert time.perf_counter() - started < 3.0
+        assert "PRIVATE KEY" not in out

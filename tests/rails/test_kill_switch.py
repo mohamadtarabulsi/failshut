@@ -6,9 +6,11 @@ from contextlib import asynccontextmanager
 import asyncpg
 import pytest
 import redis.asyncio as aioredis
+from structlog.testing import capture_logs
 
 from failclosed.core.clock import ManualClock
 from failclosed.core.db import SingleConnectionSource
+from failclosed.core.settings import Settings
 from failclosed.rails.kill_switch import (
     KillMode,
     KillSwitch,
@@ -184,3 +186,23 @@ async def test_a_clear_in_redis_needs_a_readable_durable_row(
 ) -> None:
     await redis.set(f"{key_prefix}:killswitch:global", "CLEAR")
     assert await switch(BrokenSource(), redis, key_prefix, clock).mode() is KillMode.HALT
+
+
+async def test_a_switch_from_settings_reads_the_key_the_cli_and_the_server_write(
+    db: SingleConnectionSource, redis: aioredis.Redis, key_prefix: str, clock: ManualClock
+) -> None:
+    settings = Settings(
+        redis_key_prefix=key_prefix, kill_switch_confirmation=PHRASE, db_statement_timeout_s=2
+    )
+    operator = switch(db, redis, key_prefix, clock)  # what failclosed-kill-switch builds
+    await operator.engage(KillMode.HALT, reason="agent looping", actor="ops@example.com")
+    own = KillSwitch.from_settings(settings, db, redis, clock=clock)
+    assert own.redis_key == f"{key_prefix}:killswitch:global"
+    with capture_logs() as logs, pytest.raises(KillSwitchEngagedError):
+        await own.refuse_while_engaged()
+    assert logs == [], "read straight from Redis: no stale key, no fallback to Postgres"
+    state = await own.durable_state()
+    assert state is not None
+    assert (state.mode, state.changed_by, state.changed_at) == (KillMode.HALT, "ops@example.com", clock.now())
+    await own.clear(confirmation=PHRASE, actor="ops@example.com", reason="loop fixed")
+    await operator.refuse_while_engaged()

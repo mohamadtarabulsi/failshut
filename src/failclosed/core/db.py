@@ -103,8 +103,11 @@ class DirectSource:
             dsn: Postgres connection string.
             connect_timeout_s: Timeout for establishing the connection.
             statement_timeout_s: Default timeout for each statement.
+
+        Raises:
+            ValueError: ``dsn`` is empty.
         """
-        self._dsn = dsn
+        self._dsn = _require_dsn(dsn)
         self._connect_timeout = connect_timeout_s
         self._statement_timeout = statement_timeout_s
 
@@ -124,6 +127,13 @@ class DirectSource:
             await conn.close(timeout=self._connect_timeout)
 
 
+def _require_dsn(dsn: str) -> str:
+    """Refuse an empty connection string: asyncpg would fall back to libpq's defaults."""
+    if not dsn.strip():
+        raise ValueError("no Postgres URL given: set FAILCLOSED_DATABASE_URL (there is no default)")
+    return dsn
+
+
 async def create_pool(
     dsn: str, *, connect_timeout_s: float, statement_timeout_s: float, max_size: int = 10
 ) -> asyncpg.Pool:
@@ -137,9 +147,12 @@ async def create_pool(
 
     Returns:
         A ready pool.
+
+    Raises:
+        ValueError: ``dsn`` is empty.
     """
     pool = await asyncpg.create_pool(
-        dsn,
+        _require_dsn(dsn),
         min_size=1,
         max_size=max_size,
         timeout=connect_timeout_s,
@@ -152,12 +165,11 @@ async def create_pool(
 
 # Named for this package so it cannot collide with a host project's own migration table.
 MIGRATIONS_TABLE = "failclosed_schema_migrations"
-_MIGRATIONS_DDL = f"""
-CREATE TABLE IF NOT EXISTS {MIGRATIONS_TABLE} (
+MIGRATIONS_TABLE_DDL = f"""CREATE TABLE IF NOT EXISTS {MIGRATIONS_TABLE} (
     version    text PRIMARY KEY,
     applied_at timestamptz NOT NULL DEFAULT now()
-)
-"""
+)"""
+"""Creates the table that records applied versions (``failclosed-migrate --print-sql`` prints it)."""
 _MIGRATION_LOCK_KEY = 0x6661696C  # arbitrary constant for pg_advisory_xact_lock
 
 
@@ -212,7 +224,7 @@ async def apply_migrations(
         The versions applied by this call.
     """
     migrations = load_migrations(directory)
-    await conn.execute(_MIGRATIONS_DDL, timeout=timeout_s)
+    await conn.execute(MIGRATIONS_TABLE_DDL, timeout=timeout_s)
     applied: list[str] = []
     for version, sql in migrations:
         async with conn.transaction():

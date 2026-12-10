@@ -41,7 +41,7 @@ from enum import StrEnum
 
 from failclosed.core.db import ConnectionSource
 from failclosed.core.decimal_money import to_non_negative_money
-from failclosed.llm.errors import DuplicateRequestError, MonthlyCapReachedError
+from failclosed.llm.errors import DuplicateRequestError, MonthlyCapReachedError, SpendCapEngagedError
 from failclosed.llm.types import Usage
 
 
@@ -154,11 +154,13 @@ class CostLedger:
         max_output_tokens: int,
         at: datetime,
         monthly_cap_usd: Decimal,
+        spend_flag_scope: str | None = None,
     ) -> LedgerHold:
         """Write a ``reserved`` row at the worst case, if the month can pay for it.
 
-        One transaction locks the month's totals row, refuses a request id that another
-        call already used, checks ``committed + worst case <= cap`` and inserts the row.
+        One transaction locks the month's totals row, refuses while the durable spend
+        flag of ``spend_flag_scope`` is engaged, refuses a request id that another call
+        already used, checks ``committed + worst case <= cap`` and inserts the row.
 
         Args:
             call_id: Identifies the gateway call this attempt belongs to.
@@ -171,11 +173,16 @@ class CostLedger:
             max_output_tokens: The output token limit (recorded with the row).
             at: When the attempt starts (selects the month and the day).
             monthly_cap_usd: The month's cap (illustrative, not production).
+            spend_flag_scope: The spend-cap scope whose durable flag (``spend_cap_flags``)
+                is read in this transaction, or ``None`` to skip it. The flag is read here
+                even when Redis reads clear, so an engage that reached Postgres but not the
+                Redis key the caller reads still stops the call.
 
         Returns:
             The hold to settle, estimate or release.
 
         Raises:
+            SpendCapEngagedError: The durable spend flag of ``spend_flag_scope`` is engaged.
             DuplicateRequestError: The request id belongs to another call that may have billed.
             MonthlyCapReachedError: The month cannot pay for this attempt's worst case.
         """
@@ -195,6 +202,14 @@ class CostLedger:
             )
             if totals is None:  # the insert above guarantees the row; refuse rather than guess
                 raise RuntimeError(f"monthly totals row for {month} is missing")
+            if spend_flag_scope is not None and await conn.fetchval(
+                "SELECT engaged FROM spend_cap_flags WHERE scope = $1",
+                spend_flag_scope,
+                timeout=self._timeout,
+            ):
+                raise SpendCapEngagedError(
+                    f"spend cap engaged for scope {spend_flag_scope!r} (durable record; Redis read clear)"
+                )
             used = await conn.fetchval(
                 """
                 SELECT 1 FROM llm_cost_ledger

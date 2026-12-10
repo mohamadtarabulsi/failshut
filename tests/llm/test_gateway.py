@@ -9,6 +9,7 @@ import asyncpg
 import pytest
 import redis.asyncio as aioredis
 from pydantic import ValidationError
+from structlog.testing import capture_logs
 
 from failclosed.core.clock import ManualClock
 from failclosed.core.db import SingleConnectionSource
@@ -25,8 +26,10 @@ from failclosed.llm.errors import (
     SpendCapEngagedError,
     UnknownTierError,
 )
+from failclosed.llm.ledger import CostLedger
 from failclosed.llm.pricing import LongContextPrice, ModelPrice, cost_usd
 from failclosed.llm.providers.fake import FakeFailure, FakeHang, FakeReply
+from failclosed.llm.spend_cap import CLEAR, SpendCapGuard
 from failclosed.llm.types import LLMRequest, Usage
 from tests.llm.stack import PRICE, ask, build_stack
 
@@ -228,6 +231,24 @@ async def test_a_provider_that_breaks_its_contract_is_ledgered_at_its_worst_case
     assert [(r["model"], r["state"]) for r in rows] == [("model-a", "estimated")]
 
 
+async def test_a_reply_that_is_not_a_provider_response_counts_as_a_broken_contract(
+    infra: Fixtures, db_conn: asyncpg.Connection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stack = build_stack(*infra)
+
+    async def returns_a_dict(request: object) -> object:
+        return {"text": "hi", "usage": {"input_tokens": 1, "output_tokens": 1}}
+
+    monkeypatch.setattr(stack.primary, "complete", returns_a_dict)
+    request = ask()
+    with pytest.raises(TypeError, match="returned dict, not a ProviderResponse"):
+        await stack.gateway.complete(request)
+    rows = await db_conn.fetch(LEDGER_ROWS, request.request_id)
+    assert [(r["model"], r["state"]) for r in rows] == [("model-a", "estimated")], "kept at the worst case"
+    assert stack.breakers.get("model-a").failures_in_window == 1, "a broken reply is not a success"
+    assert stack.backup.calls == []
+
+
 async def test_a_failure_the_provider_did_not_bill_is_released_at_zero(
     infra: Fixtures, db_conn: asyncpg.Connection
 ) -> None:
@@ -278,6 +299,33 @@ async def test_engaged_spend_flag_refuses_before_any_work(infra: Fixtures) -> No
         await stack.gateway.complete(ask())
     assert stack.primary.calls == []
     assert stack.backup.calls == []
+
+
+async def test_a_durable_engage_refuses_even_when_this_gateways_redis_key_reads_clear(
+    infra: Fixtures, redis: aioredis.Redis, key_prefix: str, db_conn: asyncpg.Connection
+) -> None:
+    """An operator engaged under another key prefix: Postgres has it, this gateway's Redis key does not."""
+    db, _, _, clock = infra
+    stack = build_stack(*infra)
+    other_prefix = SpendCapGuard(
+        db,
+        redis,
+        CostLedger(db, timeout_s=5),
+        monthly_cap_usd=Decimal(100),
+        timeout_s=5,
+        key_prefix=f"{key_prefix}:operator-shell",
+        clock=clock,
+    )
+    assert await other_prefix.engage(reason="stop spend now", actor="ops@example.com") == ()
+    await redis.set(f"{key_prefix}:spendcap:global", CLEAR)
+    assert await stack.spend_cap.state() == CLEAR, "this gateway's own Redis key still reads clear"
+    request = ask()
+    with pytest.raises(SpendCapEngagedError, match="durable record"):
+        await stack.gateway.complete(request)
+    assert stack.primary.calls == []
+    assert stack.backup.calls == []
+    assert await db_conn.fetch(LEDGER_ROWS, request.request_id) == []
+    assert await stack.daily_cap.spent_usd("primary") == Decimal(0)
 
 
 async def test_flag_set_mid_pipeline_stops_the_call_and_releases_the_reservation(
@@ -429,11 +477,18 @@ async def test_a_daily_counter_lost_mid_day_is_rebuilt_from_the_ledger(
     stack = build_stack(*infra, daily_caps={"primary": "0.01", "backup": "10"})
     stack.primary.script("model-a", *[FakeReply(output_tokens=200)] * 20)
     served_by_a = 0
-    while (await stack.gateway.complete(ask())).model == "model-a":
-        served_by_a += 1
+    with capture_logs() as first_day:
+        while (await stack.gateway.complete(ask())).model == "model-a":
+            served_by_a += 1
+    started = [(e["event"], e["log_level"]) for e in first_day if e["event"].startswith("daily_cap.")]
+    assert started == [("daily_cap.counter_started", "info")] * 2, "a new day's counter is routine"
     spent = await stack.daily_cap.spent_usd("primary")
     await redis.delete(*[key async for key in redis.scan_iter(match=f"{key_prefix}:dailycap:primary:*")])
-    response = await stack.gateway.complete(ask())
+    with capture_logs() as lost:
+        response = await stack.gateway.complete(ask())
+    assert [(e["event"], e["log_level"]) for e in lost if e["event"].startswith("daily_cap.")] == [
+        ("daily_cap.rebuilt_from_ledger", "warning")
+    ]
     assert response.attempts[0] == ("model-a", "daily_cap_exceeded"), "losing Redis did not re-arm the cap"
     assert len(stack.primary.calls) == served_by_a
     assert await stack.daily_cap.spent_usd("primary") == spent

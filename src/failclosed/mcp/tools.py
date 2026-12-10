@@ -82,7 +82,12 @@ class ToolDeps:
 
 @dataclass(frozen=True)
 class ToolOutput:
-    """A tool's structured result and a short note for the audit record."""
+    """A tool's structured result and a short note for the audit record.
+
+    ``payload`` holds JSON values: strings, numbers, booleans, ``None``, lists and dicts.
+    A finite ``Decimal`` is sent as plain decimal text (:func:`money_text`); anything else,
+    such as a datetime or a NaN, fails the call as ``internal_error``.
+    """
 
     payload: dict[str, object]
     note: str

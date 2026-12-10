@@ -762,7 +762,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         0 clean, 1 violations, 2 configuration error.
     """
     parser = argparse.ArgumentParser(prog="failclosed-pit-check", description=__doc__.split("\n\n")[0])
-    parser.add_argument("--repo", type=Path, default=Path())
+    parser.add_argument(
+        "--repo",
+        type=Path,
+        default=Path(),
+        help="the directory whose pyproject.toml holds [tool.failclosed.pit] (default: current directory)",
+    )
     parser.add_argument("paths", nargs="*", help="override the configured paths")
     args = parser.parse_args(argv)
     repo = args.repo.resolve()

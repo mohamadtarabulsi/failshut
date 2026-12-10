@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import hmac
 from dataclasses import dataclass
+from datetime import datetime
 from enum import StrEnum
 
 import asyncpg
@@ -31,6 +32,7 @@ from redis.exceptions import RedisError
 
 from failclosed.core.clock import Clock, SystemClock
 from failclosed.core.db import DB_ERRORS, ConnectionSource
+from failclosed.core.settings import Settings
 
 logger = structlog.get_logger(__name__)
 
@@ -87,6 +89,7 @@ class SwitchState:
     mode: KillMode
     reason: str
     changed_by: str
+    changed_at: datetime | None = None
 
 
 class KillSwitch:
@@ -126,6 +129,47 @@ class KillSwitch:
         self._scope = scope
         self._key = f"{key_prefix}:killswitch:{scope}"
         self._clock = clock or SystemClock()
+
+    @classmethod
+    def from_settings(
+        cls,
+        settings: Settings,
+        db: ConnectionSource,
+        redis: aioredis.Redis,
+        *,
+        scope: str = "global",
+        clock: Clock | None = None,
+    ) -> KillSwitch:
+        """Create the switch the services and the CLI address for these settings.
+
+        The confirmation phrase, the statement timeout and the Redis key prefix come from
+        ``settings``, so the switch reads the same key as ``failclosed-kill-switch`` and
+        the MCP server of the same deployment.
+
+        Args:
+            settings: Process settings (``FAILCLOSED_*``).
+            db: Connection source for the durable row.
+            redis: Redis client (configured with timeouts).
+            scope: Switch scope; ``global`` is the one the CLI and the MCP server use.
+            clock: Time source.
+
+        Returns:
+            The switch.
+        """
+        return cls(
+            db,
+            redis,
+            confirmation_phrase=settings.kill_switch_confirmation,
+            timeout_s=settings.db_statement_timeout_s,
+            scope=scope,
+            key_prefix=settings.redis_key_prefix,
+            clock=clock,
+        )
+
+    @property
+    def redis_key(self) -> str:
+        """The Redis key that holds the fast copy of the mode."""
+        return self._key
 
     async def mode(self) -> KillMode:
         """Current mode. Never raises: anything unreadable is HALT.
@@ -232,13 +276,13 @@ class KillSwitch:
         """
         async with self._db.acquire() as conn:
             row = await conn.fetchrow(
-                "SELECT mode, reason, changed_by FROM kill_switch_state WHERE scope = $1",
+                "SELECT mode, reason, changed_by, changed_at FROM kill_switch_state WHERE scope = $1",
                 self._scope,
                 timeout=self._timeout,
             )
         if row is None:
             return None
-        return SwitchState(parse_mode(row["mode"]), row["reason"], row["changed_by"])
+        return SwitchState(parse_mode(row["mode"]), row["reason"], row["changed_by"], row["changed_at"])
 
     async def _rehydrate(self) -> KillMode:
         try:

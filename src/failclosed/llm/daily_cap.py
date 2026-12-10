@@ -146,9 +146,7 @@ class DailyCap:
             raise CounterUnavailableError(f"ledger unreadable while rebuilding {key!r}") from exc
         seed = max(0, usd_to_micros(total) - own_micros)
         if await self._counter.seed(key, seed):
-            logger.warning(
-                "daily_cap.rebuilt_from_ledger", provider=provider, spent_usd=str(micros_to_usd(seed))
-            )
+            _log_seeded(provider, seed)
 
     async def settle(self, reservation: Reservation, actual_usd: Decimal) -> None:
         """Adjust a reservation to the call's actual cost.
@@ -196,3 +194,15 @@ class DailyCap:
             return micros_to_usd(await self._counter.read(self._key(provider)))
         except CounterUnavailableError as exc:
             raise DailyCapUnavailableError(str(exc)) from exc
+
+
+def _log_seeded(provider: str, seed_micros: int) -> None:
+    """Log a counter seeded from the ledger: routine for a new day, a warning after a loss."""
+    if seed_micros:
+        # Spend today but no counter: Redis lost it mid-day (flush, restart, failover).
+        logger.warning(
+            "daily_cap.rebuilt_from_ledger", provider=provider, spent_usd=str(micros_to_usd(seed_micros))
+        )
+    else:
+        # The first call of the UTC day (or the first ever): nothing was lost.
+        logger.info("daily_cap.counter_started", provider=provider)

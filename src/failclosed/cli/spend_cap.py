@@ -12,13 +12,15 @@ would fit, and the next request would engage the flag again. Raise
 the UTC month to roll over, then clear.
 
 ``status`` exits 0 when the flag is CLEAR, 3 when it is ENGAGED, 4 when Redis reads CLEAR
-(so callers are serving) but the durable record reads ENGAGED, and 1 when the state
-cannot be read; it never prints CLEAR then.
+but the durable record reads ENGAGED (the gateway refuses each call when it writes the
+call's ledger row; engage again to set Redis too), and 1 when the state cannot be read;
+it never prints CLEAR then.
 
 Settings come from the same ``FAILCLOSED_*`` variables as the services, and the command
 addresses the flag the gateway reads: the key prefix from ``FAILCLOSED_REDIS_KEY_PREFIX``
-and scope ``global``. Another scope needs ``--custom-scope`` as well, so a typo cannot
-engage or clear a flag nothing reads.
+and scope ``global``. Every command prints the Redis key it read or wrote, so an operator
+can compare it with the services' prefix. Another scope needs ``--custom-scope`` as well,
+so a typo cannot engage or clear a flag nothing reads.
 """
 
 from __future__ import annotations
@@ -34,7 +36,7 @@ from dataclasses import dataclass
 
 from redis.exceptions import RedisError
 
-from failclosed.cli import load_settings
+from failclosed.cli import configure_cli_logging, load_settings
 from failclosed.core.db import DB_ERRORS, DirectSource
 from failclosed.core.redis_client import make_redis
 from failclosed.core.settings import Settings
@@ -59,7 +61,7 @@ Action = Callable[[_Context, argparse.Namespace], Awaitable[int]]
 _UNREACHABLE: tuple[type[Exception], ...] = (*DB_ERRORS, SpendFlagUnavailableError, RedisError)
 
 INCONSISTENT = "INCONSISTENT"
-"""``status`` state when Redis reads CLEAR, so callers serve, but the durable record reads ENGAGED."""
+"""``status`` state when Redis reads CLEAR but the durable record reads ENGAGED."""
 
 
 def _label(state: str) -> str:
@@ -95,13 +97,15 @@ async def _status(ctx: _Context, _: argparse.Namespace) -> int:
                 "month_to_date_usd": str(spent),
                 "monthly_cap_usd": str(guard.cap_usd),
                 "at_or_over_cap": over_cap,
+                "redis_key": guard.redis_key,
             }
         )
     )
     if state == INCONSISTENT:
         print(
-            "warning: Redis reads CLEAR, so callers are SERVING: spending is NOT stopped, but the "
-            "durable record reads ENGAGED. Run engage to stop spending, or clear to resume on record",
+            "warning: Redis reads CLEAR but the durable record reads ENGAGED: the gateway refuses "
+            "each call when it writes the call's ledger row, after its first checks. Run engage to "
+            "set Redis as well, or clear to resume on record",
             file=sys.stderr,
         )
     elif effective != durable:
@@ -125,14 +129,18 @@ async def _status(ctx: _Context, _: argparse.Namespace) -> int:
 async def _engage(ctx: _Context, args: argparse.Namespace) -> int:
     failures = await ctx.guard.engage(reason=args.reason, actor=args.actor)
     if failures:
-        # A Redis write that failed while Redis still answers reads leaves callers serving.
+        # Either half missing is a partial engage: Redis still reading CLEAR lets calls past
+        # their first check (the ledger write refuses them), a missing row loses the record.
         print(
             f"write failed, flag may be partially set: {', '.join(failures)} not written; "
             "run status, then engage again",
             file=sys.stderr,
         )
         return 1
-    print(f"spend cap engaged for scope {args.scope!r}: every call is refused until an operator clears it")
+    print(
+        f"spend cap engaged for scope {args.scope!r} (Redis key {ctx.guard.redis_key!r}): every call is "
+        "refused until an operator clears it"
+    )
     return 0
 
 
@@ -177,7 +185,10 @@ async def _clear(ctx: _Context, args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return 1
-    print(f"spend cap cleared for scope {args.scope!r} (month-to-date ${spent} of ${cap})")
+    print(
+        f"spend cap cleared for scope {args.scope!r} (month-to-date ${spent} of ${cap}), "
+        f"Redis key {guard.redis_key!r}"
+    )
     return 0
 
 
@@ -269,11 +280,13 @@ def main(argv: list[str] | None = None) -> int:
 
     Returns:
         0 on success (for ``status``: the flag is CLEAR); 1 when state is unreachable, a
-        write failed or the clear was refused; 3 when ``status`` finds the flag ENGAGED;
-        4 when ``status`` finds Redis CLEAR (callers serving) but the durable record ENGAGED.
+        write failed or the clear was refused; 2 when the settings are refused; 3 when
+        ``status`` finds the flag ENGAGED; 4 when ``status`` finds Redis CLEAR but the
+        durable record ENGAGED.
     """
     args = parse_args(argv)
-    settings = load_settings()
+    configure_cli_logging()
+    settings = load_settings("database_url", "redis_url")
     if settings is None:
         return 2
     try:

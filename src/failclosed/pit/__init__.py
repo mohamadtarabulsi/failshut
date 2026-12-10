@@ -32,6 +32,7 @@ from failclosed.pit.lookahead import (
 )
 from failclosed.pit.store import (
     Observation,
+    PitConflictError,
     PitStore,
 )
 
@@ -41,6 +42,7 @@ __all__ = [
     "LookaheadError",
     "Observation",
     "PitAsofError",
+    "PitConflictError",
     "PitStore",
     "Violation",
     "ViolationKind",

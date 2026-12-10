@@ -9,7 +9,7 @@ import pytest
 import redis.asyncio as aioredis
 
 from failclosed.core.db import SingleConnectionSource
-from failclosed.core.settings import Settings
+from failclosed.core.settings import MissingSettingError, Settings
 from failclosed.llm.errors import ProviderUnavailableError, SpendCapEngagedError
 from failclosed.llm.pricing import ModelPrice
 from failclosed.llm.router import ModelSpec
@@ -93,6 +93,23 @@ async def test_build_gateway_serves_and_falls_back_with_your_provider(
     ], "the failed primary was reserved before the call, then released at zero"
     assert [r["cost_usd"] for r in rows] == [Decimal(0), response.cost_usd]
     assert await stack.gateway.drain(timeout_s=1)
+
+
+async def test_create_gateway_refuses_settings_that_do_not_name_both_stores(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def no_connection(*args: object, **kwargs: object) -> None:
+        raise AssertionError("connected to a store nobody named")
+
+    monkeypatch.setattr("failclosed.llm.stack.create_pool", no_connection)
+    for settings, missing in [
+        (Settings(), "FAILCLOSED_DATABASE_URL, FAILCLOSED_REDIS_URL"),
+        (Settings(database_url="postgresql://app@localhost:5432/app"), "FAILCLOSED_REDIS_URL"),
+    ]:
+        with pytest.raises(MissingSettingError, match=missing):
+            await create_gateway(
+                settings, providers=[EchoProvider("p1"), EchoProvider("p2")], models=MODELS, tiers=TIERS
+            )
 
 
 async def test_create_gateway_wires_limits_telemetry_and_budgets_from_settings(

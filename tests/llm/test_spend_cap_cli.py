@@ -205,7 +205,7 @@ async def test_engage_stops_spending_and_status_says_who_why_and_when(
     ]
     code, out, _ = await _cli(monkeypatch, capsys, engage)
     assert code == 0
-    assert f"spend cap engaged for scope {flag.scope!r}" in out
+    assert f"spend cap engaged for scope {flag.scope!r} (Redis key {flag.key!r})" in out
     assert await _redis_flag(flag) == "engaged"
 
     code, out, err = await _cli(monkeypatch, capsys, ["--scope", flag.scope, "--custom-scope", "status"])
@@ -215,6 +215,7 @@ async def test_engage_stops_spending_and_status_says_who_why_and_when(
     assert (status["reason"], status["changed_by"]) == ("runaway agent loop", "ops-oncall")
     assert before <= datetime.fromisoformat(status["changed_at"]) <= datetime.now(UTC)
     assert status["at_or_over_cap"] is False
+    assert status["redis_key"] == flag.key
     assert err == "", "Redis and the durable record agree and spend is under the cap"
     assert [event[:2] for event in await _events(flag.scope)] == [("engage", "ops-oncall")]
 
@@ -455,14 +456,14 @@ async def test_engage_against_a_read_only_redis_fails_and_status_says_callers_ar
         scope=flag.scope,
         key_prefix=Settings.from_env().redis_key_prefix,
     )
-    await callers.check()  # callers obey Redis: they are still serving
+    await callers.check()  # the fast check obeys Redis; the ledger write reads the durable row
 
     code, out, err = await _cli(monkeypatch, capsys, [*base, "status"])
     assert code == 4
     status = json.loads(out)
     assert (status["state"], status["effective"], status["durable"]) == ("INCONSISTENT", "CLEAR", "ENGAGED")
     assert (status["reason"], status["changed_by"]) == ("drill", "ops-oncall")
-    assert "warning: Redis reads CLEAR, so callers are SERVING: spending is NOT stopped" in err
+    assert "warning: Redis reads CLEAR but the durable record reads ENGAGED: the gateway refuses" in err
 
     assert (await _cli(monkeypatch, capsys, [*base, *ENGAGE_DRILL]))[0] == 0, "Redis takes writes again"
     code, out, err = await _cli(monkeypatch, capsys, [*base, "status"])

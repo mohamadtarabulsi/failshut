@@ -25,6 +25,7 @@ from failclosed.llm import (
     Message,
     ModelPrice,
     ModelSpec,
+    ProviderError,
     ProviderRequest,
     ProviderResponse,
     ProviderUnavailableError,
@@ -103,8 +104,13 @@ async def run(settings: Settings) -> GatewayResponse:
         try:
             response = await service.gateway.complete(request)
         except GatewayRefusedError as exc:
-            # Every refusal carries a stable reason code; nothing is called or billed.
+            # Every refusal carries a stable reason code (no_model_available lists the models tried).
             print(f"refused: {exc.reason}")
+            raise
+        except ProviderError as exc:
+            # A failure another model would not fix (a refusal, a malformed request): no
+            # fallback. The ledger already holds what the provider may have billed for it.
+            print(f"provider failed: {type(exc).__name__}: {exc}")
             raise
         print(f"served by {response.model} via {response.provider} for ${response.cost_usd}")
         print(f"attempts: {response.attempts}")

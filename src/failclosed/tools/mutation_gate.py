@@ -1223,9 +1223,10 @@ def _require_coverage() -> None:
     try:
         import coverage  # noqa: F401, PLC0415 - fail before any work, with a clear message
     except ImportError as exc:
+        # Not "pip install 'failclosed[gate]'": that name on PyPI is another project.
         raise Undecidable(
-            f"coverage is not importable by {sys.executable}: install the gate extra "
-            "(pip install 'failclosed[gate]') in the project's test environment"
+            f"coverage is not importable by {sys.executable}: install it in the project's test "
+            "environment (pip install 'coverage[toml]>=7.5')"
         ) from exc
 
 
@@ -1283,9 +1284,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         0, 1 or 2 (see the module docstring).
     """
     parser = argparse.ArgumentParser(prog="failclosed-mutation-gate", description=__doc__.split("\n\n")[0])
-    parser.add_argument("--repo", type=Path, default=Path())
-    parser.add_argument("--base", default=os.environ.get("MUTATION_BASE", "origin/main"))
-    parser.add_argument("--head", default="HEAD")
+    parser.add_argument(
+        "--repo", type=Path, default=Path(), help="the repository's top level (default: current directory)"
+    )
+    parser.add_argument(
+        "--base",
+        default=os.environ.get("MUTATION_BASE", "origin/main"),
+        help="the commit to diff against, through its merge base with --head "
+        "(default: $MUTATION_BASE, then origin/main)",
+    )
+    parser.add_argument(
+        "--head", default="HEAD", help="the commit to check; it need not be checked out (default: HEAD)"
+    )
     args = parser.parse_args(argv)
     try:
         report = gate(args.repo.resolve(), args.base, args.head)

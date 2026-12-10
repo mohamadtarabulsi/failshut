@@ -37,6 +37,7 @@ flowchart TD
     B -- open --> M
     B -- closed / probe --> LR{"write ledger row, reserved at the worst case<br/>(locks the month: spent + in flight + worst &lt;= cap?)"}
     LR -- request id already used --> X5[refuse: duplicate_request]
+    LR -- durable spend flag engaged --> X1
     LR -- ledger unreachable --> X6[refuse: ledger_unavailable]
     LR -- month has no room --> M
     LR -- written --> D{reserve the worst case<br/>under the provider's daily cap}
@@ -105,12 +106,29 @@ failclosed-migrate --print-sql > failclosed.sql   # or hand the SQL to your own 
 ```
 
 The `failclosed` name on PyPI belongs to an unrelated project, so install from the
-repository or from a wheel you build with `pip wheel .`. Naming a schema in
+repository or from a wheel you build with `pip wheel --no-deps -w dist .` (without
+`--no-deps`, `pip wheel` also writes a wheel for every dependency). Both URLs are
+required: there is no default, so a process that was not told where its stores are stops
+at start-up instead of reaching a local database by accident. `failclosed-migrate`
+prints the database and schema it applied the migrations to. Naming a schema in
 `search_path` (create it first) keeps the tables out of yours; the suite passes with every
-table in one. The tenant-data migration creates `failclosed_app`, a `NOLOGIN` role
-without `BYPASSRLS`, so its first run needs a role with `CREATEROLE` (or a DBA runs the
-printed SQL), and it refuses to reuse an existing role of that name that can log in or
-bypass row-level security.
+table in one. The printed SQL records each version in `failclosed_schema_migrations` as
+`failclosed-migrate` does, so running the command after a DBA has applied the file applies
+nothing twice.
+
+The tenant-data migration creates `failclosed_app`, a `NOLOGIN` role without `BYPASSRLS`,
+and refuses to reuse an existing role of that name that can log in or bypass row-level
+security. The role that runs the migrations owns the tables, and the MCP server's login
+role switches to `failclosed_app` for every tenant read, so it must be a member of it; run
+the migrations as that login role. A role with `CREATEROLE` creates `failclosed_app` and
+grants it to itself. Where the login role may not create roles, a DBA runs this once, and
+then the login role runs `failclosed-migrate`:
+
+```sql
+CREATE ROLE failclosed_app NOLOGIN NOBYPASSRLS;
+GRANT failclosed_app TO app;                  -- the login role in FAILCLOSED_DATABASE_URL
+GRANT USAGE ON SCHEMA failclosed TO failclosed_app;   -- when app does not own the schema
+```
 
 Every setting is a `FAILCLOSED_*` environment variable read by `Settings.from_env()`;
 [`.env.example`](.env.example) lists them with their example values. An unknown
@@ -146,10 +164,16 @@ finally:
 [`examples/gateway_quickstart.py`](examples/gateway_quickstart.py) runs as is.
 
 - **A provider** is any object with a `name` and an async `complete(ProviderRequest)`
-  that honours `request.timeout_s` and returns text and token usage. Its errors say what
-  was billed: `ProviderUnavailableError`, `ProviderRateLimitedError` and
-  `ProviderValidationError` mean the request certainly was not, so its reservation is
-  released; a timeout, a lost connection or any other exception keeps the worst case.
+  that honours `request.timeout_s` and returns a `ProviderResponse` (text and token
+  usage). Its errors say what was billed: `ProviderUnavailableError`,
+  `ProviderRateLimitedError` and `ProviderValidationError` mean the request certainly was
+  not, so its reservation is released; a timeout, a lost connection or any other
+  exception keeps the worst case. They also say whether to try the next model: an
+  unavailable, rate-limited or timed-out provider falls back, while
+  `ProviderValidationError` and `ProviderRefusalError` are raised from `complete()` to
+  your code, as is any exception that is not a `ProviderError` (after the worst case is
+  kept). A reply that is not a `ProviderResponse` breaks the contract: it raises
+  `TypeError`, counts against the provider's breaker and keeps the worst case.
   `failclosed.llm.providers.anthropic.AnthropicProvider` is one (extra `anthropic`).
 - **Every refusal** raises a `GatewayRefusedError` subclass with a stable `reason`:
   `spend_cap_engaged`, `spend_flag_unavailable`, `ledger_unavailable`,
@@ -162,16 +186,16 @@ finally:
   copies (zero-width and other format characters dropped, or read as spaces; fullwidth
   forms folded) and only the matched spans are replaced with typed placeholders such as
   `[redacted:api_key]`: values after secret-named keys (`API_KEY=`, `API Key:`,
-  `**Password:**`), `Authorization` headers, JWTs, common token prefixes, emails, SSNs,
-  card numbers, IPv4 addresses and phone numbers. The scan repeats until it finds nothing
-  new, so scrubbing is idempotent. Names, postal addresses, bank account numbers and
-  secrets written as prose are not caught; the module docstring of `failclosed.llm.pii`
-  has the full table. It errs on the side of redacting, and ordinary financial numbers
-  are sometimes caught: on synthetic text, about 70% of random ten-digit ids or volumes
-  read as phone numbers, a line of six four-digit index levels holds a Luhn-valid "card"
-  27% of the time, and dotted four-part numbers read as IPv4 addresses (epoch timestamps,
-  ISO dates, prices, signed P&L and option symbols are left alone). Keep secrets out of
-  prompts anyway.
+  `**Password:**`), `Authorization` headers, JWTs, common token prefixes, PEM private-key
+  blocks, emails, SSNs, card numbers, IPv4 addresses and phone numbers. The scan repeats
+  until it finds nothing new, so scrubbing is idempotent. Names, postal addresses, bank
+  account numbers and secrets written as prose are not caught; the module docstring of
+  `failclosed.llm.pii` has the full table. It errs on the side of redacting, and ordinary
+  financial numbers are sometimes caught: on synthetic text, about 70% of random
+  ten-digit ids or volumes read as phone numbers, a line of six four-digit index levels
+  holds a Luhn-valid "card" 27% of the time, and dotted four-part numbers read as IPv4
+  addresses (epoch timestamps, ISO dates, prices, signed P&L and option symbols are left
+  alone). Keep secrets out of prompts anyway.
 - **Static blocks are for static text.** Blocks declared for the prompt cache are refused
   when they look like live data (dates, times, amounts, prices, account values, epoch
   timestamps), and template field values that read as a number, a date or a time are
@@ -203,12 +227,31 @@ service = await create_mcp_app(Settings.from_env(), market=MyMarket(), tools=[*T
   and the claim and pattern that name the tenant. With `FAILCLOSED_MCP_RESOURCE_URL` and
   `FAILCLOSED_MCP_AUTHORIZATION_SERVERS` set, the server publishes the OAuth metadata that
   MCP clients use to find where to get a token.
+- **What a token must carry:** a signature in one of `FAILCLOSED_MCP_ALGORITHMS`; `iss`
+  and `aud` equal to the configured issuer and audience; `exp` and `iat`, at most
+  `FAILCLOSED_MCP_TOKEN_MAX_LIFETIME_S` apart; and the tenant claim
+  (`FAILCLOSED_MCP_TENANT_CLAIM`, `sub` by default), matching
+  `FAILCLOSED_MCP_TENANT_PATTERN` in full. A missing claim is a 401. Scopes are read from
+  `scope` and `scp`, each a space-separated string or a list. The built-in tools need
+  `quotes:read`, `positions:read` and `risk:check` (`BUILTIN_SCOPES`); a token without a
+  tool's scope is refused that tool.
+- **Host names:** the server accepts only the `Host` headers in
+  `FAILCLOSED_MCP_ALLOWED_HOSTS` (DNS-rebinding protection; `localhost` and `127.0.0.1`
+  on any port by default) and answers 421 to any other. Behind a hostname, list it as
+  clients send it: `mcp.example.com` on the scheme's default port, `mcp.example.com:*`
+  for any explicit port.
 - **Your tools** are `ToolSpec`s: a name, a scope, a pydantic model with
   `extra="forbid"` for the arguments, and an async handler. Each runs only for tokens
   with its scope, inside the caller's tenant (`current_tenant()`), with the timeout, the
-  kill switch and the audit row around it.
+  kill switch and the audit row around it. A handler returns a `ToolOutput` whose payload
+  holds JSON values; a finite `Decimal` is sent as plain decimal text, and any other type
+  (a datetime, a NaN) fails the call as `internal_error`, so convert it first.
 - **Tenant data** for the built-in tools is read from `tenant_accounts` and
   `tenant_positions` under row-level security; pass `tenants=` to read it from elsewhere.
+  The policy is forced on the table owner too, so a role that writes these rows and does
+  not bypass row-level security names the tenant in the same transaction first,
+  `SELECT set_config('app.tenant_id', $1, true)`, once per tenant; a maintenance role
+  with `BYPASSRLS` writes across tenants.
 
 ### The rails and guards on their own
 
@@ -216,9 +259,16 @@ service = await create_mcp_app(Settings.from_env(), market=MyMarket(), tools=[*T
   pure function: no database, no network. It returns a verdict with the structure, the
   refusal and the worst-case loss.
 - `failclosed.rails.kill_switch.KillSwitch`: call `await switch.refuse_while_engaged()`
-  before any action your own services take, and operate it with the CLI below.
+  before any action your own services take, and operate it with the CLI below. Build it
+  with `KillSwitch.from_settings(settings, db, redis)`, where `db` is a connection source
+  such as `PoolSource` and `redis` comes from `make_redis`: it reads the same Redis key
+  (`FAILCLOSED_REDIS_KEY_PREFIX`) and confirmation phrase as the CLI and the MCP server,
+  so one `engage` from the CLI stops your services and the MCP server alike.
 - `failclosed.pit`: an as-of contract, a bitemporal store, a lookahead check and purged
   k-fold splits with an embargo, for anything that learns from history.
+  `PitStore.record` returns `False` for a version it already holds, so a load can be
+  rerun; a different value for the same event and knowledge times raises
+  `PitConflictError` (record a restatement at a later knowledge time instead).
 
 ### Logs
 
@@ -226,8 +276,15 @@ The library only emits [structlog](https://www.structlog.org) events and configu
 nothing on import. Call `configure_logging()` once for JSON lines on standard output, or
 `configure_logging(stdlib=True)` to hand them to `logging` under `failclosed.*` logger
 names. Events logged at `critical` need a person: `kill_switch.redis_unreadable`,
-`spend_cap.engaged`, `mcp.audit_write_failed`, `mcp.row_security_off` and the rest
-(`grep -rn 'logger.critical' src`).
+`spend_cap.engaged`, `mcp.audit_write_failed`, `mcp.row_security_off` and the rest. To
+list them all, search the installed package:
+
+```bash
+grep -rn --include='*.py' 'logger.critical' "$(python -c 'import failclosed, os; print(os.path.dirname(failclosed.__file__))')"
+```
+
+The console scripts write their log lines to standard error, so the JSON that `status`
+prints on standard output can be piped as is.
 
 ### In your CI
 
@@ -252,12 +309,15 @@ of shell history), and record every attempt, refused ones included.
 | `failclosed-kill-switch status` | Prints the effective and the durable mode. Exit 0 when CLEAR, 3 otherwise. |
 | `failclosed-kill-switch engage --mode HALT --reason R --actor A` | Every MCP tool refuses (`PAUSE` or `HALT`). |
 | `failclosed-kill-switch clear --reason R --actor A` | Resumes, given the phrase in `FAILCLOSED_KILL_SWITCH_CONFIRMATION`. |
-| `failclosed-spend-cap status` | Prints the flag, month-to-date spend and the cap. Exit 0 CLEAR, 3 ENGAGED, 4 when Redis reads CLEAR but the durable record reads ENGAGED, 1 when unreadable. |
+| `failclosed-spend-cap status` | Prints the flag, month-to-date spend and the cap. Exit 0 CLEAR, 3 ENGAGED, 1 when unreadable, and 4 when Redis reads CLEAR but the durable record reads ENGAGED: the gateway still refuses, at the ledger write after its first checks, until `engage` sets Redis too or `clear` resumes. |
 | `failclosed-spend-cap engage --reason R --actor A` | The gateway refuses every call. |
 | `failclosed-spend-cap clear --reason R --actor A` | Resumes spending, given the phrase in `FAILCLOSED_SPEND_CAP_CONFIRMATION`. Refused while month-to-date spend is at or above the cap: raise `FAILCLOSED_GLOBAL_MONTHLY_CAP_USD` or wait for the UTC month to roll over. |
 
 Both act on scope `global`, the one the services read; another scope also needs
-`--custom-scope`, so a typo cannot engage a switch that nothing reads.
+`--custom-scope`, so a typo cannot engage a switch that nothing reads. Each command prints
+the Redis key it acted on (`status` as `redis_key`), so a process started with a different
+`FAILCLOSED_REDIS_KEY_PREFIX` shows up as a different key. Their log lines go to standard
+error.
 
 ```bash
 failclosed-kill-switch engage --reason "agent looping" --actor you
@@ -281,7 +341,9 @@ Each decision has an ADR in [`docs/adr`](docs/adr).
   timeout, a dropped connection, a cancelled call): totals can over-count, never
   under-count. A lost daily counter is rebuilt from the ledger. When settled spend leaves
   no room for any model, a flag engages that survives a Redis flush, and only an operator
-  clears it. A request id is billed once. Trade-off: Postgres is on every call's path
+  clears it. The locked transaction also reads the flag's durable row, so an engage whose
+  Redis write failed, or one made under another key prefix, still refuses. A request id
+  is billed once. Trade-off: Postgres is on every call's path
   (one locked transaction before the call, one update after), so an unreachable ledger
   refuses calls.
 - **Fail-closed kill switch** ([0003](docs/adr/0003-fail-closed-kill-switch.md)). An

@@ -252,7 +252,11 @@ async def create_gateway(
 
     Returns:
         The service; close it on shutdown.
+
+    Raises:
+        MissingSettingError: The database or Redis URL is not set.
     """
+    settings.require("database_url", "redis_url")
     pool = await create_pool(
         settings.database_url,
         connect_timeout_s=settings.db_connect_timeout_s,

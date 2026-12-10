@@ -76,7 +76,11 @@ async def create_mcp_app(
 
     Returns:
         The service; close it on shutdown.
+
+    Raises:
+        MissingSettingError: The database or Redis URL is not set.
     """
+    settings.require("database_url", "redis_url")
     verifier = await verifier_from_settings(settings)
     pool = await create_pool(
         settings.database_url,
@@ -125,13 +129,7 @@ def _wire(
             tenants=tenants or TenantRepository(db, timeout_s=timeout),
             max_loss_limit_usd=settings.max_loss_limit_usd,
         ),
-        kill_switch=KillSwitch(
-            db,
-            redis,
-            confirmation_phrase=settings.kill_switch_confirmation,
-            timeout_s=timeout,
-            key_prefix=settings.redis_key_prefix,
-        ),
+        kill_switch=KillSwitch.from_settings(settings, db, redis),
         audit=ToolAudit(db, timeout_s=timeout),
         tool_timeout_s=settings.mcp_tool_timeout_s,
         clock=SystemClock(),

@@ -7,7 +7,8 @@ Order of gates for each call::
     cache guard (prefix from declared static blocks only)
     for each model in the tier, most preferred first:
         circuit breaker  (open -> try next model)
-        ledger row       (reserved at the worst case; month over cap -> try next model)
+        ledger row       (reserved at the worst case; durable spend flag engaged -> refuse;
+                          month over cap -> try next model)
         daily cap        (reserve the worst case; over cap -> try next model; unreadable -> refuse)
         spend flag       (re-checked: closes the race with a flag set mid-pipeline)
         provider call    (retryable failure -> try next model)
@@ -94,6 +95,17 @@ def input_token_bound(request: ProviderRequest) -> int:
     texts = [block["text"] for block in request.system] + [m.content for m in request.messages]
     payload = sum(len(text.encode("utf-8")) for text in texts)
     return payload + _PER_MESSAGE_TOKEN_OVERHEAD * (len(texts) + 1)
+
+
+def _checked_reply(provider: Provider, reply: object) -> ProviderResponse:
+    """Return ``reply`` if it is a :class:`ProviderResponse`; anything else broke the contract.
+
+    Raises:
+        TypeError: The reply cannot be priced, so billing is unknown.
+    """
+    if not isinstance(reply, ProviderResponse):
+        raise TypeError(f"provider {provider.name!r} returned {type(reply).__name__}, not a ProviderResponse")
+    return reply
 
 
 @dataclass(frozen=True)
@@ -288,7 +300,17 @@ class Gateway:
                 max_output_tokens=prepared.request.max_output_tokens,
                 at=self._clock.now(),
                 monthly_cap_usd=self._spend_cap.cap_usd,
+                spend_flag_scope=self._spend_cap.scope,
             )
+        except SpendCapEngagedError:
+            # Redis read clear a moment ago, but the durable record is engaged.
+            logger.critical(
+                "gateway.spend_flag_redis_stale_refusing",
+                request_id=prepared.request.request_id,
+                scope=self._spend_cap.scope,
+                redis_key=self._spend_cap.redis_key,
+            )
+            raise
         except DB_ERRORS as exc:
             logger.critical(
                 "gateway.ledger_unavailable_refusing", request_id=prepared.request.request_id, error=str(exc)
@@ -382,7 +404,7 @@ class Gateway:
     ) -> ProviderResponse:
         try:
             async with asyncio.timeout(request.timeout_s + _TIMEOUT_GRACE_S):
-                response = await provider.complete(request)
+                response = _checked_reply(provider, await provider.complete(request))
         except TimeoutError as exc:
             # The provider ignored its own timeout; treat it exactly like a provider timeout.
             timeout = ProviderTimeoutError(f"{request.model} exceeded {request.timeout_s}s")

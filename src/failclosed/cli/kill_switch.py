@@ -3,6 +3,11 @@
 The switch is deliberately not an MCP tool: an agent can be stopped by it but can never
 clear it. Clearing reads the confirmation phrase from stdin, so it does not end up in
 shell history, and every attempt (refused ones included) is recorded.
+
+Settings come from the same ``FAILCLOSED_*`` variables as the services. Every command
+prints the Redis key it read or wrote, so an operator can compare it with the services'
+``FAILCLOSED_REDIS_KEY_PREFIX``. Log lines go to standard error; ``status`` prints one
+JSON object on standard output.
 """
 
 from __future__ import annotations
@@ -16,7 +21,7 @@ from collections.abc import Awaitable, Callable
 
 from redis.exceptions import RedisError
 
-from failclosed.cli import load_settings
+from failclosed.cli import configure_cli_logging, load_settings
 from failclosed.core.db import DB_ERRORS, DirectSource
 from failclosed.core.redis_client import make_redis
 from failclosed.core.settings import Settings
@@ -45,6 +50,8 @@ async def _status(switch: KillSwitch, _: argparse.Namespace) -> int:
                 "durable_mode": durable.mode.value if durable else None,
                 "reason": durable.reason if durable else None,
                 "changed_by": durable.changed_by if durable else None,
+                "changed_at": durable.changed_at.isoformat() if durable and durable.changed_at else None,
+                "redis_key": switch.redis_key,
             }
         )
     )
@@ -54,7 +61,8 @@ async def _status(switch: KillSwitch, _: argparse.Namespace) -> int:
 async def _engage(switch: KillSwitch, args: argparse.Namespace) -> int:
     await switch.engage(KillMode(args.mode), reason=args.reason, actor=args.actor)
     print(
-        f"kill switch engaged: {args.mode} (scope {args.scope}, effective mode {(await switch.mode()).value})"
+        f"kill switch engaged: {args.mode} (scope {args.scope}, Redis key {switch.redis_key!r}, "
+        f"effective mode {(await switch.mode()).value})"
     )
     return 0
 
@@ -63,7 +71,7 @@ async def _clear(switch: KillSwitch, args: argparse.Namespace) -> int:
     print("Type the confirmation phrase to clear the kill switch:", file=sys.stderr)
     phrase = sys.stdin.readline().rstrip("\n")
     await switch.clear(confirmation=phrase, actor=args.actor, reason=args.reason)
-    print("kill switch cleared")
+    print(f"kill switch cleared (scope {args.scope}, Redis key {switch.redis_key!r})")
     return 0
 
 
@@ -108,14 +116,7 @@ async def _run(settings: Settings, args: argparse.Namespace) -> int:
         connect_timeout_s=settings.redis_connect_timeout_s,
     )
     try:
-        switch = KillSwitch(
-            db,
-            redis,
-            confirmation_phrase=settings.kill_switch_confirmation,
-            timeout_s=settings.db_statement_timeout_s,
-            scope=args.scope,
-            key_prefix=settings.redis_key_prefix,
-        )
+        switch = KillSwitch.from_settings(settings, db, redis, scope=args.scope)
         return await ACTIONS[args.action](switch, args)
     finally:
         await redis.aclose()
@@ -155,11 +156,12 @@ def main(argv: list[str] | None = None) -> int:
         argv: Command-line arguments (defaults to ``sys.argv[1:]``).
 
     Returns:
-        0 on success; 1 when a write failed or the clear was refused; 3 when ``status``
-        finds the switch engaged.
+        0 on success; 1 when a write failed or the clear was refused; 2 when the settings
+        are refused; 3 when ``status`` finds the switch engaged.
     """
     args = parse_args(argv)
-    settings = load_settings()
+    configure_cli_logging()
+    settings = load_settings("database_url", "redis_url")
     if settings is None:
         return 2
     try:

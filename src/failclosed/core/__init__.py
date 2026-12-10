@@ -29,6 +29,7 @@ from failclosed.core.redis_client import (
     make_redis,
 )
 from failclosed.core.settings import (
+    MissingSettingError,
     Settings,
     UnknownSettingError,
 )
@@ -39,6 +40,7 @@ __all__ = [
     "DirectSource",
     "ManualClock",
     "MigrationsNotFoundError",
+    "MissingSettingError",
     "MoneyError",
     "PoolSource",
     "Settings",

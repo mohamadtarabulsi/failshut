@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 
+import asyncpg
 import pytest
 
 from failclosed.core.db import SingleConnectionSource
@@ -26,7 +27,7 @@ from failclosed.pit.lookahead import (
     check_window_gap,
     require_clean,
 )
-from failclosed.pit.store import Observation, PitStore
+from failclosed.pit.store import Observation, PitConflictError, PitStore
 
 T0 = datetime(2026, 3, 2, 21, 0, tzinfo=UTC)
 DAY = timedelta(days=1)
@@ -85,6 +86,20 @@ async def test_a_restatement_is_invisible_until_it_was_published(db: SingleConne
         await store.latest("demo.gdp", asof=None)  # type: ignore[arg-type]
     with pytest.raises(PitAsofError):
         await store.record("demo.gdp", Observation(T0, T0 - DAY, Decimal(1)))
+
+
+async def test_recording_the_same_version_again_is_a_no_op_and_a_rewrite_is_refused(
+    db: SingleConnectionSource, db_conn: asyncpg.Connection
+) -> None:
+    store = PitStore(db, timeout_s=5)
+    first = Observation(T0, T0 + DAY, Decimal("120.0"))
+    assert await store.record("demo.revenue", first) is True
+    assert await store.record("demo.revenue", Observation(T0, T0 + DAY, Decimal("120"))) is False, "a rerun"
+    with pytest.raises(PitConflictError, match=r"already recorded as 120\.0, not 95"):
+        await store.record("demo.revenue", Observation(T0, T0 + DAY, Decimal("95")))
+    rows = await db_conn.fetch("SELECT value FROM pit_observations WHERE series_id = 'demo.revenue'")
+    assert [row["value"] for row in rows] == [Decimal("120.0")]
+    assert await store.record("demo.revenue", Observation(T0, T0 + 2 * DAY, Decimal("95"))) is True
 
 
 def test_lookahead_check_flags_features_known_too_late() -> None:

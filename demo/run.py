@@ -39,6 +39,7 @@ async def run_all(settings: Settings) -> None:
     Args:
         settings: Process settings (database and Redis URLs).
     """
+    settings.require("database_url", "redis_url")
     conn = await asyncpg.connect(settings.database_url, timeout=settings.db_connect_timeout_s)
     redis = make_redis(
         settings.redis_url,

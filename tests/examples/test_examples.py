@@ -80,6 +80,8 @@ async def test_mcp_server_example_serves_its_own_tool_to_a_scoped_token(
 async def test_point_in_time_example_hides_the_restatement_until_it_was_known(
     scratch_database: str, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    before, after = await load("point_in_time").run(Settings(database_url=scratch_database))
+    example = load("point_in_time")
+    before, after = await example.run(Settings(database_url=scratch_database))
     assert (before, after) == (Decimal("120.0"), Decimal("95.0"))
     assert "training row rejected" in capsys.readouterr().out
+    assert await example.run(Settings(database_url=scratch_database)) == (before, after), "it can be rerun"

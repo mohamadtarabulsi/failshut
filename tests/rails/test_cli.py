@@ -77,15 +77,14 @@ def test_kill_switch_cli_round_trip(
         assert code == 3, "a scope with no durable row reads as HALT"
         assert json.loads(out)["effective_mode"] == "HALT"
 
-        assert (
-            _run(
-                monkeypatch,
-                capsys,
-                [*base, "engage", "--mode", "PAUSE", "--reason", "drill", "--actor", "ops"],
-            )[0]
-            == 0
+        code, out = _run(
+            monkeypatch, capsys, [*base, "engage", "--mode", "PAUSE", "--reason", "drill", "--actor", "ops"]
         )
-        assert json.loads(_run(monkeypatch, capsys, [*base, "status"])[1])["effective_mode"] == "PAUSE"
+        assert code == 0
+        assert f"Redis key 'failclosed:killswitch:{scope}'" in out, "the operator sees which key was written"
+        status = json.loads(_run(monkeypatch, capsys, [*base, "status"])[1])
+        assert (status["effective_mode"], status["redis_key"]) == ("PAUSE", f"failclosed:killswitch:{scope}")
+        assert status["changed_at"] is not None
 
         wrong = ["clear", "--reason", "drill over", "--actor", "ops"]
         assert _run(monkeypatch, capsys, [*base, *wrong], stdin="yes\n")[0] == 1
@@ -96,6 +95,40 @@ def test_kill_switch_cli_round_trip(
     finally:
         actions = asyncio.run(_cleanup(scope))
     assert actions == ["engage", "clear_refused", "clear"]
+
+
+@pytest.mark.usefixtures("env")
+def test_status_prints_only_json_on_stdout_while_log_lines_go_to_stderr(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("FAILCLOSED_REDIS_URL", "redis://localhost:1/0")
+    monkeypatch.setenv("FAILCLOSED_REDIS_CONNECT_TIMEOUT_S", "0.2")
+    assert cli.main(["status"]) == 3
+    captured = capsys.readouterr()
+    assert json.loads(captured.out)["effective_mode"] == "HALT", "an abnormal state still parses"
+    assert "kill_switch.redis_unreadable" in captured.err
+
+
+@pytest.mark.usefixtures("env")
+@pytest.mark.parametrize("unset", ["FAILCLOSED_DATABASE_URL", "FAILCLOSED_REDIS_URL"])
+def test_a_store_left_unset_is_refused_rather_than_defaulted(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], unset: str
+) -> None:
+    async def no_store(*args: object) -> int:
+        raise AssertionError("reached a store nobody named")
+
+    monkeypatch.delenv(unset)
+    monkeypatch.setattr(cli, "_run", no_store)
+    monkeypatch.setattr(migrate, "_run", no_store)
+    for argv in (["engage", "--reason", "drill", "--actor", "ops"], ["status"]):
+        assert cli.main(argv) == 2
+        assert (
+            capsys.readouterr().err
+            == f"settings refused: {unset} not set: there is no default, so name the store explicitly\n"
+        )
+    if unset == "FAILCLOSED_DATABASE_URL":
+        assert migrate.main([]) == 2
+        assert unset in capsys.readouterr().err
 
 
 @pytest.mark.usefixtures("env")

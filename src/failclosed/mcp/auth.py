@@ -123,7 +123,8 @@ class JwksKeys:
         self._monotonic = monotonic
         self._unavailable_until = float("-inf")
         self._lock = asyncio.Lock()
-        self._client = jwt.PyJWKClient(url, cache_keys=True, lifespan=cache_ttl_s, timeout=int(timeout_s))
+        # The fetch timeout is passed as given: truncating 0.5 to 0 would refuse every token.
+        self._client = jwt.PyJWKClient(url, cache_keys=True, lifespan=cache_ttl_s, timeout=timeout_s)
 
     async def key_for(self, token: str) -> Any:  # noqa: ANN401 - PyJWT key object
         """Fetch (or reuse) the key named by the token's ``kid``.

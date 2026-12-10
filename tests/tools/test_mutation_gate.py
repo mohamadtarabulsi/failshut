@@ -754,6 +754,18 @@ def test_missing_coverage_is_undecidable(
     code, out = run_gate(repo, capsys)
     assert code == 2, out
     assert "UNDECIDABLE: coverage is not importable" in out
+    # The PyPI project named failclosed is another one: the hint names coverage itself.
+    assert "pip install 'coverage[toml]>=7.5'" in out
+    assert "failclosed[gate]" not in out
+
+
+def test_help_explains_every_option(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit):
+        gate.main(["--help"])
+    text = " ".join(capsys.readouterr().out.split())
+    assert "--repo REPO the repository's top level" in text
+    assert "(default: $MUTATION_BASE, then origin/main)" in text
+    assert "--head HEAD the commit to check" in text
 
 
 def test_an_unexpected_error_is_undecidable(

@@ -52,9 +52,13 @@ request) is spend the cap never sees.
   flag but never clears it**, not even at month rollover. `failclosed-spend-cap clear`
   needs a named operator, a reason and a confirmation phrase; it refuses while settled
   spend is at or above the cap, and records every refused attempt.
-- **The flag is checked twice per call**: before any work, and again as the last step
-  before the provider call, which closes the race with a flag set by another worker while
-  this request was being prepared.
+- **The flag is checked three times per call**: in Redis before any work, in Postgres
+  inside the reservation transaction, and in Redis again as the last step before the
+  provider call, which closes the race with a flag set by another worker while this
+  request was being prepared. The durable read means an engage that reached Postgres but
+  not the Redis key this gateway reads (a failed Redis write, or an operator's shell with
+  another `FAILCLOSED_REDIS_KEY_PREFIX`) still refuses every call. It costs one more
+  statement in a transaction that is already open.
 - **Unknown state refuses.** A Redis error, an unreadable ledger or durable row, or an
   unknown flag value refuses the call.
 

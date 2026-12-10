@@ -8,6 +8,10 @@ Every ``FAILCLOSED_*`` variable must mean something: :meth:`Settings.from_env` r
 names that match no field, so a misspelled cap (``FAILCLOSED_DAILY_CAP_USD``) stops
 start-up instead of leaving the default in force. The only other names it accepts are
 :data:`OTHER_ENV_NAMES` and anything starting with :data:`OTHER_ENV_PREFIXES`.
+
+The database and Redis URLs have no default: a process that forgot to set them would
+otherwise reach some other store on localhost and report success. Whatever opens a
+store calls :meth:`Settings.require` first.
 """
 
 from __future__ import annotations
@@ -50,6 +54,19 @@ class UnknownSettingError(ValueError):
         self.names = names
 
 
+class MissingSettingError(ValueError):
+    """Settings that have no default were not given (their variables are unset or empty)."""
+
+    def __init__(self, names: list[str]) -> None:
+        """Record the missing names.
+
+        Args:
+            names: The variable names, in the order asked for.
+        """
+        super().__init__(f"{', '.join(names)} not set: there is no default, so name the store explicitly")
+        self.names = names
+
+
 class Settings(BaseModel):
     """Process configuration. Limits are illustrative, not production.
 
@@ -64,8 +81,9 @@ class Settings(BaseModel):
 
     model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
 
-    database_url: str = "postgresql://failclosed:failclosed@localhost:5432/failclosed"
-    redis_url: str = "redis://localhost:6379/0"
+    # Where the stores are. No default: empty means "not set", and :meth:`require` refuses it.
+    database_url: str = ""
+    redis_url: str = ""
     # Namespace for every Redis key; all processes of one deployment must share it.
     redis_key_prefix: str = Field(default="failclosed", pattern=r"^[A-Za-z0-9][A-Za-z0-9:_.-]{0,63}$")
 
@@ -129,6 +147,23 @@ class Settings(BaseModel):
     spend_cap_confirmation: str = Field(
         default="I confirm the budget is reviewed and it is safe to spend again", min_length=8, pattern=r"\S"
     )
+
+    def require(self, *fields: str) -> None:
+        """Refuse unless every named setting is set and non-empty.
+
+        Args:
+            *fields: Field names, such as ``"database_url"`` and ``"redis_url"``.
+
+        Raises:
+            MissingSettingError: Names each ``FAILCLOSED_*`` variable that is unset or empty.
+            KeyError: A name is not a setting.
+        """
+        unknown = [name for name in fields if name not in type(self).model_fields]
+        if unknown:
+            raise KeyError(f"not a setting: {', '.join(unknown)}")
+        missing = [ENV_PREFIX + name.upper() for name in fields if not str(getattr(self, name)).strip()]
+        if missing:
+            raise MissingSettingError(missing)
 
     @classmethod
     def from_env(cls, environ: Mapping[str, str] | None = None) -> Settings:

@@ -6,7 +6,10 @@ The flag lives in two places:
   takes effect everywhere at once.
 * Postgres (``spend_cap_flags`` plus an append-only ``spend_cap_events`` log), the durable
   record. If Redis loses the key (flush, restart, failover), the next read falls back to
-  the durable row, so losing Redis cannot silently clear the flag.
+  the durable row, so losing Redis cannot silently clear the flag. The gateway also reads
+  the durable row in the transaction that writes each call's ledger row, so a Redis key
+  that reads clear while the durable row reads engaged (an engage whose Redis write
+  failed, or one written under another key prefix) still refuses every call.
 
 Only an operator clears it (``failclosed-spend-cap clear``). :meth:`evaluate` can engage
 the flag but never clears it, even when spend falls back under the cap (for example after
@@ -102,6 +105,16 @@ class SpendCapGuard:
     def cap_usd(self) -> Decimal:
         """The configured cap."""
         return self._cap
+
+    @property
+    def scope(self) -> str:
+        """The flag scope this guard reads and writes."""
+        return self._scope
+
+    @property
+    def redis_key(self) -> str:
+        """The Redis key that holds the fast copy of the flag."""
+        return self._key
 
     async def check(self) -> None:
         """Refuse if the flag is engaged or cannot be read.

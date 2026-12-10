@@ -12,7 +12,7 @@ from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import asyncpg
 import httpx2
@@ -31,7 +31,7 @@ from starlette.routing import Route
 
 from demo.synthetic_market import SyntheticMarket
 from failclosed.core.db import SingleConnectionSource
-from failclosed.core.settings import Settings
+from failclosed.core.settings import MissingSettingError, Settings
 from failclosed.mcp.app import create_mcp_app
 from failclosed.mcp.auth import JwksKeys, TokenVerifier
 from failclosed.mcp.guard import GuardMiddleware, ProtectedResource
@@ -69,6 +69,42 @@ WHO_AM_I = ToolSpec(
     params=WhoAmIParams,
     handler=who_am_i,
 )
+
+
+class AmountParams(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    amount: str
+
+
+async def echo_amount(args: BaseModel, deps: ToolDeps) -> ToolOutput:
+    amount = Decimal(cast(AmountParams, args).amount)
+    return ToolOutput(
+        {"tenant": current_tenant(), "amount": amount, "nested": [{"fee": amount / 4}]}, note="amt"
+    )
+
+
+ECHO_AMOUNT = ToolSpec(
+    name="echo_amount",
+    description="Return an amount as the handler computed it.",
+    scope="account:read",
+    params=AmountParams,
+    handler=echo_amount,
+)
+
+
+async def test_decimal_values_in_a_tool_payload_are_sent_as_plain_decimal_text(
+    db: SingleConnectionSource, redis: aioredis.Redis, key_prefix: str
+) -> None:
+    async with (
+        running_server(db, redis, key_prefix, tools=[ECHO_AMOUNT]) as harness,
+        harness.client(harness.token(scopes=["account:read"])) as client,
+    ):
+        result = await client.call_tool("echo_amount", {"amount": "5E+1"})
+        assert structured(result) == {"tenant": TENANT_A, "amount": "50", "nested": [{"fee": "12.5"}]}
+        assert json.loads(result.content[0].text) == structured(result)  # type: ignore[union-attr]
+        refused = await client.call_tool("echo_amount", {"amount": "NaN"})
+        assert structured(refused)["reason"] == "internal_error", "a NaN has no JSON form: the call fails"
 
 
 async def test_a_project_adds_its_own_tool_and_scope(
@@ -194,6 +230,16 @@ async def test_keys_from_a_jwks_endpoint_are_picked_by_kid_and_fail_closed() -> 
         await down.verify(token)  # back-off over: fetched again, still down
 
 
+async def test_a_fetch_timeout_under_a_second_is_kept_not_truncated_to_zero() -> None:
+    keys = generate_keypair()
+    async with jwks_server(keys, kid="key-1") as url:
+        verifier = TokenVerifier(
+            JwksKeys(url, timeout_s=0.5), issuer=ISSUER, audience=AUDIENCE, max_lifetime_s=3600
+        )
+        claims = await verifier.verify(sign(keys, {"sub": TENANT_A}, kid="key-1"))
+    assert claims.tenant == TENANT_A
+
+
 async def test_oauth_protected_resource_metadata_is_published_and_named_on_401(
     db: SingleConnectionSource, redis: aioredis.Redis, key_prefix: str
 ) -> None:
@@ -291,6 +337,17 @@ async def test_create_mcp_app_serves_from_settings_alone(
             Settings(**{**settings.model_dump(), "mcp_jwks_url": "http://localhost:1/jwks"}),
             market=SyntheticMarket(),
         )
+
+
+async def test_create_mcp_app_refuses_settings_that_do_not_name_both_stores(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def no_connection(*args: object, **kwargs: object) -> None:
+        raise AssertionError("connected to a store nobody named")
+
+    monkeypatch.setattr("failclosed.mcp.app.create_pool", no_connection)
+    with pytest.raises(MissingSettingError, match="FAILCLOSED_DATABASE_URL, FAILCLOSED_REDIS_URL"):
+        await create_mcp_app(Settings(mcp_jwks_url="http://localhost:1/jwks"), market=SyntheticMarket())
 
 
 def test_cash_and_marks_are_plain_decimal_text() -> None:

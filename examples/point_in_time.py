@@ -31,6 +31,7 @@ async def run(settings: Settings) -> tuple[Decimal | None, Decimal | None]:
     Returns:
         The value visible before and after the restatement was published.
     """
+    settings.require("database_url")
     db = DirectSource(
         settings.database_url,
         connect_timeout_s=settings.db_connect_timeout_s,

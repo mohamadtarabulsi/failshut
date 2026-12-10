@@ -58,6 +58,12 @@ secret_token  prefixed keys and tokens: ``sk-...``, ``sk_live_``/``sk_test_``/
               ``github_pat_``, ``xoxb-``/``xoxp-``/``xoxa-``..., ``glpat-``, ``hf_``,
               ``whsec_``
 aws_key       ``AKIA``/``ASIA`` + 16 upper-case alphanumerics
+private_key   a PEM private-key block: ``-----BEGIN ... PRIVATE KEY-----`` (RSA, EC,
+              OPENSSH, ENCRYPTED, PGP ... ``BLOCK``) through its ``-----END ...-----``
+              line, header lines (``Proc-Type:``) included, with real line breaks or
+              escaped ones (a backslash and ``n``, as in a JSON string). Without an END
+              line it runs to the first character that cannot be in the block (anything
+              but base64 characters, white space, line breaks and header lines)
 email         bounded-length local part (64) and labels, letters of any script, ``@`` or
               its URL form ``%40``; found from each ``@``, so linear time
 ssn           ``123-45-6789`` or ``123 45 6789`` (SSA-invalid area/group/serial excluded),
@@ -96,7 +102,8 @@ Not covered, and passed through unchanged:
 * US phone numbers written as ten digits with no separator outside the NANP shape
   (``5551234567``), and international ones of fewer than ten digits written together;
 * secrets in free text (``the password is hunter2``), in XML elements, inside URLs
-  (``scheme://user:password@host``), in PEM blocks, or after a key whose name ends
+  (``scheme://user:password@host``), in PEM blocks other than private keys (a
+  certificate or a public key is not a secret), or after a key whose name ends
   otherwise (``SECRET_KEY_BASE=``, ``session=``, cookies), is written in one case with no
   separator (``DBPASSWORD``) or with more than one space (``API  Key``); and tokens with
   prefixes other than those listed;
@@ -334,6 +341,15 @@ _SECRET_TOKEN_RE = re.compile(
     r")"
 )
 _AWS_KEY_RE = re.compile(r"(?<![A-Za-z0-9])(?:AKIA|ASIA)[A-Z0-9]{16}(?![A-Za-z0-9])")
+# A PEM private-key block. The body is white space or escaped line breaks (``\n`` in a JSON
+# string), header lines (``Proc-Type: 4,ENCRYPTED``) and base64 runs. Every part is
+# possessive, so a block without an END line costs linear time.
+_PEM_LABEL = r"(?:[A-Z0-9]+ ){0,3}PRIVATE KEY(?: BLOCK)?"
+_PEM_KEY_RE = re.compile(
+    rf"-----BEGIN {_PEM_LABEL}-----"
+    r"(?:\s++|\\[rn]|[A-Za-z][A-Za-z0-9-]*+:(?:[^\r\n\\]++|\\(?![rn]))*+|[A-Za-z0-9+/=]++)*+"
+    rf"(?:-----END {_PEM_LABEL}-----)?"
+)
 # Emails are found from each ``@``, or ``%40`` (an ``@`` written in a URL): the labels
 # after it, then up to 64 local-part characters before it. Letters of any script, and the
 # combining accents of U+0300-U+036F, count in both.
@@ -551,6 +567,7 @@ _RULES: tuple[tuple[str, Callable[[str], Iterator[_Span]]], ...] = (
     ("jwt", _regex_finder(_JWT_RE)),
     ("secret_token", _regex_finder(_SECRET_TOKEN_RE)),
     ("aws_key", _regex_finder(_AWS_KEY_RE)),
+    ("private_key", _regex_finder(_PEM_KEY_RE)),
     ("email", _find_emails),
     ("ssn", _regex_finder(_SSN_RE)),
     ("card", _find_cards),

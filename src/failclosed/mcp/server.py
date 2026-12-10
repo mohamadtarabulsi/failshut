@@ -21,6 +21,7 @@ import time
 import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from decimal import Decimal
 from typing import Any, cast
 
 import structlog
@@ -44,7 +45,7 @@ from failclosed.mcp.guard import (
 )
 from failclosed.mcp.params import UNIVERSE_CONTEXT_KEY, argument_refusal
 from failclosed.mcp.tenancy import tenant_scope
-from failclosed.mcp.tools import TOOLS, ToolDeps, ToolRefusalError, ToolSpec
+from failclosed.mcp.tools import TOOLS, ToolDeps, ToolRefusalError, ToolSpec, money_text
 from failclosed.rails.kill_switch import KillSwitch, KillSwitchEngagedError
 
 logger = structlog.get_logger(__name__)
@@ -91,10 +92,19 @@ def _refused(reason: str, detail: str, outcome: Outcome = "refused") -> _Result:
     return _Result(result, outcome, reason)
 
 
+def _json_value(value: object) -> str:
+    """Serialise what JSON has no type for: a finite ``Decimal`` as plain decimal text."""
+    if isinstance(value, Decimal) and value.is_finite():
+        return money_text(value)
+    raise TypeError(f"a tool payload holds {type(value).__name__}, which has no JSON form")
+
+
 def _ok(payload: dict[str, object], note: str) -> _Result:
+    text = json.dumps(payload, default=_json_value, allow_nan=False)
     result = types.CallToolResult(
-        content=[types.TextContent(type="text", text=json.dumps(payload))],
-        structured_content=payload,
+        content=[types.TextContent(type="text", text=text)],
+        # The structured copy is read back from the text, so the two always agree.
+        structured_content=json.loads(text),
         is_error=False,
     )
     return _Result(result, "ok", note)

@@ -39,6 +39,7 @@ async def seed(conn: asyncpg.Connection, *, timeout_s: float) -> None:
 
 async def _main() -> None:
     settings = Settings.from_env()
+    settings.require("database_url")
     conn = await asyncpg.connect(settings.database_url, timeout=settings.db_connect_timeout_s)
     try:
         await seed(conn, timeout_s=settings.db_statement_timeout_s)

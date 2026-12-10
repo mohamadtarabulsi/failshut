@@ -17,6 +17,8 @@ Install it into the environment your tests run in. The gate runs your test comma
 pip install "failclosed[gate] @ git+https://github.com/mohamadtarabulsi/failclosed"
 ```
 
+The `failclosed` name on PyPI belongs to an unrelated project, so `pip install 'failclosed[gate]'` without the URL installs that project instead. When failclosed is already installed without the extra, add the dependency the extra names: `pip install 'coverage[toml]>=7.5'`.
+
 ### Configure
 
 Settings live in `[tool.failclosed.mutation]` in `pyproject.toml`, read from the commit under test. The values below are examples:

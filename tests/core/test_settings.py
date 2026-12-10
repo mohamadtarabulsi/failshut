@@ -6,8 +6,15 @@ from decimal import Decimal
 import pytest
 from pydantic import ValidationError
 
+from failclosed.core.db import DirectSource, create_pool
 from failclosed.core.decimal_money import MoneyError
-from failclosed.core.settings import MAX_TIMEOUT_S, MAX_WINDOW_S, Settings, UnknownSettingError
+from failclosed.core.settings import (
+    MAX_TIMEOUT_S,
+    MAX_WINDOW_S,
+    MissingSettingError,
+    Settings,
+    UnknownSettingError,
+)
 from tests.conftest import ROOT
 
 FLOAT_FIELDS = sorted(name for name, field in Settings.model_fields.items() if field.annotation is float)
@@ -111,6 +118,26 @@ def test_a_bad_money_variable_is_named_in_the_error() -> None:
 
 def test_a_zero_money_limit_is_allowed() -> None:
     assert Settings(daily_cap_usd_per_provider=Decimal(0)).daily_cap_usd_per_provider == Decimal(0)
+
+
+def test_the_stores_have_no_default_so_a_forgotten_url_is_refused() -> None:
+    settings = Settings.from_env({"FAILCLOSED_REDIS_URL": "redis://localhost:6379/4"})
+    with pytest.raises(MissingSettingError) as caught:
+        settings.require("database_url", "redis_url")
+    assert caught.value.names == ["FAILCLOSED_DATABASE_URL"]
+    assert "FAILCLOSED_DATABASE_URL not set" in str(caught.value)
+    with pytest.raises(MissingSettingError, match="FAILCLOSED_DATABASE_URL, FAILCLOSED_REDIS_URL"):
+        Settings.from_env({"FAILCLOSED_DATABASE_URL": " "}).require("database_url", "redis_url")
+    settings.require("redis_url")
+    with pytest.raises(KeyError, match="not a setting"):
+        settings.require("database_uri")
+
+
+async def test_an_empty_database_url_never_falls_back_to_libpq_defaults() -> None:
+    with pytest.raises(ValueError, match="FAILCLOSED_DATABASE_URL"):
+        DirectSource("", connect_timeout_s=1, statement_timeout_s=1)
+    with pytest.raises(ValueError, match="FAILCLOSED_DATABASE_URL"):
+        await create_pool(" ", connect_timeout_s=1, statement_timeout_s=1)
 
 
 def test_unknown_failclosed_variables_are_refused_and_listed() -> None:
