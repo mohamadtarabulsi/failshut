@@ -1,6 +1,8 @@
 # Local stack: Postgres 16, Redis 7, the LLM gateway and the MCP server, plus a demo
-# runner. Every port binds to 127.0.0.1 only. The password below is a local-only
-# default; override it in .env (see .env.example).
+# runner. Needs Docker Compose 2.24 or newer. Every port binds to 127.0.0.1 only; the
+# host ports and the local-only password are overridable in .env (see .env.example),
+# and every FAILCLOSED_* value in .env reaches the app containers, except the ones each
+# service sets below (its database and Redis URLs, bind address and key file).
 name: failclosed
 
 x-app: &app
@@ -8,6 +10,9 @@ x-app: &app
     context: .
     target: runtime
   image: failclosed:local
+  env_file:
+    - path: .env
+      required: false
   environment: &app-env
     FAILCLOSED_DATABASE_URL: postgresql://failclosed:${POSTGRES_PASSWORD:-failclosed}@postgres:5432/failclosed
     FAILCLOSED_REDIS_URL: redis://redis:6379/0
@@ -19,12 +24,14 @@ services:
       POSTGRES_USER: failclosed
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-failclosed}
       POSTGRES_DB: failclosed
-    ports: ["127.0.0.1:5432:5432"]
+    ports: ["127.0.0.1:${HOST_PORT_POSTGRES:-5432}:5432"]
     volumes:
       - pgdata:/var/lib/postgresql/data
       - ./docker/postgres/init.sql:/docker-entrypoint-initdb.d/10-test-db.sql:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U failclosed -d failclosed"]
+      # Over TCP: during first start the image runs its init scripts on a server that
+      # listens only on the Unix socket, and a socket check would pass too early.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U failclosed -d failclosed"]
       interval: 2s
       timeout: 3s
       retries: 30
@@ -32,7 +39,7 @@ services:
   redis:
     image: redis:7
     command: ["redis-server", "--save", "", "--appendonly", "no"]
-    ports: ["127.0.0.1:6379:6379"]
+    ports: ["127.0.0.1:${HOST_PORT_REDIS:-6379}:6379"]
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 2s
@@ -48,7 +55,7 @@ services:
       - sh
       - -c
       - >-
-        failclosed-migrate && python -m demo.seed
+        failclosed-migrate --wait 30 && python -m demo.seed
         && python -m demo.keys init /keys && cp /keys/issuer.pub.pem /pub/issuer.pub.pem
     volumes: ["issuer-key:/keys", "issuer-pub:/pub"]
     depends_on:
@@ -61,7 +68,13 @@ services:
       <<: *app-env
       FAILCLOSED_GATEWAY_HOST: 0.0.0.0
       FAILCLOSED_GATEWAY_PORT: "8080"
-    ports: ["127.0.0.1:8080:8080"]
+    ports: ["127.0.0.1:${HOST_PORT_GATEWAY:-8080}:8080"]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=2)"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
     depends_on:
       setup: { condition: service_completed_successfully }
       redis: { condition: service_healthy }
@@ -75,7 +88,14 @@ services:
       FAILCLOSED_MCP_PUBLIC_KEY_FILE: /pub/issuer.pub.pem
       FAILCLOSED_MCP_ALLOWED_HOSTS: "127.0.0.1:*,localhost:*,mcp-server:*"
     volumes: ["issuer-pub:/pub:ro"]
-    ports: ["127.0.0.1:8765:8765"]
+    ports: ["127.0.0.1:${HOST_PORT_MCP:-8765}:8765"]
+    restart: unless-stopped
+    healthcheck:
+      # Every HTTP path needs a token, so the check is that the port accepts connections.
+      test: ["CMD", "python", "-c", "import socket; socket.create_connection(('127.0.0.1', 8765), 2).close()"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
     depends_on:
       setup: { condition: service_completed_successfully }
       redis: { condition: service_healthy }

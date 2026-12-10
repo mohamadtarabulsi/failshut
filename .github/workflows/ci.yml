@@ -10,7 +10,8 @@ permissions:
 
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  # A new push to a pull request supersedes its last run; every push to main gets a result.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   PYTHON_VERSION: "3.12"
@@ -50,7 +51,7 @@ jobs:
           POSTGRES_DB: failclosed_test
         ports: ["5432:5432"]
         options: >-
-          --health-cmd "pg_isready -U failclosed -d failclosed_test"
+          --health-cmd "pg_isready -h 127.0.0.1 -U failclosed -d failclosed_test"
           --health-interval 2s --health-timeout 3s --health-retries 30
       redis:
         image: redis:7
@@ -82,7 +83,7 @@ jobs:
           POSTGRES_DB: failclosed_test
         ports: ["5432:5432"]
         options: >-
-          --health-cmd "pg_isready -U failclosed -d failclosed_test"
+          --health-cmd "pg_isready -h 127.0.0.1 -U failclosed -d failclosed_test"
           --health-interval 2s --health-timeout 3s --health-retries 30
       redis:
         image: redis:7
@@ -114,7 +115,7 @@ jobs:
           POSTGRES_DB: failclosed_test
         ports: ["5432:5432"]
         options: >-
-          --health-cmd "pg_isready -U failclosed -d failclosed_test"
+          --health-cmd "pg_isready -h 127.0.0.1 -U failclosed -d failclosed_test"
           --health-interval 2s --health-timeout 3s --health-retries 30
       redis:
         image: redis:7
@@ -135,23 +136,69 @@ jobs:
       # if the gate exits 1 with a survivor.
       - run: python tools/mutation_selftest.py
 
+  compose:
+    name: the documented Docker stack, end to end
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker compose version
+      - run: docker compose config --quiet
+      - run: make up
+      - name: The gateway serves, falls back and bills
+        run: |
+          curl -fsS http://127.0.0.1:8080/healthz
+          curl -fsS http://127.0.0.1:8080/v1/complete -H 'Content-Type: application/json' \
+            -d '{"prompt": "Summarise the passage.", "max_output_tokens": 50}' | tee complete.json
+          grep -q '"cost_usd"' complete.json
+      - name: The MCP server refuses without a token and serves the README call with one
+        run: |
+          code=$(curl -s -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:8765/mcp)
+          test "$code" = 401
+          TOKEN=$(docker compose run --rm --no-deps setup python -m demo.keys token /keys ACCT-DEMO-0001)
+          curl -fsS http://127.0.0.1:8765/mcp \
+            -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+            -H "Accept: application/json, text/event-stream" -H "MCP-Protocol-Version: 2025-06-18" \
+            -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_quote","arguments":{"symbol":"ALFA"}}}' \
+            | tee quote.txt
+          grep -q '"ALFA"' quote.txt
+      - name: The MCP server holds only the public key
+        run: docker compose exec -T mcp-server sh -c 'test ! -e /keys/issuer.pem && test -r /pub/issuer.pub.pem'
+      - name: The operator kill switch round trip
+        run: |
+          docker compose exec -T mcp-server failclosed-kill-switch engage --reason ci --actor ci
+          set +e
+          docker compose exec -T mcp-server failclosed-kill-switch status
+          code=$?
+          set -e
+          test "$code" = 3
+          docker compose exec -T mcp-server failclosed-kill-switch clear --reason "ci done" --actor ci \
+            <<< "I confirm the cause is fixed and it is safe to resume"
+          docker compose exec -T mcp-server failclosed-kill-switch status
+      - run: docker compose --profile demo run --rm demo
+      - if: failure()
+        run: docker compose logs --no-color
+      - if: always()
+        run: make down
+
   secrets:
     name: gitleaks (working tree and history)
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     env:
       GITLEAKS_VERSION: "8.28.0"
+      # sha256 of gitleaks_8.28.0_linux_x64.tar.gz; change both together.
+      GITLEAKS_SHA256: a65b5253807a68ac0cafa4414031fd740aeb55f54fb7e55f386acb52e6a840eb
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - name: Install gitleaks (checksum verified)
+      - name: Install gitleaks (hash pinned in this file)
         run: |
           base="https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}"
           tarball="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
           curl -fsSLO --retry 3 "${base}/${tarball}"
-          curl -fsSLO --retry 3 "${base}/gitleaks_${GITLEAKS_VERSION}_checksums.txt"
-          sha256sum --check --ignore-missing "gitleaks_${GITLEAKS_VERSION}_checksums.txt"
+          echo "${GITLEAKS_SHA256}  ${tarball}" | sha256sum --check --strict
           tar -xzf "${tarball}" gitleaks
           sudo install -m 0755 gitleaks /usr/local/bin/gitleaks
       - run: gitleaks dir --redact --verbose .

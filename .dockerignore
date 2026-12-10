@@ -1,15 +1,23 @@
+# Patterns are recursive (**/): a .dockerignore pattern without it matches only at the
+# root of the build context, so a key or .env under demo/ or src/ would be sent.
 .git
-.venv
+**/.git
+**/.venv
+**/venv
 **/__pycache__
-**/*.pyc
-.mypy_cache
-.ruff_cache
-.pytest_cache
-.coverage*
-.env
-.env.*
-!.env.example
-*.pem
-*.key
-secrets/
-.claude/
+**/*.py[cod]
+**/.mypy_cache
+**/.ruff_cache
+**/.pytest_cache
+**/.coverage*
+**/htmlcov
+**/dist
+**/build
+**/.env
+**/.env.*
+!**/.env.example
+**/*.pem
+**/*.key
+**/secrets/
+**/.keys/
+**/.claude/

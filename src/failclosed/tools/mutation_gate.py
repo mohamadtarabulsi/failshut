@@ -21,7 +21,10 @@ out with ``# mutation: skip <reason>`` (for an equivalent mutant).
 Settings live in ``[tool.failclosed.mutation]`` in the repository's pyproject.toml:
 ``src_paths``, ``test_paths``, ``exclude_tests``, ``test_command``, ``mutant_timeout_s``
 and ``runner_image`` (empty to run on the host; an image name to run each command in
-``docker run``).
+``docker run`` on the host network, with the repository mounted at ``/work`` and the
+``FAILCLOSED_*`` variables of the gate's own environment passed through). Build one from
+this repository's Dockerfile with ``docker build --target test -t failclosed-test:local .``;
+host networking needs Docker Engine on Linux.
 
 Usage: ``failclosed-mutation-gate [--repo .] [--base origin/main] [--head HEAD]`` (needs the
 ``gate`` extra, which adds ``coverage``).
@@ -320,6 +323,9 @@ def mutants_for(path: str, source: str, changed: set[int]) -> list[Mutant]:
 
 # --------------------------------------------------------------------------- running
 
+# Environment variables passed into ``runner_image`` containers.
+PASSED_ENV_PREFIX = "FAILCLOSED_"
+
 
 def build_command(settings: Settings, workspace: Path, args: Sequence[str]) -> list[str]:
     """The argv for one run, on the host or inside ``runner_image``.
@@ -335,6 +341,10 @@ def build_command(settings: Settings, workspace: Path, args: Sequence[str]) -> l
     if settings.runner_image:
         mount = f"{workspace}:/work"
         docker = ["docker", "run", "--rm", "--network", "host", "-v", mount, "-w", "/work"]
+        # Names only: docker copies each value from this process's environment, so the
+        # tests in the container reach the same databases as the gate's caller.
+        for name in sorted(n for n in os.environ if n.startswith(PASSED_ENV_PREFIX)):
+            docker += ["-e", name]
         return [*docker, settings.runner_image, "python", *args]
     return [sys.executable, *args]
 

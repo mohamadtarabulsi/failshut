@@ -57,6 +57,9 @@ dev = [
     "pytest-asyncio>=0.24",
     "coverage[toml]>=7.5",
     "httpx>=0.27",
+    # The MCP SDK's own HTTP client: the tests, the demo and the examples talk to the
+    # server through it, so it is named here rather than reached through mcp.
+    "httpx2>=2.10",
     "uvicorn>=0.30",
     "ruff>=0.6",
     "mypy>=1.11",

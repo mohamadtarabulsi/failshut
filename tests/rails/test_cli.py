@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import io
 import json
+import time
 import uuid
 from collections.abc import Iterator
 from pathlib import Path
@@ -136,3 +137,17 @@ def test_migrate_cli_prints_the_sql_for_other_migration_tools(capsys: pytest.Cap
     out = capsys.readouterr().out
     assert "-- failclosed migration 0001_llm_cost_ledger" in out
     assert "CREATE TABLE IF NOT EXISTS llm_cost_ledger" in out
+
+
+def test_migrate_cli_waits_a_bounded_time_for_the_database(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("FAILCLOSED_DATABASE_URL", "postgresql://failclosed:failclosed@localhost:1/failclosed")
+    monkeypatch.setattr(migrate, "RETRY_INTERVAL_S", 0.05)
+    started = time.monotonic()
+    assert migrate.main(["--wait", "0.3"]) == 1
+    elapsed = time.monotonic() - started
+    assert 0.2 <= elapsed < 5, "it retried until the deadline, then gave up"
+    assert "migration failed" in capsys.readouterr().err
+    with pytest.raises(SystemExit):
+        migrate.main(["--wait", "-1"])

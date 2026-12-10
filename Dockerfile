@@ -14,10 +14,11 @@ COPY pyproject.toml README.md LICENSE NOTICE ./
 COPY src ./src
 RUN /opt/venv/bin/pip install .
 
-# Test image: the same interpreter plus dev tools. Used as the mutation gate's
-# optional runner_image; the repository is mounted at /work.
+# Test image: the same interpreter plus dev tools, as CI installs them. Used as the
+# mutation gate's optional runner_image (the repository is mounted at /work):
+#   docker build --target test -t failclosed-test:local .
 FROM build AS test
-RUN /opt/venv/bin/pip install ".[dev]"
+RUN /opt/venv/bin/pip install ".[dev,anthropic]"
 ENV PATH=/opt/venv/bin:$PATH \
     PYTHONDONTWRITEBYTECODE=1
 WORKDIR /work

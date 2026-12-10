@@ -125,7 +125,9 @@ def test_a_skip_pragma_excludes_a_line() -> None:
     assert gate.mutants_for("src/f.py", source, {2}) == []
 
 
-def test_runner_image_wraps_each_command_in_docker(tmp_path: Path) -> None:
+def test_runner_image_wraps_each_command_in_docker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("FAILCLOSED_TEST_DATABASE_URL", "postgresql://localhost/x")
+    monkeypatch.setenv("UNRELATED_TOKEN", "never-forwarded")
     settings = gate.Settings(
         ("src",), ("tests",), ("python", "-m", "pytest"), 60, runner_image="failclosed-test:local"
     )
@@ -133,6 +135,11 @@ def test_runner_image_wraps_each_command_in_docker(tmp_path: Path) -> None:
     assert command[:2] == ["docker", "run"]
     assert command[-4:] == ["failclosed-test:local", "python", "-m", "pytest"]
     assert f"{tmp_path}:/work" in command
+    forwarded = [command[i + 1] for i, part in enumerate(command) if part == "-e"]
+    assert "FAILCLOSED_TEST_DATABASE_URL" in forwarded
+    assert all(name.startswith("FAILCLOSED_") for name in forwarded)
+    assert "UNRELATED_TOKEN" not in " ".join(command)
+    assert "postgresql://localhost/x" not in command, "values come from the environment, not argv"
 
 
 def test_pinned_guard_is_green(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
