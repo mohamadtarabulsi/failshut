@@ -2,12 +2,14 @@
 
 Scans Python files and ``.sql`` files (suffixes in any case) under the configured paths.
 In Python it checks string expressions that are SQL: plain (``str``, or ``bytes`` that are
-UTF-8), implicitly or explicitly concatenated (``+``), f-strings, ``.format`` and ``%``
-templates, ``sep.join([...])`` of literals (directly or through a local name), and a
-``sql = "..."`` followed directly by ``sql += "..."`` statements. A conditional part
-(``"FROM a" if c else "FROM b"``) is read with each branch; other interpolated parts
-become holes, and the strings inside them are checked on their own. A module-level
-string constant that is bound nowhere else in the module is substituted. What counts as
+UTF-8), implicitly or explicitly concatenated (``+``), f-strings, ``"...".format(...)`` and
+``"..." % ...`` templates, ``sep.join([...])`` of literals (directly or through a local
+name), and a ``sql = "..."`` followed directly by ``sql += "..."`` statements. A
+conditional part (``"FROM a" if c else "FROM b"``) is read with each branch, in every
+combination with the string's other conditional parts; a string with more combinations
+than the scan checks is reported. Other interpolated parts and format arguments become
+holes, and the strings inside them are checked on their own. A module-level string
+constant that is bound nowhere else in the module is substituted. What counts as
 SQL is decided by :func:`failclosed.tools.pit_sql.looks_like_sql`: a string that starts
 like a statement (``SELECT``, ``WITH name AS (``, ``UPDATE name SET``, ``COPY name TO``,
 ``DO $$`` and so on), like a fragment of one (``FROM``, ``JOIN``, or an interpolation
@@ -63,6 +65,7 @@ import itertools
 import math
 import os
 import re
+import string
 import sys
 import tokenize
 import tomllib
@@ -81,9 +84,20 @@ _KEYS = frozenset({"tables", "paths", "exclude", "event_column", "knowledge_colu
 _IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_$]*")
 _SCOPES = (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
 _HOLE = "{}"
-# Combinations of conditional parts (``a if c else b``) checked for one string; past
-# this, a conditional part becomes a hole and its branches are checked on their own.
-_MAX_VARIANTS = 16
+# Combinations of conditional parts (``a if c else b``) checked for one string. A string
+# with more is reported, so no combination goes unchecked silently; a sample of
+# ``_SAMPLES`` of its combinations is still checked.
+_MAX_VARIANTS = 256
+_SAMPLES = 16
+_FIELD_HEAD = re.compile(r"[.\[]")  # where ``name.attribute`` or ``name[index]`` starts
+# A ``%`` conversion: ``%[(key)][flags][width][.precision][length]type``.
+_PERCENT = re.compile(
+    r"%(?:\((?P<key>[^()]*)\))?(?P<spec>[-#0 +]*(?:\*|\d+)?(?:\.(?:\*|\d+)?)?[hlL]?)(?P<type>.?)", re.DOTALL
+)
+_OVERFLOW = (
+    f"has more than {_MAX_VARIANTS} combinations of conditional parts, too many to check each;"
+    " split the query or exempt it"
+)
 
 
 class ConfigError(Exception):
@@ -144,7 +158,9 @@ class PyString:
     else "FROM b"``); most strings have one. ``exact_lines`` is set when the text's
     newlines are the source's line breaks, so an offset into the text maps to a source
     line. ``open_end`` is cleared for a module constant that every use folds into a
-    longer string: a ``FROM`` at its end is completed, and checked, there.
+    longer string: a ``FROM`` at its end is completed, and checked, there. ``overflow``
+    is set when the string has more combinations than :data:`_MAX_VARIANTS`; ``texts``
+    then holds a sample of them.
     """
 
     line: int
@@ -152,14 +168,21 @@ class PyString:
     texts: tuple[str, ...]
     exact_lines: bool = False
     open_end: bool = True
+    overflow: bool = False
 
 
 @dataclass(frozen=True)
 class _Text:
-    """A folded string expression: its texts, and the parts that became holes."""
+    """A folded string expression: its texts and the parts that became holes.
+
+    ``overflow`` means what it means for :class:`PyString`; ``names`` are the module
+    constants put in.
+    """
 
     texts: tuple[str, ...]
     holes: tuple[ast.AST, ...] = ()
+    overflow: bool = False
+    names: tuple[ast.Name, ...] = ()
 
 
 def _identifier(value: object, key: str) -> str:
@@ -261,6 +284,9 @@ class _Folder:
             if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) and node.id in self.constants
         )
         self.substituted: set[ast.Name] = set()
+        # Constants put into a string with too many combinations, whose sample may leave
+        # them out: such a use does not complete the constant.
+        self.unsampled: set[ast.Name] = set()
         self.folded: dict[ast.AST, _Text | None] = {}
         self.replaced: dict[ast.AST, tuple[PyString, tuple[ast.AST, ...]]] = {}
         self.consumed: set[ast.AST] = set()
@@ -293,15 +319,21 @@ class _Folder:
         if isinstance(node, ast.JoinedStr):
             return self._concat(node.values)
         if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
-            leaves, adds = _sum_chain(node)
-            if any(self.fold(leaf) is not None or self._constant(leaf) is not None for leaf in leaves):
-                return self._concat(leaves)
-            # No part of the chain is text, so no shorter chain inside it is either.
-            self.folded.update(dict.fromkeys(adds))
-            return None
-        if isinstance(node, ast.Call) and (parts := _literal_join(node)) is not None:
-            separator, elements = parts
-            return self._concat(elements, separator)
+            return self._sum(node)
+        if isinstance(node, ast.Call):
+            parts = _literal_join(node)
+            return self._format_call(node) if parts is None else self._concat(parts[1], parts[0])
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mod):
+            return self._percent(node)
+        return None
+
+    def _sum(self, node: ast.BinOp) -> _Text | None:
+        """A chain of ``+`` that has text in it, folded; None for one that has none."""
+        leaves, adds = _sum_chain(node)
+        if any(self.fold(leaf) is not None or self._constant(leaf) is not None for leaf in leaves):
+            return self._concat(leaves)
+        # No part of the chain is text, so no shorter chain inside it is either.
+        self.folded.update(dict.fromkeys(adds))
         return None
 
     def composed(self) -> set[str]:
@@ -310,7 +342,7 @@ class _Folder:
         Returns:
             Their names; complete only once every string of the module has been folded.
         """
-        uses = Counter(node.id for node in self.substituted)
+        uses = Counter(node.id for node in self.substituted - self.unsampled)
         return {name for name, count in self.loads.items() if uses[name] == count}
 
     def _constant(self, node: ast.AST) -> str | None:
@@ -329,27 +361,131 @@ class _Folder:
         constant = self._constant(node)
         if constant is not None and isinstance(node, ast.Name):
             self.substituted.add(node)
-            return _Text((constant,))
+            return _Text((constant,), names=(node,))
         folded = self.fold(node)
         if folded is not None:
             return folded
         if isinstance(node, ast.IfExp):
             body, orelse = self._piece(node.body), self._piece(node.orelse)
             texts = tuple(dict.fromkeys(body.texts + orelse.texts))
-            if len(texts) <= _MAX_VARIANTS:
-                return _Text(texts, (node.test, *body.holes, *orelse.holes))
+            overflow = body.overflow or orelse.overflow or len(texts) > _MAX_VARIANTS
+            kept = texts[: _SAMPLES if overflow else _MAX_VARIANTS]
+            holes = (node.test, *body.holes, *orelse.holes)
+            return self._sampled(_Text(kept, holes, overflow, body.names + orelse.names))
         return _Text((_HOLE,), (node,))
+
+    def _sampled(self, text: _Text) -> _Text:
+        """``text``, noting the constants in it if only a sample of it is checked."""
+        if text.overflow:
+            self.unsampled.update(text.names)
+        return text
 
     def _concat(self, nodes: Sequence[ast.AST], separator: str = "") -> _Text:
         """The texts of ``nodes`` joined, one per combination of their conditional parts."""
-        pieces = [self._piece(node) for node in nodes]
-        if math.prod(len(piece.texts) for piece in pieces) > _MAX_VARIANTS:
-            pieces = [
-                piece if len(piece.texts) == 1 else _Text((_HOLE,), (node,))
-                for node, piece in zip(nodes, pieces, strict=True)
-            ]
-        texts = (separator.join(parts) for parts in itertools.product(*(piece.texts for piece in pieces)))
-        return _Text(tuple(dict.fromkeys(texts)), tuple(hole for piece in pieces for hole in piece.holes))
+        return self._sampled(_joined([self._piece(node) for node in nodes], separator))
+
+    def _template(self, node: ast.AST, kinds: tuple[type, ...]) -> str | None:
+        """The text of a literal or a module constant used as a format template."""
+        if isinstance(node, ast.Constant):
+            return _constant_text(node.value) if isinstance(node.value, kinds) else None
+        return self._constant(node)
+
+    def _argument(self, node: ast.AST | None, taken: set[ast.AST], *, plain: bool) -> _Text:
+        """A format argument: its texts when it is put in as it is, else a hole."""
+        if node is None:
+            return _Text((_HOLE,))
+        taken.add(node)
+        return self._piece(node) if plain else _Text((_HOLE,), (node,))
+
+    def _filled(self, template: ast.AST, pieces: Sequence[_Text], arguments: Sequence[ast.AST]) -> _Text:
+        """A format template filled in; an argument no field took is checked on its own.
+
+        ``pieces`` already took the arguments in ``arguments`` that a field names.
+        """
+        text = _joined(pieces)
+        names = text.names
+        if isinstance(template, ast.Name):
+            self.substituted.add(template)
+            names = (template, *names)
+        return self._sampled(_Text(text.texts, (*text.holes, *arguments), text.overflow, names))
+
+    def _format_call(self, node: ast.Call) -> _Text | None:
+        """``"...".format(...)``, each field filled in from its argument or left a hole.
+
+        A template Python refuses when it runs (``{}`` mixed with ``{0}``, a field with
+        no argument) is filled in as far as it goes: that query never reaches the database.
+        """
+        func = node.func
+        if not isinstance(func, ast.Attribute) or func.attr != "format":
+            return None
+        template = self._template(func.value, (str,))
+        if template is None:
+            return None
+        try:
+            fields = list(string.Formatter().parse(template))
+        except ValueError:
+            return None
+        starred = any(isinstance(arg, ast.Starred) for arg in node.args)
+        positional: dict[int, ast.expr] = {} if starred else dict(enumerate(node.args))
+        keywords = {keyword.arg: keyword.value for keyword in node.keywords if keyword.arg is not None}
+        pieces: list[_Text] = []
+        taken: set[ast.AST] = set()
+        automatic = 0  # the index the next ``{}`` takes
+        for literal, name, spec, conversion in fields:
+            pieces.append(_Text((literal,)))
+            if name is None:
+                continue
+            head = _FIELD_HEAD.split(name, maxsplit=1)[0]
+            if head and not head.isdigit():
+                argument = keywords.get(head)
+            else:
+                argument = positional.get(int(head) if head else automatic)
+                automatic += not head
+            plain = head == name and not spec and conversion in {None, "s"}
+            pieces.append(self._argument(argument, taken, plain=plain))
+        spare = [arg for arg in [*node.args, *(k.value for k in node.keywords)] if arg not in taken]
+        return self._filled(func.value, pieces, spare)
+
+    def _percent(self, node: ast.BinOp) -> _Text | None:
+        """``"..." % values``, each conversion filled in from its value or left a hole.
+
+        As with :meth:`_format_call`, a template Python refuses is filled in as far as it
+        goes.
+        """
+        template = self._template(node.left, (str, bytes))
+        if template is None:
+            return None
+        right = node.right
+        values: Sequence[ast.expr] = [right]  # a single value, or a tuple that is not written out
+        mapping: dict[str, ast.expr] = {}
+        if isinstance(right, ast.Tuple) and not any(isinstance(e, ast.Starred) for e in right.elts):
+            values = right.elts
+        elif isinstance(right, ast.Dict):
+            mapping = {
+                key.value: value
+                for key, value in zip(right.keys, right.values, strict=True)
+                if isinstance(key, ast.Constant) and isinstance(key.value, str)
+            }
+        numbered = dict(enumerate(values))
+        pieces: list[_Text] = []
+        taken: set[ast.AST] = set()
+        start = position = 0
+        for match in _PERCENT.finditer(template):
+            key, spec, kind = match.group("key", "spec", "type")
+            pieces.append(_Text((template[start : match.start()],)))
+            start = match.end()
+            if kind == "%":  # ``%%``; with a key or a width Python refuses it
+                pieces.append(_Text(("%",)))
+                continue
+            if key is None:
+                argument = numbered.get(position)
+                position += 1
+            else:
+                argument = mapping.get(key)
+            pieces.append(self._argument(argument, taken, plain=kind == "s" and not spec))
+        pieces.append(_Text((template[start:],)))
+        candidates = right.values if isinstance(right, ast.Dict) else values
+        return self._filled(node.left, pieces, [value for value in candidates if value not in taken])
 
     def _chains(self, statements: Sequence[ast.stmt]) -> None:
         """Fold ``name = "..."`` with the ``name += "..."`` statements directly after it."""
@@ -362,7 +498,8 @@ class _Folder:
             if value is not None and end > index + 1 and self.fold(value) is not None:
                 tail = [s for s in statements[index + 1 : end] if isinstance(s, ast.AugAssign)]
                 text = self._concat([value, *(s.value for s in tail)])
-                string = PyString(value.lineno, tail[-1].end_lineno or value.lineno, text.texts)
+                end_line = tail[-1].end_lineno or value.lineno
+                string = PyString(value.lineno, end_line, text.texts, overflow=text.overflow)
                 self.replaced[value] = (string, text.holes)
                 self.consumed.update(tail)
             index = max(end, index + 1)
@@ -384,7 +521,8 @@ class _Folder:
             listed = lists.get(name)
             if listed is not None and bindings[name] == 1 and listed not in self.replaced:
                 text = self._concat(listed.elts, separator)
-                string = PyString(listed.lineno, listed.end_lineno or listed.lineno, text.texts)
+                end_line = listed.end_lineno or listed.lineno
+                string = PyString(listed.lineno, end_line, text.texts, overflow=text.overflow)
                 self.replaced[listed] = (string, text.holes)
 
 
@@ -398,6 +536,27 @@ def _constant_text(value: object) -> str | None:
         except UnicodeDecodeError:
             return None
     return None
+
+
+def _joined(pieces: Sequence[_Text], separator: str = "") -> _Text:
+    """The texts of ``pieces`` joined, one per combination of their texts.
+
+    Past :data:`_MAX_VARIANTS` combinations the result overflows and keeps a sample of
+    :data:`_SAMPLES` texts: the first text of every piece joined, then each other text
+    of each piece in turn with the rest at their first.
+    """
+    holes = tuple(hole for piece in pieces for hole in piece.holes)
+    names = tuple(name for piece in pieces for name in piece.names)
+    overflow = any(piece.overflow for piece in pieces)
+    if not overflow and math.prod(len(piece.texts) for piece in pieces) <= _MAX_VARIANTS:
+        texts = (separator.join(parts) for parts in itertools.product(*(piece.texts for piece in pieces)))
+        return _Text(tuple(dict.fromkeys(texts)), holes, names=names)
+    first = [piece.texts[0] for piece in pieces]
+    kept = [separator.join(first)]
+    for index, piece in enumerate(pieces):
+        for text in piece.texts[1 : 1 + _SAMPLES - len(kept)]:
+            kept.append(separator.join([*first[:index], text, *first[index + 1 :]]))
+    return _Text(tuple(dict.fromkeys(kept)), holes, overflow=True, names=names)
 
 
 def _is_bytes(node: ast.AST) -> bool:
@@ -559,8 +718,8 @@ def sql_literals(tree: ast.Module) -> Iterator[PyString]:
             found.append((node, string))
         elif isinstance(node, ast.expr) and (text := folder.fold(node)) is not None:
             end = node.end_lineno or node.lineno
-            exact = isinstance(node, ast.Constant) and text.texts[0].count("\n") == end - node.lineno
-            found.append((node, PyString(node.lineno, end, text.texts, exact_lines=exact)))
+            exact = _exact_lines(node, text.texts)
+            found.append((node, PyString(node.lineno, end, text.texts, exact, overflow=text.overflow)))
             holes = text.holes
         else:
             holes = tuple(ast.iter_child_nodes(node))
@@ -571,6 +730,24 @@ def sql_literals(tree: ast.Module) -> Iterator[PyString]:
             yield PyString(string.line, string.end_line, string.texts, string.exact_lines, open_end=False)
         else:
             yield string
+
+
+def _exact_lines(node: ast.expr, texts: Sequence[str]) -> bool:
+    """Whether the texts' newlines are the source's line breaks.
+
+    That holds for a literal that spans as many lines as it has newlines, and for such a
+    literal used as a ``.format`` or ``%`` template when what is filled in adds none.
+    """
+    template: ast.AST = node
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "format":
+        template = node.func.value
+    elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mod):
+        template = node.left
+    if not isinstance(template, ast.Constant) or (text := _constant_text(template.value)) is None:
+        return False
+    newlines = text.count("\n")
+    span = (template.end_lineno or template.lineno) - template.lineno
+    return newlines == span and all(variant.count("\n") == newlines for variant in texts)
 
 
 def _pragmas(path: Path, source: bytes) -> tuple[dict[int, str], list[Finding]]:
@@ -598,18 +775,20 @@ def _scan_python(path: Path, source: bytes, rules: Rules) -> list[Finding]:
         raise ConfigError(f"cannot parse {path}: {exc}") from exc
     exempt, findings = _pragmas(path, source)
     used: set[int] = set()
-    for string in sql_literals(tree):
-        texts = [text for text in string.texts if looks_like_sql(text)]
+    for literal in sql_literals(tree):
+        texts = [text for text in literal.texts if looks_like_sql(text)]
         if not texts:
             continue
-        pragmas = [line for line in range(string.line, string.end_line + 1) if line in exempt]
+        pragmas = [line for line in range(literal.line, literal.end_line + 1) if line in exempt]
         if pragmas:
             used.update(pragmas)
             continue
         found: dict[tuple[int, str], None] = {}
+        if literal.overflow:
+            found[literal.line, _OVERFLOW] = None
         for text in texts:
-            for issue in check_sql(text, rules, open_end=string.open_end):
-                line = string.line + (text.count("\n", 0, issue.offset) if string.exact_lines else 0)
+            for issue in check_sql(text, rules, open_end=literal.open_end):
+                line = literal.line + (text.count("\n", 0, issue.offset) if literal.exact_lines else 0)
                 found[line, issue.message] = None
         findings.extend(Finding(path, line, message) for line, message in found)
     findings.extend(

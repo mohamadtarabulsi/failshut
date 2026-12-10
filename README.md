@@ -372,6 +372,8 @@ covers their settings, exit codes, limits and a GitHub Actions job for each.
 
 - `failclosed-pit-check` fails the build when code reads a point-in-time table without
   bounding both time axes (settings under `[tool.failclosed.pit]` in `pyproject.toml`).
+  It needs only the standard library: install it with `pip install --no-deps`, so that
+  failclosed's runtime dependencies cannot clash with your pins.
 - `failclosed-mutation-gate --base origin/main` breaks the comparisons, guards and
   `raise` statements on the changed lines one at a time and fails the build when no test
   notices (settings under `[tool.failclosed.mutation]`). Beyond the standard library it

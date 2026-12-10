@@ -36,12 +36,14 @@ A comment that starts with ``pit: exempt <reason>`` (``-- pit: exempt ...`` or
 at the end of a line attaches to the token before it, a marker on a line of its own to
 the token after it. Parentheses, ``;`` and set operators are passed over. A marker with
 no reason, or with no statement to attach to, is itself an issue. Bodies in dollar quotes
-(``$$ ... $$``) are checked as SQL too.
+(``$$ ... $$``) are checked as SQL too. In a script, the data rows of ``COPY ... FROM
+STDIN`` are skipped (see :func:`lex`).
 """
 
 from __future__ import annotations
 
 import bisect
+import itertools
 import re
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -52,7 +54,7 @@ _LEXEME = re.compile(
       (?P<space>\s+)
     | (?P<block>/\*)
     | (?P<dollar>\$(?:[^\W\d]\w*)?\$)
-    | (?P<comment>--[^\n]*)
+    | (?P<comment>--[^\n\r]*)
     | (?P<string>[eE]'(?:[^'\\]|\\.|'')*'?|'(?:[^']|'')*'?)
     | (?P<ident>"(?:[^"]|"")*"?)
     | (?P<param>\$\d+)
@@ -68,6 +70,8 @@ _LEXEME = re.compile(
     re.VERBOSE | re.DOTALL,
 )
 _COMMENT_MARK = re.compile(r"/\*|\*/")
+# The line that ends the data of ``COPY ... FROM STDIN`` in a psql script.
+_COPY_DATA_END = re.compile(r"^\\\.\r?$", re.MULTILINE)
 _DEPTH = {"/*": 1, "*/": -1}
 _HOLE_INSIDE = re.compile(r"\{[^{}\n]*\}|%(?:\([^()\n]*\))?s")
 _SQL_MARKER = re.compile(r"(?:--|/\*)[\s*]*pit:\s*exempt\b(?P<reason>.*)", re.IGNORECASE | re.DOTALL)
@@ -172,7 +176,7 @@ class Issue:
     message: str
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class Token:
     """One lexeme. Words and quoted names are lowercased; a dollar quote keeps its body."""
 
@@ -185,7 +189,7 @@ class Token:
     body_start: int = 0
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class Comment:
     """One ``--`` or ``/* */`` comment."""
 
@@ -194,7 +198,7 @@ class Comment:
     text: str
 
 
-@dataclass
+@dataclass(slots=True)
 class Group:
     """A parenthesised run of tokens."""
 
@@ -245,7 +249,13 @@ class _Block:
 
 
 def lex(text: str) -> tuple[list[Token], list[Comment]]:
-    """Split SQL text into tokens and comments.
+    r"""Split SQL text into tokens and comments.
+
+    The rows that follow ``COPY ... FROM STDIN;`` (or psql's ``\copy ... from stdin``) in a
+    script are data, not SQL: from the line break that ends the statement's line, they
+    are skipped up to the end of the ``\.`` line that ends them. With no such line, or
+    when a quoted string or comment runs across that line break, the text after the
+    statement is read as SQL.
 
     Args:
         text: SQL text, possibly with interpolation holes.
@@ -255,12 +265,13 @@ def lex(text: str) -> tuple[list[Token], list[Comment]]:
     """
     tokens: list[Token] = []
     comments: list[Comment] = []
-    pos = 0
-    meta = False  # inside a psql meta-command (``\copy ...``), which ends at the newline
+    pos = statement = 0  # ``statement``: index of the first token of the current statement
+    data: tuple[int, int] | None = None  # a COPY data block ahead: (its line break, its end)
+    meta = False  # inside a psql meta-command (``\copy ...``), which ends at the line break
     while (match := _LEXEME.match(text, pos)) is not None:
-        kind, value = match.lastgroup or "other", match.group()
-        end = match.end()
-        if meta and kind == "space" and "\n" in value:
+        kind, value, end = match.lastgroup or "other", match.group(), match.end()
+        ended = meta and kind == "space" and ("\n" in value or "\r" in value)
+        if ended:
             tokens.append(Token("punct", ";", pos, pos, len(tokens)))
             meta = False
         if kind == "block":
@@ -273,8 +284,37 @@ def lex(text: str) -> tuple[list[Token], list[Comment]]:
         elif kind != "space":
             _append(tokens, Token(_kind(kind, value), _normal(kind, value), pos, end, len(tokens)), text)
             meta = meta or (value == "\\" and text[end : end + 1].isalpha())
+            ended = not meta and value == ";" and kind == "punct"
+        if ended:  # a block already ahead stays: psql reads it after the COPY on its line
+            data = data or _copy_data(text, tokens[statement:], pos)
+            statement = len(tokens)
+        if data is not None and kind == "space" and data[0] in range(pos, end):
+            end, data = data[1], None
         pos = end
     return tokens, comments
+
+
+def _copy_data(text: str, statement: Sequence[Token], end: int) -> tuple[int, int] | None:
+    r"""The data rows after a statement that ends at ``end``, if it has them.
+
+    That is a ``COPY ... FROM STDIN`` (psql's ``\copy`` too) followed, from the next line
+    on, by rows and a line that is ``\.``.
+
+    Returns:
+        The offset of the line break before the rows and the end of the ``\.`` line;
+        None if the statement has no data rows.
+    """
+    words = statement[1:] if _is_other(_at(statement, 0), "\\") else statement
+    if not _is_word(_at(words, 0), "copy"):
+        return None
+    depth = 0
+    stdin = False
+    for previous, token in itertools.pairwise(words):
+        depth += (token.kind == "open") - (token.kind == "close")
+        stdin = stdin or (depth == 0 and _is_word(previous, "from") and _is_word(token, "stdin"))
+    line = text.find("\n", end)  # -1 if there is none: no token holds it, so nothing is skipped
+    closing = _COPY_DATA_END.search(text, line + 1) if stdin else None
+    return None if closing is None else (line, closing.end())
 
 
 def _kind(kind: str, value: str) -> str:
@@ -724,7 +764,12 @@ class _BlockWalker:
         self.join_words: list[str] = []
 
     def run(self) -> None:
-        """Walk the items, collecting sources and conditions into the block."""
+        """Walk the items, collecting sources and conditions into the block.
+
+        ``CREATE STATISTICS ... FROM name`` names the table it describes; it reads no rows.
+        """
+        if _is_word(_at(self.items, 0), "create") and _is_word(_at(self.items, 1), "statistics"):
+            return
         if _is_word(_at(self.items, 0), "table"):
             self.position, self.expect_source = 1, True
         elif _is_word(_at(self.items, 0), "copy"):

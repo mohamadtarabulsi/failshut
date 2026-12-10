@@ -180,19 +180,23 @@ If the tests need services such as Postgres or Redis, add them to the job as `se
 
 ### Install and run
 
+The scan imports only the standard library. Install the package without its dependencies, so that the library's runtime dependencies (such as `pydantic>=2.12` and `mcp>=2.3`) stay out of your environment and cannot conflict with your own pins:
+
 ```bash
-pip install "failclosed @ git+https://github.com/mohamadtarabulsi/failclosed"
+pip install --no-deps "failclosed @ git+https://github.com/mohamadtarabulsi/failclosed"
 failclosed-pit-check                      # scan the configured paths, from the repository root
 failclosed-pit-check src/reports          # scan these paths instead of the configured ones
 failclosed-pit-check --repo path/to/repo
 ```
+
+`pip check` then reports those dependencies as missing, which is expected for this install. If your project already uses failclosed as a library, the scan is installed with it.
 
 Each finding goes to standard output as `path:line: message`; a summary goes to standard error.
 
 | Code | Meaning |
 | --- | --- |
 | 0 | Clean. |
-| 1 | Findings: an unbounded read, or an exemption marker that has no reason or no statement to attach to. |
+| 1 | Findings: an unbounded read, a Python string with too many combinations of conditional parts to check, or an exemption marker that has no reason or no statement to attach to. |
 | 2 | The scan could not run: the section is missing, a key is unknown or malformed, a configured path does not exist or is a file that is neither `.py` nor `.sql`, there is nothing at all to scan, a directory cannot be listed, or a file cannot be read, parsed or checked (for example, it is nested too deeply). Never treat 2 as a pass. |
 
 ### Configure
@@ -228,13 +232,14 @@ A query block reads a table through `FROM`, `JOIN`, a comma in the `FROM` list, 
 - Accepted bounds: `col <= x`, `col < x`, `x >= col`, `x > col` and `col BETWEEN a AND b`, also in parentheses. A conjunct with `NOT` or `IS` outside parentheses is not a bound (`NOT $1 >= col`, `col <= $1 IS NOT TRUE`).
 - When the table has an alias, the bound must use that alias. An unqualified column counts only when the block reads a single source and has no `JOIN`.
 - A `WHERE` bound counts for every table its statement read before it. An `ON` bound counts only for the tables that condition filters: both sides of an inner join, the joined side of `LEFT JOIN`, the preceding side of `RIGHT JOIN`, neither side of `FULL JOIN`, and never the `USING` source of `MERGE`. The `WHERE` of `ON CONFLICT ... DO UPDATE` filters the update, not the rows read.
-- A comparison in the `SELECT` list, inside `CASE`, or on an interpolated qualifier (`{alias}.knowledge_time`) is not a bound. `IS [NOT] DISTINCT FROM` is read as a comparison, not as a `FROM` clause.
+- A comparison in the `SELECT` list, inside `CASE`, or on an interpolated qualifier (`{alias}.knowledge_time`) is not a bound. `IS [NOT] DISTINCT FROM` is read as a comparison, not as a `FROM` clause, and `CREATE STATISTICS ... FROM name` is not a read.
 - Statements are told apart by `;`, and also without one: a `SELECT` after a `WHERE`, an `INSERT`, `UPDATE`, `DELETE` or `MERGE` after a `FROM` list or `WHERE` (except `DO UPDATE`, `THEN UPDATE` and `FOR UPDATE`), and the body after the `LOOP` of a PL/pgSQL loop header start a new statement. So a named-query file without semicolons and a `FOR r IN SELECT ... LOOP UPDATE ... WHERE ...` body are checked statement by statement. For the same reason `loop` is not read as a table alias.
+- In a script, the rows that follow `COPY ... FROM stdin;` or psql's `\copy ... from stdin` are data, as psql reads them: they are skipped up to the `\.` line that ends them, so a quote or `/*` in a row does not hide the statements after it. If no `\.` line follows, the text after the statement is checked as SQL. A `--` comment ends at a line feed or a carriage return.
 
 It catches:
 
-- a table name that is interpolated: `{...}`, `{{ ... }}` (templated SQL), `${...}`, `%s` and `%(name)s`, also when quoted (`"{table}"`, `"{schema}"."{table}"`) or written against other text (`pit_{kind}`, `{prefix}_observations`). It is treated as a point-in-time table, so it must be bounded with one of the configured column pairs. A module-level string constant that is bound nowhere else in its module is substituted, so `f"... FROM {TABLE} ..."` is checked against the real table. A constant that the module binds again (an assignment, a parameter, an import, a function or class, `except ... as` or a match capture of the same name) is treated as unknown;
-- a table name that other code supplies, which is treated the same way: a psql variable (`FROM :tbl`), a `string.Template` name (`FROM $table`), and a `FROM` or `JOIN` at the end of a string that starts with `SELECT`, `WITH` or a write word, such as `sql.SQL("SELECT * FROM ") + sql.Identifier(name)`. A module constant that ends in `FROM` and that every use folds into a longer string is checked in those strings instead;
+- a table name that is interpolated: `{...}`, `{{ ... }}` (templated SQL), `${...}`, `%s` and `%(name)s`, also when quoted (`"{table}"`, `"{schema}"."{table}"`) or written against other text (`pit_{kind}`, `{prefix}_observations`). It is treated as a point-in-time table, so it must be bounded with one of the configured column pairs. A module-level string constant that is bound nowhere else in its module is substituted, so `f"... FROM {TABLE} ..."` and `"... FROM {} ...".format(TABLE)` are checked against the real table. A constant that the module binds again (an assignment, a parameter, an import, a function or class, `except ... as` or a match capture of the same name) is treated as unknown;
+- a table name that other code supplies, which is treated the same way: a psql variable (`FROM :tbl`), a `string.Template` name (`FROM $table`), and a `FROM` or `JOIN` at the end of a string that starts with `SELECT`, `WITH` or a write word, such as `sql.SQL("SELECT * FROM ") + sql.Identifier(name)`. A module constant that ends in `FROM` and that every use folds into a longer string is checked in those strings instead (a string with too many combinations of conditional parts to check, below, does not count as such a use);
 - quoted and schema-qualified names, `FROM ONLY` and comma joins;
 - a bound that is commented out: `--` and `/* */` comments, nested ones included, are removed first;
 - a bound on another table's alias, or one that appears only in the `SELECT` list;
@@ -249,7 +254,18 @@ In Python, a string is checked as SQL when, with comments removed, it:
 - is a fragment: starts with `FROM` or a `JOIN` (`LEFT JOIN`, `CROSS JOIN` and so on), or starts with an interpolation and contains `FROM`, `JOIN` or `USING`;
 - or has `SELECT` before `FROM` anywhere.
 
-Docstrings are skipped. `bytes` literals that are valid UTF-8 are read like strings. Strings built in these ways are read as one string: implicit and `+` concatenation, f-strings, `.format` and `%` templates (each interpolated part becomes a placeholder), `"sep".join([...])` of a literal list (inline, or through a name bound once in the same function), and `sql = "..."` followed directly by `sql += "..."` statements. A conditional part (`"FROM a" if c else "FROM b"`) is read with each of its branches in turn; when one string has many such parts, each branch is checked on its own instead. Any other part that is not literal (a call, a variable) becomes a placeholder, and the strings inside it, such as a helper's argument, are checked on their own. A fragment is checked on its own: if it names the table and leaves the bounds to another part of the query, it is flagged. Put the bounds in the fragment that names the table, or exempt it.
+Docstrings are skipped. `bytes` literals that are valid UTF-8 are read like strings. Strings built in these ways are read as one string:
+
+- implicit and `+` concatenation, and f-strings;
+- `"...".format(...)` and `"..." % ...` on a literal or a module constant: an argument the scan can read as text (a literal, a module constant, or a conditional of those) is filled in; any other argument, and any field with a format spec or a conversion other than `s` (`{!r}`, `{:>10}`, `%d`), becomes a placeholder;
+- `"sep".join([...])` of a literal list (inline, or through a name bound once in the same function);
+- `sql = "..."` followed directly by `sql += "..."` statements.
+
+A conditional part (`"FROM a" if c else "FROM b"`) is read with each of its branches, in every combination with the string's other conditional parts, so a branch that adds the table is checked with the filters the rest of the string adds. A string with more than 256 such combinations (eight optional `" AND ..." if x else ""` filters beside a two-way table choice, for example) is itself a finding, because not every combination is checked; the scan still checks a sample of them and reports what it finds there. Split such a query, for example by collecting the optional filters in a list that the code appends to and joins (the scan reads that join as a placeholder), or exempt it.
+
+Any other part that is not literal (a call, a variable, a dictionary lookup) becomes a placeholder, and the strings inside it, such as a helper's argument, are checked on their own. Such a string is checked only if it looks like SQL by itself (the list above): a fragment such as `"FROM pit_observations o"` is checked, and flagged when the bounds come from another part of the query, while `", pit_observations o"` or `"count(*) FROM pit_observations o"` held in a variable is not read as SQL, so the table it adds is not seen. Put the bounds in the fragment that names the table, or exempt it.
+
+A module constant that holds the head of a query (`_BASE = "SELECT o.sid, o.value FROM pit_observations o"`) is checked on its own as well as in each string that uses it, so it is flagged even when every use adds the bounds. Exempting the constant on its own line (`# pit: exempt each use adds the bounds`) is safe within the module: each string there that uses it is still checked with its text, so an unbounded use is still flagged. A use in another module is not seen.
 
 ### Exemptions
 
@@ -267,13 +283,14 @@ SELECT count(*) FROM pit_observations;
 
 The scan is a lint, not a SQL parser, and it does not prove a query correct.
 
-- It sees SQL only inside one string expression or one `.sql` file. It does not check queries assembled across functions or modules, built by a query builder (SQLAlchemy Core or ORM, for example), run as dynamic SQL in `EXECUTE format(...)`, or written as single-quoted function bodies. A constant imported from another module is treated as unknown.
+- It sees SQL only inside one string expression or one `.sql` file. It does not check queries assembled across functions or modules, built by a query builder (SQLAlchemy Core or ORM, for example), run as dynamic SQL in `EXECUTE format(...)`, or written as single-quoted function or `DO` bodies (`DO 'BEGIN ... END'`). A constant imported from another module is treated as unknown.
 - Text that is added only on some paths is read as if it were always there: a bound inside a template block such as `{% if %} ... {% endif %}` counts as a bound.
 - It does not recognise a bound placed outside the block that names the table, such as in the query that wraps a CTE or a derived table. Equality, `IN`, row comparisons, arithmetic on the column (`col - interval '1 day' <= x`), a cast on the column (`col::date <= x`, which also widens the bound to the whole day) and a column inside a function call are not bounds either. Such reads are flagged and need a rewrite or an exemption.
 - It does not check that the bound value is the decision instant: `event_time <= now()` passes.
 - An interpolated name followed by parentheses (`FROM {fn}($1)`) is read as a function call, not as a table.
 - Prose that starts like SQL (`Select rows from pit_observations to continue`, `From pit_observations, ...`, or the mailbox line `b"From " + sender`, read as a table supplied by other code) and an f-string that starts with an interpolation and mentions `FROM` (`f"{n} rows from {table}"`) are checked as SQL. Prose that starts with `Select` and ends in `from` (`Select the account to transfer from`) reads as a query whose table is appended elsewhere. Exempt such a line, or reword it.
 - A file nested too deeply to check (about a thousand levels of parentheses in SQL, or Python that the interpreter itself cannot parse, such as a `+` chain of about ten thousand operands) exits 2; exclude it with `exclude`.
+- A large `.sql` file is costly: on one test machine a 20 MB file of `INSERT` statements took about 15 seconds and 1 GB of memory (roughly 50 times the file's size). The data rows of `COPY ... FROM stdin` are skipped and cost little. Exclude data dumps and large seed files with `exclude`.
 
 The runtime guards (`require_asof`, `PitStore`) and tests that read restated data as of earlier instants are the real check. Keep both.
 
@@ -288,6 +305,6 @@ The runtime guards (`require_asof`, `PitStore`) and tests that read restated dat
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pip install "failclosed @ git+https://github.com/mohamadtarabulsi/failclosed"
+      - run: pip install --no-deps "failclosed @ git+https://github.com/mohamadtarabulsi/failclosed"
       - run: failclosed-pit-check
 ```

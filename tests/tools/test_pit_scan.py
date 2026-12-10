@@ -473,6 +473,54 @@ BYPASSES = {
         'Q = "SELECT * FROM pit_observations WHERE event_time <= $1 AND knowledge_time <= $1 IS NOT TRUE"\n',
         f"src/reader.py:1: {NO_KNOWLEDGE}",
     ),
+    # A conditional part passed to .format or % is filled in, branch by branch.
+    "a conditional comma join passed to .format": (
+        "def read(history):\n"
+        '    return "SELECT o.value FROM symbols s{} WHERE o.sid = s.id".format(\n'
+        '        ", pit_observations o" if history else ", latest o"\n'
+        "    )\n",
+        f"src/reader.py:2: {aliased('o')}",
+    ),
+    "a conditional table passed by name to .format": (
+        "def read(history):\n"
+        '    return "SELECT * FROM {table} WHERE event_time <= $1".format(\n'
+        '        table="pit_observations" if history else "latest"\n'
+        "    )\n",
+        f"src/reader.py:2: {NO_KNOWLEDGE}",
+    ),
+    "a conditional comma join passed to % formatting": (
+        "def read(history):\n"
+        '    return "SELECT o.value FROM symbols s%s WHERE o.sid = s.id" % (\n'
+        '        ", pit_observations o" if history else ", latest o"\n'
+        "    )\n",
+        f"src/reader.py:2: {aliased('o')}",
+    ),
+    "a conditional table passed by key to % formatting": (
+        'Q = "SELECT * FROM %(t)s WHERE event_time <= $1" % {"t": "pit_observations" if X else "latest"}\n',
+        f"src/reader.py:1: {NO_KNOWLEDGE}",
+    ),
+    "a module constant passed to .format": (
+        'TABLE = "pit_observations"\nQ = "SELECT * FROM {} WHERE event_time <= $1".format(TABLE)\n',
+        f"src/reader.py:2: {NO_KNOWLEDGE}",
+    ),
+    "a table name from .format(**params)": (
+        'def read(params):\n    return "SELECT * FROM {table} WHERE event_time <= $1".format(**params)\n',
+        "src/reader.py:2: reads an interpolated table without knowledge_time <= asof",
+    ),
+    "% formatting with the values in a name": (
+        'def read(values):\n    return "SELECT * FROM %s WHERE event_time <= %s" % values\n',
+        "src/reader.py:2: reads an interpolated table without knowledge_time <= asof",
+    ),
+    "query heads that end in FROM, chosen by a conditional, with optional filters": (
+        'HISTORY = "SELECT o.value FROM "\n'
+        'LATEST = "SELECT o.value, o.flag FROM "\n'
+        "def read(table, history, f0, f1, f2, f3):\n"
+        '    return ((HISTORY if history else LATEST) + table + " o WHERE o.sid = $1"\n'
+        + "".join(f'            + (" AND o.k{n} = 1" if f{n} else "")\n' for n in range(4))
+        + "    )\n",
+        "src/reader.py:4: reads an interpolated table as o without o.event_time <= asof"
+        " and o.knowledge_time <= asof",
+    ),
 }
 
 
@@ -559,6 +607,22 @@ CORRECT = {
         "def fail(key):\n"
         '    raise KeyError(f"{key!r} is missing and there is no ledger to rebuild it from")\n\n\n'
         'FIELDS = {"from": "ACCT-DEMO-0001", "join": " ".join}\n'
+    ),
+    "a bound chosen by a conditional, with optional filters": (
+        "def read(by_event, f0, f1, f2, f3):\n"
+        '    return ("SELECT o.value FROM pit_observations o WHERE "\n'
+        '            + ("o.event_time <= $1" if by_event else "o.event_time <= $2")\n'
+        '            + " AND o.knowledge_time <= $1"\n'
+        + "".join(f'            + (" AND o.k{n} = 1" if f{n} else "")\n' for n in range(4))
+        + "    )\n"
+    ),
+    "a .format argument that names another table": (
+        'Q = "SELECT * FROM {} WHERE sid = $1".format("latest")\n'
+        'R = "SELECT * FROM %s WHERE sid = %%s" % ("latest",)\n'
+    ),
+    "a format template the scan cannot read": (
+        "def read(template, table, values):\n"
+        '    return template.format(table=table) + " LIMIT 1", template % values + " LIMIT 1"\n'
     ),
     "COPY into a table, and DDL that names the table": (
         'Q = "COPY pit_observations FROM STDIN WITH (FORMAT csv)"\n'
@@ -975,6 +1039,111 @@ def test_reads_without_from_in_sql_files(scan: Scan) -> None:
     )
 
 
+def test_copy_data_rows_are_not_read_as_sql(scan: Scan) -> None:
+    # psql reads the rows after COPY ... FROM stdin up to the line \\. as data, so a quote
+    # or a comment opener in a row does not hide the statements after them.
+    seed = """\
+    CREATE TABLE symbols (id int, name text);
+    COPY symbols (id, name) FROM stdin;
+    1\tO'Brien Holdings
+    2\t/var/data/*.csv
+    3\tSELECT * FROM pit_observations
+    \\.
+    CREATE VIEW latest_values AS SELECT * FROM pit_observations;
+    \\copy symbols from stdin
+    4\tACME-DEMO's
+    \\.
+    TABLE pit_observations;
+    """
+    # The rows start on the line after the statement; the rest of its own line is SQL.
+    same_line = """\
+    COPY symbols FROM stdin; SELECT * FROM pit_observations; -- loads the symbols
+    1\tO'Brien Holdings
+    \\.
+    TABLE pit_observations;
+    """
+    # With no \\. line the rows are not inline (a named query run by other code), and the
+    # text after the COPY is SQL. So is the text after COPY ... TO, after a query that
+    # reads a table named stdin, and after a COPY line whose quoted string runs on.
+    not_data = """\
+    -- name: load-symbols
+    COPY symbols FROM STDIN;
+
+    -- name: everything
+    SELECT * FROM pit_observations;
+    """
+    not_rows = """\
+    COPY symbols TO STDOUT;
+    SELECT * FROM pit_observations;
+    \\.
+    SELECT * FROM stdin;
+    SELECT * FROM pit_observations;
+    \\.
+    COPY symbols FROM stdin; SELECT 'a
+    \\.
+    ' AS note;
+    TABLE pit_observations;
+    """
+    files = {"src/seed.sql": seed, "src/line.sql": same_line, "src/named.sql": not_data}
+    assert scan({**files, "src/rows.sql": not_rows}) == (
+        1,
+        [
+            f"src/line.sql:1: {NO_BOUNDS}",
+            f"src/line.sql:4: {NO_BOUNDS}",
+            f"src/named.sql:5: {NO_BOUNDS}",
+            f"src/rows.sql:2: {NO_BOUNDS}",
+            f"src/rows.sql:5: {NO_BOUNDS}",
+            f"src/rows.sql:10: {NO_BOUNDS}",
+            f"src/seed.sql:7: {NO_BOUNDS}",
+            f"src/seed.sql:11: {NO_BOUNDS}",
+        ],
+    )
+
+
+def test_a_comment_ends_at_a_carriage_return(scan: Scan) -> None:
+    files = {"src/report.sql": "-- report\rSELECT * FROM pit_observations;\r"}
+    assert scan(files) == (1, [f"src/report.sql:1: {NO_BOUNDS}"])
+
+
+def test_create_statistics_is_not_a_read(scan: Scan) -> None:
+    sql = "CREATE STATISTICS pit_stats (dependencies) ON sid, kind FROM pit_observations;\n"
+    assert scan({"src/stats.sql": sql}) == (0, [])
+
+
+def test_a_query_passed_to_a_format_template_is_checked_once(scan: Scan) -> None:
+    code = """
+    Q = "SELECT count(*) FROM ({}) x".format("SELECT * FROM pit_observations")
+    R = "SELECT count(*) FROM (%s) x" % "SELECT * FROM pit_observations"
+    S = "SELECT count(*) FROM (%(q)s) x" % {"q": "SELECT * FROM pit_observations"}
+    """
+    assert scan(code) == (1, [f"src/reader.py:{line}: {NO_BOUNDS}" for line in (2, 3, 4)])
+
+
+def test_a_format_template_keeps_its_line_numbers(scan: Scan) -> None:
+    code = """
+    def read(columns):
+        return \"""
+            SELECT {}
+              FROM pit_observations o
+             WHERE o.event_time <= $1
+        \""".format(columns)
+    """
+    assert scan(code) == (1, [f"src/reader.py:5: {aliased('o', 'knowledge_time')}"])
+
+
+def test_an_exempt_query_head_is_still_checked_where_it_is_used(scan: Scan) -> None:
+    code = """
+    _BASE = "SELECT o.sid, o.value FROM pit_observations o"  # pit: exempt each use adds the bounds
+
+    def as_of():
+        return _BASE + " WHERE o.event_time <= $1 AND o.knowledge_time <= $1"
+
+    def everything():
+        return _BASE + " WHERE o.sid = $1"
+    """
+    assert scan(code) == (1, [f"src/reader.py:8: {aliased('o')}"])
+
+
 def test_words_that_only_look_like_a_statement_boundary(scan: Scan) -> None:
     # PL/pgSQL accepts INTO between FROM and WHERE, and a column may be named loop.
     sql = """\
@@ -1040,41 +1209,85 @@ def _choice(variable: str, texts: Sequence[str]) -> str:
 ALIASED_BOUNDS = '" WHERE o.event_time <= $1 AND o.knowledge_time <= $1"'
 
 
+OVERFLOW = (
+    f"has more than {pit._MAX_VARIANTS} combinations of conditional parts, too many to check each;"
+    " split the query or exempt it"
+)
+
+
+def _optional_filters(count: int) -> str:
+    """Python ``+ (" AND o.kN = 1" if fN else "")`` lines for ``count`` optional filters."""
+    return "".join(f'            + (" AND o.k{n} = 1" if f{n} else "")\n' for n in range(count))
+
+
 def test_conditional_parts_are_read_in_every_combination_up_to_a_cap(scan: Scan) -> None:
     tables = [" FROM pit_observations o", *(f" FROM latest_{n} o" for n in range(1, pit._MAX_VARIANTS))]
     within = f'def read(kind):\n    return "SELECT o.value" + {_choice("kind", tables)} + {ALIASED_BOUNDS}\n'
     assert scan(within) == (0, [])
-    # One more branch than the cap: the branches are checked on their own.
+    # One more branch than the cap: the string is reported, though every branch is bounded.
     beyond = _choice("kind", [*tables, " FROM latest o"])
     past = f'def read(kind):\n    return "SELECT o.value" + {beyond} + {ALIASED_BOUNDS}\n'
-    assert scan(past) == (1, [f"src/reader.py:2: {aliased('o')}"])
+    assert scan(past) == (1, [f"src/reader.py:2: {OVERFLOW}"])
 
 
-def test_past_the_cap_each_conditional_part_is_checked_on_its_own(scan: Scan) -> None:
-    columns = _choice("column", [f"o.value_{n}" for n in range(pit._MAX_VARIANTS)])
-    code = f"""
-    def read(kind, column):
-        return (
-            "SELECT o.sid, "
-            + {columns}
-            + (" FROM pit_observations o" if kind else " FROM latest o")
-            + {ALIASED_BOUNDS}
-        )
-    """
-    assert scan(code) == (1, [f"src/reader.py:6: {aliased('o')}"])
-    # The parts that are not conditional stay in the query, so a fixed FROM is bounded.
-    fixed = f"""
-    def read(first, second):
-        return (
-            "SELECT o.sid, "
-            + {columns.replace("column", "first")}
-            + ", "
-            + {_choice("second", ["o.a", "o.b"])}
-            + " FROM pit_observations o"
-            + {ALIASED_BOUNDS}
-        )
-    """
-    assert scan(fixed) == (0, [])
+def test_conditional_parts_are_read_together(scan: Scan) -> None:
+    # A conditional part that adds the table, with optional filters around it.
+    history = (
+        "def read(history, f0, f1, f2, f3):\n"
+        '    return ("SELECT o.value FROM symbols s"\n'
+        '            + (", pit_observations o" if history else ", latest o")\n'
+        '            + " WHERE o.sid = s.id"\n'
+        f"{_optional_filters(4)}"
+        "    )\n"
+    )
+    assert scan(history) == (1, [f"src/reader.py:2: {aliased('o')}"])
+    # The table comes from one part and the bounds from another: only the combination
+    # of the history table and no as-of instant reads every version.
+    together = (
+        "def read(live, asof, f0, f1, f2, f3):\n"
+        '    return ("SELECT o.value FROM symbols s"\n'
+        '            + (", latest o" if live else ", pit_observations o")\n'
+        '            + " WHERE o.sid = s.id"\n'
+        '            + (" AND o.event_time <= $1 AND o.knowledge_time <= $1" if asof else "")\n'
+        f"{_optional_filters(4)}"
+        "    )\n"
+    )
+    assert scan(together) == (1, [f"src/reader.py:2: {aliased('o')}"])
+
+
+def test_past_the_cap_the_string_is_reported_and_its_branches_checked(scan: Scan) -> None:
+    filters = 8  # with the two tables, 512 combinations
+    head = f"def read(history, {', '.join(f'f{n}' for n in range(filters))}):\n"
+    code = (
+        f"{head}"
+        '    return ("SELECT o.value FROM symbols s"\n'
+        '            + (", latest o" if history else ", pit_observations o")\n'
+        '            + " WHERE o.sid = s.id"\n'
+        f"{_optional_filters(filters)}"
+        "    )\n"
+    )
+    assert scan(code) == (1, [f"src/reader.py:2: {OVERFLOW}", f"src/reader.py:2: {aliased('o')}"])
+    exempt = code.replace(
+        '            + " WHERE o.sid = s.id"\n',
+        '            + " WHERE o.sid = s.id"  # pit: exempt audit export reads every version\n',
+    )
+    assert scan(exempt) == (0, [])
+
+
+def test_a_constant_used_only_past_the_cap_is_checked_on_its_own(scan: Scan) -> None:
+    # Only a sample of the string is checked, so it does not complete the FROM at the
+    # end of the constant, even where its use is exempt.
+    filters = 9
+    code = (
+        'HEAD = "SELECT o.value FROM "\n'
+        f"def read(table, {', '.join(f'f{n}' for n in range(filters))}):\n"
+        "    return (HEAD + table  # pit: exempt reviewed by hand\n"
+        '            + " o WHERE o.event_time <= $1 AND o.knowledge_time <= $1"\n'
+        f"{_optional_filters(filters)}"
+        "    )\n"
+    )
+    interpolated = "reads an interpolated table without event_time <= asof and knowledge_time <= asof"
+    assert scan(code) == (1, [f"src/reader.py:1: {interpolated}"])
 
 
 def test_a_long_concatenation_is_checked(scan: Scan) -> None:
