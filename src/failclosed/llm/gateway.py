@@ -3,7 +3,7 @@
 Order of gates for each call::
 
     spend flag (fast refusal, before any work)
-    PII scrub of every message
+    PII scrub of every message (in a worker thread, off the event loop)
     cache guard (prefix from declared static blocks only)
     for each model in the tier, most preferred first:
         circuit breaker  (open -> try next model)
@@ -187,7 +187,8 @@ class Gateway:
             ProviderError: A non-retryable provider failure (e.g. a malformed request).
         """
         await self._spend_cap.check()
-        prepared = self._prepare(request)
+        # Scrubbing a long message takes CPU time; a worker thread keeps the event loop free.
+        prepared = await asyncio.to_thread(self._prepare, request)
         attempts: list[tuple[str, str]] = []
         over_month: list[MonthlyCapReachedError] = []
         for spec in self._router.models_for(request.tier):
@@ -216,7 +217,9 @@ class Gateway:
         for message in request.messages:
             text, sub = scrub_text(message.content)
             report.merge(sub)
-            messages.append(Message(role=message.role, content=text))
+            # Not validated again: a placeholder is longer than most values it replaces, so
+            # a message at the caller-facing size bound can outgrow it once scrubbed.
+            messages.append(Message.model_construct(role=message.role, content=text))
         if report.total:
             logger.info("gateway.pii_scrubbed", request_id=request.request_id, counts=dict(report.counts))
         prefix = build_cached_prefix(self._blocks, request.static_blocks)

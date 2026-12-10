@@ -201,27 +201,44 @@ finally:
 - **A request id is billed once.** `LLMRequest.request_id` defaults to a fresh UUID. Pass
   your own idempotency key to make retries safe: a second request with the same id is
   refused (`DuplicateRequestError`) unless every earlier attempt was certainly not billed.
+- **Messages are bounded.** `Message.content` holds at most 200,000 characters (an
+  illustrative bound); a longer message fails pydantic validation when you build the
+  `Message`, before the gateway sees it. The text sent on may be longer than the bound
+  once scrubbed, because a placeholder is longer than most values it replaces; the
+  worst case reserved before the call counts the text as sent.
 - **PII and secrets are scrubbed, best effort.** Every message is matched on normalised
   copies (zero-width and other format characters dropped, or read as spaces; fullwidth
-  forms folded) and only the matched spans are replaced with typed placeholders such as
-  `[redacted:api_key]`: values after secret-named keys (`API_KEY=`, `API Key:`,
-  `**Password:**`), `Authorization` headers, JWTs, common token prefixes, PEM private-key
-  blocks, emails, SSNs, card numbers, IPv4 addresses and phone numbers. The scan repeats
-  until it finds nothing new, so scrubbing is idempotent. Names, postal addresses, bank
-  account numbers and secrets written as prose are not caught; the module docstring of
-  `failclosed.llm.pii` has the full table. It errs on the side of redacting, and ordinary
-  financial numbers are sometimes caught: on synthetic text, about 70% of random
-  ten-digit ids or volumes read as phone numbers, a line of six four-digit index levels
-  holds a Luhn-valid "card" 27% of the time, and dotted four-part numbers read as IPv4
-  addresses (epoch timestamps, ISO dates, prices, signed P&L and option symbols are left
-  alone). Keep secrets out of prompts anyway.
+  forms folded; backslash escapes read as escaped text, so a secret inside a JSON string,
+  a structured log record or JSON inside JSON is found) and only the matched spans are
+  replaced with typed placeholders such as `[redacted:api_key]`: values after
+  secret-named keys (`API_KEY=`, `API Key:`, `**Password:**`, `apiKey: string = "..."`),
+  `Authorization` headers, JWTs, common token prefixes, PEM private-key blocks (from the
+  BEGIN line to the END line, whatever lies between), emails, SSNs, card numbers, IPv4
+  addresses and phone numbers. The scan repeats until it finds nothing new, so scrubbing
+  is idempotent (for text that stays under the 1 Mi-character scrub bound once
+  scrubbed). Names, postal addresses, bank account numbers and secrets written as prose
+  are not caught; the module docstring of `failclosed.llm.pii` has the full table. The
+  gateway scrubs in a worker thread, so the event loop keeps running; the cost is linear,
+  from about 0.1 to 1 s per MiB of ordinary text to about 6 s per MiB for the worst
+  inputs found (illustrative, one laptop core). `scrub()` keeps dict keys that scrub to
+  the same placeholder apart (`[redacted:email]#2`). It errs on the side of redacting,
+  and ordinary financial numbers are sometimes caught: on synthetic text, about 70% of
+  random ten-digit ids or volumes read as phone numbers, a line of six four-digit index
+  levels holds a Luhn-valid "card" 27% of the time, and dotted four-part numbers read as
+  IPv4 addresses (epoch timestamps, ISO dates, prices, signed P&L, option symbols,
+  certificates and public keys are left alone). Keep secrets out of prompts anyway.
 - **Static blocks are for static text.** Blocks declared for the prompt cache are refused
-  when they look like live data (dates, times, amounts, prices, account values, epoch
-  timestamps), and template field values that read as a number, a date or a time are
-  refused too. The text check is a heuristic, so put live data in `messages`. When a
-  reviewed block of fixed text trips it (`US equities trade from 9:30 to 16:00 ET.`),
-  name the kinds it may hold: `blocks.declare("hours", text, allow=("clock_time",))`; the
-  kinds are listed in `failclosed.llm.cache_guard.LIVE_DATA_KINDS`. PII is always refused.
+  when they look like live data in a layout the guard knows (dates, times, amounts with
+  a currency, epoch timestamps, and market or account words with a value: `Spot: 101.5`,
+  `Unrealized P&L: -1,250.50`, `Margin used: 45,000.00`, `ACME closed at 101.25`), and
+  template field values that read as a number, a date or a time are refused too. The
+  text check is a heuristic: a bare number, a ticker and a price, or a layout it does not
+  know passes, so put live data in `messages`. When a reviewed block of fixed text trips
+  it (`US equities trade from 9:30 to 16:00 ET.`), name the kinds it may hold:
+  `blocks.declare("hours", text, allow=("clock_time",))`; the kinds are listed in
+  `failclosed.llm.cache_guard.LIVE_DATA_KINDS`. PII is always refused, and that includes
+  the scrubber's false positives (a list of strike prices that reads as a phone number,
+  `Secret: never share it.`): reword such a block; the error names the kind.
 - **Prices** are `ModelPrice` per million tokens; a model that charges more for long
   prompts takes a `LongContextPrice` as well, used for the whole call above its threshold
   and for the worst case reserved before it.

@@ -3,8 +3,10 @@
 Secret-shaped test values are assembled at runtime so the repository itself holds none.
 """
 
+import json
 import random
 import time
+from collections import Counter
 from decimal import Decimal
 
 import pytest
@@ -913,3 +915,284 @@ def test_a_megabyte_of_unterminated_pem_markers_is_scrubbed_quickly() -> None:
         out, _ = scrub_text(text)
         assert time.perf_counter() - started < 3.0
         assert "PRIVATE KEY" not in out
+
+
+# --------------------------------------------------------------------------- escaped text
+
+# A random-looking value in the shape of a password, assembled at runtime.
+SECRET_VALUE = "Xk9pQ2mZ" + "7vR4tW8y"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        json.dumps({"tool": "read_file", "content": f'API_KEY = "{SECRET_VALUE}"\nDEBUG = false\n'}),
+        json.dumps({"tool": "read_file", "content": f'db:\n  password: "{SECRET_VALUE}"\n'}),
+        json.dumps({"tool": "read_file", "content": f'export DB_PASSWORD="{SECRET_VALUE}"\n'}),
+        json.dumps({"body": json.dumps({"password": SECRET_VALUE, "access_token": SECRET_VALUE})}),
+        json.dumps({"body": json.dumps({"body": json.dumps({"client_secret": SECRET_VALUE})})}),
+        json.dumps({"src": f'headers = {{"Authorization": "Basic {SECRET_VALUE}"}}'}),
+    ],
+    ids=["python-file", "yaml-file", "env-file", "json-in-json", "json-in-json-in-json", "auth-header"],
+)
+def test_secrets_inside_escaped_text_are_redacted(text: str) -> None:
+    out, report = scrub_text(text)
+    assert SECRET_VALUE not in out
+    assert report.total >= 1
+    json.loads(out)  # still a JSON document: no escape is left half-removed
+
+
+@pytest.mark.parametrize(
+    ("value", "expected", "kind"),
+    [
+        (AWS_SHAPED, "[redacted:aws_key]", "aws_key"),
+        (JWT_SHAPED, "[redacted:jwt]", "jwt"),
+        (REPO_TOKEN, "[redacted:secret_token]", "secret_token"),
+        (f"password={PLAIN_PASSWORD}", "password=[redacted:api_key]", "api_key"),
+        (
+            f"Authorization: Bearer {OPAQUE_TOKEN}",
+            "Authorization: Bearer [redacted:auth_header]",
+            "auth_header",
+        ),
+        ("+14155550123", "[redacted:phone]", "phone"),
+        ("jane@example.com", "[redacted:email]", "email"),
+    ],
+    ids=["aws", "jwt", "token", "password", "authorization", "phone", "email"],
+)
+def test_a_value_at_the_start_of_an_escaped_line_is_redacted(value: str, expected: str, kind: str) -> None:
+    # In a JSON string a line break is a backslash and an ``n``: the ``n`` is no word glued
+    # to the value.
+    out, report = scrub_text(json.dumps({"log": f"line one\n{value}\nline three"}))
+    assert json.loads(out) == {"log": f"line one\n{expected}\nline three"}
+    assert report.counts == {kind: 1}
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ('{"email": "jos\\u00e9@example.com"}', '{"email": "[redacted:email]"}'),
+        ('{"email": "\\u7530\\u4e2d@example.com"}', '{"email": "[redacted:email]"}'),
+        ('{"email": "jane@d\\u00e9mo.example.com"}', '{"email": "[redacted:email]"}'),
+    ],
+    ids=["accent", "kanji", "domain"],
+)
+def test_an_email_with_unicode_escapes_is_redacted_whole(text: str, expected: str) -> None:
+    assert scrub_text(text) == (expected, pii.ScrubReport(Counter({"email": 1})))
+
+
+def test_covered_values_never_survive_one_or_two_levels_of_escaping() -> None:
+    # Each value is placed in a line of a file, a log record or a config, which is then
+    # carried as a JSON string once or twice (a tool result, JSON inside JSON).
+    rng = random.Random(20261213)
+    values = [
+        (f'API_KEY = "{SECRET_VALUE}"', SECRET_VALUE),
+        (f"password: '{SECRET_VALUE}'", SECRET_VALUE),
+        (f'{{"client_secret": "{SECRET_VALUE}"}}', SECRET_VALUE),
+        (f"Authorization: Basic {BASIC_CREDENTIALS}", BASIC_CREDENTIALS),
+        (AWS_SHAPED, AWS_SHAPED[4:]),
+        (REPO_TOKEN, REPO_TOKEN[4:]),
+        (JWT_SHAPED, JWT_SHAPED.split(".")[1]),
+        ("jane.o'reilly@example.com", "reilly@example"),
+        (_spaced(CARD_TEST), CARD_TEST[4:8] + " " + CARD_TEST[8:12]),
+        ("+14155550123", "4155550123"),
+        (KEY_PEM, KEY_LINES[1]),
+    ]
+    lines = ["2026-12-10T14:30:00Z INFO start", "qty=300 px=101.25", "", "done."]
+    for _ in range(600):
+        value, needle = rng.choice(values)
+        body = rng.choice(["\n", "\r\n"]).join([*rng.sample(lines, 2), value, rng.choice(lines)])
+        text = json.dumps({"content": body}, ensure_ascii=rng.random() < 0.5)
+        if rng.random() < 0.5:
+            text = json.dumps({"tool": "read_file", "result": text})
+        out, _ = scrub_text(text)
+        assert needle not in out.replace("\\", ""), text
+
+
+def test_scrubbing_escaped_text_twice_changes_nothing() -> None:
+    rng = random.Random(20261212)
+    escaped = [*FRAGMENTS, '\\"', "\\n", "\\\\", "\\u00e9", f'password: \\"{PLAIN_PASSWORD}\\"']
+    for _ in range(2000):
+        text = "".join(rng.choices(escaped, k=rng.randint(2, 6)))
+        once, _ = scrub_text(text)
+        twice, report = scrub_text(once)
+        assert twice == once, text
+        assert report.total == 0, text
+
+
+def test_a_megabyte_of_escapes_is_scrubbed_quickly() -> None:
+    for unit in ("\\", '\\"', "\\n", '\\"password\\": \\"abcdefgh\\", '):
+        text = (unit * (MAX_SCRUB_CHARS // len(unit) + 1))[:MAX_SCRUB_CHARS]
+        started = time.perf_counter()
+        scrub_text(text)
+        # An illustrative budget: about a second on a laptop.
+        assert time.perf_counter() - started < 5.0
+
+
+# --------------------------------------------------------------------------- PEM blocks
+
+KEY_LINES = [(PEM_BODY.replace("\n", "") * 3)[index : index + 64] for index in range(0, 96, 32)]
+KEY_PEM = (
+    f"{DASHES}BEGIN RSA PRIVATE KEY{DASHES}\n"
+    + "\n".join(KEY_LINES)
+    + f"\n{DASHES}END RSA PRIVATE KEY{DASHES}\n"
+)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        json.dumps({"payload": json.dumps({"type": "service_account", "private_key": KEY_PEM})}),
+        json.dumps({"material": KEY_PEM}).replace("/", "\\/"),
+        "KEY = (\n" + "\n".join(f'    "{line}\\n"' for line in KEY_PEM.splitlines()) + "\n)\n",
+        json.dumps({"lines": KEY_PEM.splitlines()}),
+        "\n".join(f"2026-12-10T14:30:00Z DEBUG {line}" for line in KEY_PEM.splitlines()),
+        "\n".join(f"> {line}" for line in KEY_PEM.splitlines()),
+        KEY_PEM.replace("\n", "<br>"),
+    ],
+    ids=[
+        "json-in-json",
+        "escaped-slashes",
+        "string-literals",
+        "array-of-lines",
+        "log-prefix",
+        "quoted",
+        "html",
+    ],
+)
+def test_a_private_key_is_redacted_from_begin_to_end_whatever_lies_between(text: str) -> None:
+    out, report = scrub_text(text)
+    for line in KEY_LINES:
+        assert line not in out.replace("\\/", "/")
+    assert report.counts["private_key"] == 1
+
+
+def test_a_private_key_without_its_own_end_line_stops_at_its_body() -> None:
+    # The first block is cut off: the next BEGIN line comes before any END line, so the
+    # first runs over its body only and the prose after it is kept.
+    cut = f"{DASHES}BEGIN PRIVATE KEY{DASHES}\n{PEM_BODY}"
+    out, report = scrub_text(f"{cut}\n(truncated) the second one:\n{KEY_PEM}")
+    assert out == "[redacted:private_key](truncated) the second one:\n[redacted:private_key]\n"
+    assert report.counts == {"private_key": 2}
+    # An END line too far away belongs to something else.
+    far = f"{cut}\n(truncated){' filler' * 3000}\n{DASHES}END PRIVATE KEY{DASHES}"
+    assert scrub_text(far)[0].startswith("[redacted:private_key](truncated) filler")
+
+
+def test_a_megabyte_of_begin_lines_before_one_end_line_is_scrubbed_quickly() -> None:
+    begin = f"{DASHES}BEGIN PRIVATE KEY{DASHES}\n"
+    text = begin * (MAX_SCRUB_CHARS // len(begin) - 1) + f"{DASHES}END PRIVATE KEY{DASHES}"
+    started = time.perf_counter()
+    out, _ = scrub_text(text)
+    assert time.perf_counter() - started < 3.0
+    assert "PRIVATE KEY" not in out
+
+
+# --------------------------------------------------------------------------- code shapes
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        (f'    db_password: str = "{SECRET_VALUE}"', "    db_password: [redacted:api_key]"),
+        (f'const apiKey: string = "{SECRET_VALUE}";', "const apiKey: [redacted:api_key];"),
+        (f'let password: &str = "{SECRET_VALUE}";', "let password: [redacted:api_key];"),
+        (f'val clientSecret: String = "{SECRET_VALUE}"', "val clientSecret: [redacted:api_key]"),
+        (f'api_key: SecretStr = SecretStr("{SECRET_VALUE}")', "api_key: [redacted:api_key]"),
+        (f"app.secret_key = b'{SECRET_VALUE}'", "app.secret_key = b'[redacted:api_key]'"),
+        (f'PASSWORD = r"{SECRET_VALUE}"', 'PASSWORD = r"[redacted:api_key]"'),
+        (f'var password = @"{SECRET_VALUE}";', 'var password = @"[redacted:api_key]";'),
+        (f'PASSWORD = """{SECRET_VALUE}"""', 'PASSWORD = """[redacted:api_key]"""'),
+        (f'api_key = os.getenv("API_KEY", "{SECRET_VALUE}")', "api_key = [redacted:api_key]"),
+    ],
+    ids=[
+        "annotated",
+        "typescript",
+        "rust",
+        "kotlin",
+        "secret-type",
+        "bytes",
+        "raw",
+        "verbatim",
+        "triple-quoted",
+        "call-default",
+    ],
+)
+def test_typed_prefixed_and_defaulted_secret_assignments_are_redacted(text: str, expected: str) -> None:
+    assert scrub_text(text) == (expected, pii.ScrubReport(Counter({"api_key": 1})))
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "def connect(password: str = None) -> None:",
+        'if password == "":',
+        "max_tokens: int = 1024",
+    ],
+)
+def test_declarations_without_a_secret_value_pass(text: str) -> None:
+    assert scrub_text(text) == (text, pii.ScrubReport())
+
+
+# --------------------------------------------------------------------------- other shapes
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("The ledger replica is at 10.20.30.40.", "The ledger replica is at [redacted:ipv4]."),
+        ("Connect to 192.168.10.20. Then retry.", "Connect to [redacted:ipv4]. Then retry."),
+        ("tables 1.2.3.4.5 and v2.16.15.2.", "tables 1.2.3.4.5 and v2.16.15.2."),
+    ],
+    ids=["end-of-text", "end-of-sentence", "longer-dotted-numbers"],
+)
+def test_an_ipv4_address_may_end_a_sentence(text: str, expected: str) -> None:
+    assert scrub_text(text)[0] == expected
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("contact o'brien@example.com today", "contact [redacted:email] today"),
+        ("contact john.o'connor@example.com today", "contact [redacted:email] today"),
+        ("contact d\u2019arcy@example.com today", "contact [redacted:email] today"),
+        ("contact \u0930\u093e\u092e@example.com today", "contact [redacted:email] today"),
+        ("name='jane@example.com'", "name='[redacted:email]'"),
+    ],
+    ids=["apostrophe", "dotted-apostrophe", "typographic-apostrophe", "combining-mark", "quoted"],
+)
+def test_an_email_local_part_may_hold_an_apostrophe_or_a_mark(text: str, expected: str) -> None:
+    assert scrub_text(text)[0] == expected
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "GET https://localhost/sms?to=%2B14155550123&body=hi",
+        "call 415\u2013555\u20130123 today",
+        "call +1 415\u2014555\u20140123 today",
+    ],
+    ids=["url-encoded-plus", "en-dashes", "em-dashes"],
+)
+def test_phone_numbers_with_an_encoded_plus_or_unicode_dashes_are_redacted(text: str) -> None:
+    out, report = scrub_text(text)
+    assert "0123" not in out
+    assert report.counts == {"phone": 1}
+
+
+def test_scrub_keeps_every_entry_whose_key_scrubs_to_the_same_text() -> None:
+    balances = {
+        "jane@example.com": Decimal("1200.00"),
+        "john@example.com": Decimal("800.00"),
+        "ACCT-DEMO-0001": Decimal("50.00"),
+    }
+    out, report = scrub(balances)
+    assert out == {
+        "[redacted:email]": Decimal("1200.00"),
+        "[redacted:email]#2": Decimal("800.00"),
+        "ACCT-DEMO-0001": Decimal("50.00"),
+    }
+    assert report.counts == {"email": 2, "renamed": 1}
+    by_card, _ = scrub({int(CARD_TEST): "first", int(SECOND_CARD): "second"})
+    assert by_card == {"[redacted:card]": "first", "[redacted:card]#2": "second"}
+    emails, _ = scrub(frozenset({"jane@example.com", "john@example.com"}))
+    assert emails == frozenset({"[redacted:email]", "[redacted:email]#2"})

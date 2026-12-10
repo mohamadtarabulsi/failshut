@@ -1,6 +1,8 @@
 """The whole pipeline: PII -> cache guard -> breaker -> ledger row -> daily cap -> spend flag -> provider."""
 
 import asyncio
+import json
+import threading
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from decimal import Decimal
@@ -16,6 +18,7 @@ from structlog.testing import capture_logs
 from failclosed.core.clock import ManualClock
 from failclosed.core.db import SingleConnectionSource
 from failclosed.core.decimal_money import usd_to_micros
+from failclosed.llm import gateway as gateway_module
 from failclosed.llm.budgets import BudgetAlert
 from failclosed.llm.circuit_breaker import BreakerState
 from failclosed.llm.daily_cap import Reservation
@@ -32,6 +35,7 @@ from failclosed.llm.errors import (
     UnknownTierError,
 )
 from failclosed.llm.ledger import CostLedger, LedgerHold
+from failclosed.llm.pii import ScrubReport, scrub_text
 from failclosed.llm.pricing import LongContextPrice, ModelPrice, cost_usd
 from failclosed.llm.providers.fake import (
     FakeFailure,
@@ -127,6 +131,51 @@ async def test_a_long_message_of_authorization_keys_does_not_stall_the_gateway(i
     started = loop.time()
     await stack.gateway.complete(ask(("authorization=" * 15_000)[:200_000]))
     assert loop.time() - started < 5.0  # an illustrative budget, far under the old stall
+
+
+async def test_messages_are_scrubbed_off_the_event_loop(
+    infra: Fixtures, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Scrubbing a long message takes CPU time; while it runs, other tasks must keep going.
+    threads: list[int] = []
+
+    def recording_scrub(text: str) -> tuple[str, ScrubReport]:
+        threads.append(threading.get_ident())
+        return scrub_text(text)
+
+    monkeypatch.setattr(gateway_module, "scrub_text", recording_scrub)
+    stack = build_stack(*infra)
+    await stack.gateway.complete(ask("Email jane@example.com"))
+    assert threads
+    assert threading.get_ident() not in threads
+
+
+async def test_a_message_at_the_size_bound_may_grow_when_scrubbed(infra: Fixtures) -> None:
+    # A log excerpt cut to the bound: its one address grows from 8 characters to 15.
+    text = ("client 10.0.0.1 connected\n" + "GET /api/orders 200 12ms\n" * 10_000)[:200_000]
+    stack = build_stack(*infra)
+    response = await stack.gateway.complete(ask(text))
+    sent = stack.primary.calls[0].messages[0].content
+    assert sent.startswith("client [redacted:ipv4] connected\n")
+    assert len(sent) == 200_007
+    assert response.pii_redactions == 1
+
+
+async def test_secrets_inside_escaped_tool_output_never_reach_the_provider(infra: Fixtures) -> None:
+    stack = build_stack(*infra)
+    secret = "Tr0ub4dor" + "Xk9pQ2mZ"  # the shape of a password, not a password
+    body = "MIIEvQIBADANBgkqhkiG9w0B" + "AQEFAASCBKcwggSjAgEAAoIB"  # the shape of a key body
+    dashes = "-" * 5
+    key = f"{dashes}BEGIN PRIVATE KEY{dashes}\n{body}\n{body[::-1]}\n{dashes}END PRIVATE KEY{dashes}\n"
+    tool_result = json.dumps(
+        {"tool": "read_file", "content": json.dumps({"password": secret, "private_key": key})}
+    )
+    response = await stack.gateway.complete(ask(f"Here is the tool output:\n{tool_result}"))
+    sent = stack.primary.calls[0].messages[0].content
+    assert secret not in sent
+    assert body not in sent
+    assert body[::-1] not in sent
+    assert response.pii_redactions == 2
 
 
 # Illustrative rates: the long-context card doubles every rate above 2,000 prompt tokens.

@@ -228,3 +228,49 @@ def test_pii_is_refused_whatever_the_block_allows() -> None:
 def test_a_single_kind_may_be_given_as_a_string() -> None:
     text = "US equities trade from 9:30 to 16:00 ET."
     assert StaticBlockRegistry().declare("policy", text, allow="clock_time").text == text
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Unrealized P&L: -1,250.50",
+        "Realized P&L today: +3,400.00",
+        "Margin used: 45,000.00",
+        "Exposure: 2,500,000 notional",
+        "VaR (95%): 125,000",
+        "Mark-to-market: 1,234,567.00",
+        "Account ACCT-DEMO-0001 net liquidation 125,430.12",
+        "ACME closed at 101.25 yesterday",
+        "Last fill: BUY 300 ACME @ 101.25",
+        "10-year yield rose to 4.25%",
+    ],
+)
+def test_account_values_and_fills_are_refused(text: str) -> None:
+    with pytest.raises(CacheGuardError, match="live data"):
+        StaticBlockRegistry().declare("policy", text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Report realized and unrealized P&L separately.",
+        "Never let margin use exceed the configured limit.",
+        "Closed positions are listed after open ones.",
+        "Round the price to 10 decimal places at most.",
+        "Explain VaR in plain words.",
+    ],
+)
+def test_instructions_about_account_values_are_accepted(text: str) -> None:
+    assert StaticBlockRegistry().declare("policy", text).text == text
+
+
+def test_allow_none_allows_nothing() -> None:
+    assert StaticBlockRegistry().declare("policy", POLICY, allow=None).text == POLICY
+    with pytest.raises(CacheGuardError, match="live data"):
+        StaticBlockRegistry().declare("policy", "Trade from 9:30.", allow=None)
+
+
+@pytest.mark.parametrize("allow", [5, [["clock_time"]], [1, "clock_time"]])
+def test_an_allow_that_is_not_a_collection_of_kinds_is_refused(allow: object) -> None:
+    with pytest.raises(CacheGuardError, match="allow"):
+        StaticBlockRegistry().declare("policy", "Trade from 9:30.", allow=allow)  # type: ignore[arg-type]

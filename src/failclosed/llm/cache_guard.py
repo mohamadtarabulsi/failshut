@@ -26,13 +26,19 @@ amounts with a currency symbol or a currency code (``$12``, ``101.5 USD``, ``EUR
 ``BTC 97000.50``), currency pairs with a rate (``EURUSD 1.0845``), epoch timestamps
 (``1733832000``), and market and account words with a value (``Spot: 101.5``,
 ``last close 99.2``, ``bid 101``, ``NAV 101.25``, ``balance 25,000.00``,
-``trading at 101.25``, ``Positions: 300 ACME``). Plenty of live data still passes: a bare
-number (``101.5``), a percentage on its own, a ticker and a price (``ACME 101.25``), a
-value in words (``ninety-nine and a quarter``) or in a layout the patterns do not know.
-Some harmless text is refused too (``Ask 10.``, ``1/2/10``, ``Fees are $0.65 per
-contract.``); declare such a block with the kinds it may hold in ``allow``. Declaration
-guards against accidents; it does not prove a block is static. Keep live data in
-``messages``, after the cache breakpoint, where it belongs.
+``trading at 101.25``, ``Positions: 300 ACME``, ``Unrealized P&L: -1,250.50``,
+``Margin used: 45,000.00``, ``VaR (95%): 125,000``, ``ACME closed at 101.25``,
+``net liquidation 125,430.12``), and a fill written with ``@`` (``300 ACME @ 101.25``).
+Plenty of live data still passes: a bare number (``101.5``), a percentage on its own, a
+ticker and a price (``ACME 101.25``), greeks, volumes and open interest
+(``Delta 0.45``), a value in words (``ninety-nine and a quarter``) or in a layout the
+patterns do not know. Some harmless text is refused too (``Ask 10.``, ``1/2/10``,
+``Fees are $0.65 per contract.``); declare such a block with the kinds it may hold in
+``allow``. The PII check cannot be allowed, so text the scrubber mistakes for PII (a
+list of strike prices that reads as a phone number, ``Secret: never share it.``) must be
+reworded; the error names the kind. Declaration guards against accidents; it does not
+prove a block is static. Keep live data in ``messages``, after the cache breakpoint,
+where it belongs.
 """
 
 from __future__ import annotations
@@ -131,10 +137,16 @@ _DAY_OR_MONTH = r"(?:0?[1-9]|[12]\d|3[01])"
 # ("bid 101", "Equity 125000"). "Last", "rate", "yield" and "mid" with a whole number read
 # as instructions ("the last 25 messages", "until mid 2027").
 _QUOTE_WORDS = (
-    r"bid|ask|spot|close|mark|settle|price|quote|vwap|nav|equity|balance|cash|pnl"
-    r"|trad(?:ing|es|ed)|(?:portfolio|market|account)\s+value"
+    r"bid|ask|spot|clos(?:e|ed|ing)|mark|settle|price|quote|vwap|nav|equity|balance|cash"
+    r"|pnl|p&l|p/l|margin|exposure|notional|fill(?:ed|s)?|trad(?:ing|es|ed)"
+    r"|(?:portfolio|market|account)\s+value|net\s+liq(?:uidation)?(?:\s+value)?|mark[\s-]+to[\s-]+market"
+    r"|(?-i:VaR|VAR)"
 )
 _MARKET_WORDS = rf"{_QUOTE_WORDS}|last|rate|yield|mid"
+# Between a market word and its value: a qualifier in parentheses ("VaR (95%): 125,000")
+# and filler words ("P&L today: +3,400.00", "Margin used: 45,000.00", "yield rose to 4.25").
+_QUALIFIER = r"(?:\s*\([^()\n]{1,20}\))?"
+_FILLER = r"(?:\s+(?:price|is|was|at|of|to|now|today|used|rose|fell)\b)*"
 
 _LIVE_VALUE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("iso_timestamp", re.compile(r"\b\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2})?")),
@@ -176,16 +188,20 @@ _LIVE_VALUE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ),
     (
         "labelled_number",
-        re.compile(rf"(?i)\b(?:{_QUOTE_WORDS}|last|buying power|positions?|holdings?)\b\s*[:=]\s*[-+]?\d"),
+        re.compile(
+            rf"(?i)\b(?:{_QUOTE_WORDS}|last|buying power|positions?|holdings?)\b{_QUALIFIER}\s*[:=]\s*[-+]?\d"
+        ),
     ),
     (
         # A market word and a number: "last close 99.2", "spot is 101.5", "Rate: 4.25%",
         # "bid 101". A whole number followed by a word ("ask 2 questions") is an instruction.
+        # Also a quantity, a ticker and a price after "@" ("300 ACME @ 101.25").
         "market_number",
         re.compile(
-            rf"(?i)\b(?:(?:{_MARKET_WORDS})\b(?:\s+(?:price|is|was|at|of)\b)*\s*[:=]?\s*[-+]?\d[\d,]*\.\d"
-            rf"|(?:{_QUOTE_WORDS})\b(?:\s+(?:price|is|was|at|of)\b)*\s+[-+]?\d[\d,]*\d"
-            r"(?![\d,]|\.\d|\s*[A-Za-z]))"
+            rf"(?i)\b(?:(?:{_MARKET_WORDS})\b{_QUALIFIER}{_FILLER}\s*[:=]?\s*[-+]?\d[\d,]*\.\d"
+            rf"|(?:{_QUOTE_WORDS})\b{_QUALIFIER}{_FILLER}\s+[-+]?\d[\d,]*\d"
+            r"(?![\d,]|\.\d|\s*[A-Za-z])"
+            r"|\d[\d,]*(?:\.\d+)?\s+(?-i:[A-Z][A-Z0-9.]{0,9})\s*@\s*\d)"
         ),
     ),
     # EURUSD 1.0845, EUR/USD 1.08
@@ -259,6 +275,18 @@ def _field_value_violations(fields: Mapping[str, object]) -> list[str]:
     ]
 
 
+def _allowed_kinds(name: str, allow: Collection[str] | None) -> frozenset[object]:
+    """The live-data kinds ``allow`` names: one kind, a collection of them, or ``None``."""
+    try:
+        allowed: frozenset[object] = frozenset([allow] if isinstance(allow, str) else allow or ())
+    except TypeError:
+        raise CacheGuardError(f"static block {name!r}: allow must be a collection of kinds") from None
+    unknown = sorted(allowed - LIVE_DATA_KINDS, key=repr)
+    if unknown:
+        raise CacheGuardError(f"static block {name!r} allows unknown live-data kinds: {unknown}")
+    return allowed
+
+
 def live_data_findings(text: str) -> list[str]:
     """Return the kinds of live data found in ``text``.
 
@@ -284,7 +312,7 @@ class StaticBlockRegistry:
         text: str,
         *,
         fields: Mapping[str, str] | None = None,
-        allow: Collection[str] = (),
+        allow: Collection[str] | None = (),
     ) -> StaticBlock:
         """Declare a static block, optionally rendered from named fields.
 
@@ -295,25 +323,22 @@ class StaticBlockRegistry:
                 a value must be a string that does not read as a number, a date or a time.
             allow: Live-data kinds (from :data:`LIVE_DATA_KINDS`) this block's text may
                 hold, after a review that it is fixed text: ``("clock_time",)`` for
-                ``US equities trade from 9:30 to 16:00 ET.`` Field names, field values
-                and PII are checked whatever it says.
+                ``US equities trade from 9:30 to 16:00 ET.`` ``None`` allows none. Field
+                names, field values and PII are checked whatever it says.
 
         Returns:
             The declared block.
 
         Raises:
-            CacheGuardError: The name is invalid or taken, ``allow`` names an unknown kind,
-                a field name or value looks live, or the text holds live data that
-                ``allow`` does not name, or PII.
+            CacheGuardError: The name is invalid or taken, ``allow`` is not a collection of
+                kinds or names an unknown kind, a field name or value looks live, or the
+                text holds live data that ``allow`` does not name, or PII.
         """
         if not _NAME_RE.match(name):
             raise CacheGuardError(f"invalid static block name {name!r}")
         if name in self._blocks:
             raise CacheGuardError(f"static block {name!r} already declared")
-        allowed = frozenset([allow] if isinstance(allow, str) else allow)
-        unknown = sorted(allowed - LIVE_DATA_KINDS)
-        if unknown:
-            raise CacheGuardError(f"static block {name!r} allows unknown live-data kinds: {unknown}")
+        allowed = _allowed_kinds(name, allow)
         rendered = text
         if fields is not None:
             bad = _field_name_violations(fields)

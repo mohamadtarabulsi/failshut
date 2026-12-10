@@ -1,4 +1,4 @@
-"""PII and secret scrubbing for every outbound prompt.
+r"""PII and secret scrubbing for every outbound prompt.
 
 This is best-effort defence in depth, not a guarantee. It catches the common shapes of
 personal data and credentials that end up in prompts by accident; it does not stop a
@@ -17,17 +17,25 @@ form (fullwidth letters and digits, mathematical letters, the ``fi`` ligature). 
 other code point is copied as it is, so the shadow is at most twice as long as the text.
 When the text holds a format character, a second shadow is built in which each one
 becomes a space instead: the first finds a value split by one (``4111<ZWSP>1111...``),
-the second a value glued to a word by one (``the<ZWSP>AKIA...``). An index map leads each
-shadow position back to the original. Every rule below is matched on every shadow.
-Overlapping matches are merged into one span of the original, labelled by the match that
-starts first (then the longest, then the rule listed first), and replaced, including any
-invisible characters inside it.
+the second a value glued to a word by one (``the<ZWSP>AKIA...``). When the text holds a
+backslash, a third shadow reads it as escaped text (a JSON string, a structured log
+record, a string literal, or one of those inside another): every backslash is dropped
+and an escaped ``n``, ``r`` or ``t`` becomes that line break or tab, so
+``{\"password\": \"...\"}`` reads as ``{"password": "..."}`` and the ``n`` of ``\n``
+is not glued to the value after it. An index map leads each shadow position back to the
+original. Every rule below is matched on every shadow. A match takes in the backslashes
+right before it (so no ``\[redacted:...]`` is left), and overlapping matches are merged
+into one span of the original, labelled by the match that starts first (then the
+longest, then the rule listed first), and replaced, including any invisible characters
+inside it.
 
 The scan is then repeated on its own output until it finds nothing, so a value glued to
 one redacted before it (``123-45-6789sk-...``) is found as well, and scrubbing scrubbed
-text changes nothing. A later scan may take an earlier placeholder into a longer span.
-Text that still holds new matches after :data:`MAX_SCRUB_PASSES` scans (a chain of
-values glued to each other) is replaced whole by ``[redacted:unsettled]``.
+text changes nothing (while the scrubbed text stays within :data:`MAX_SCRUB_CHARS`: a
+placeholder is longer than most values it replaces, and text that grows past the bound
+is cut again). A later scan may take an earlier placeholder into a longer span. Text that
+still holds new matches after :data:`MAX_SCRUB_PASSES` scans (a chain of values glued to
+each other) is replaced whole by ``[redacted:unsettled]``.
 
 ============  ==========================================================================
 kind          covered shapes
@@ -41,8 +49,14 @@ api_key       the value after a secret-named key: ``api_key=...``, ``secret: ...
               api key, access/secret/private/signing/encryption key, secret, token,
               password, passwd or passphrase. A quoted value may contain spaces and escaped
               quotes and ends at its closing quote on the same line (without one, only its
-              first word counts); an unquoted value ends at the first space, quote, comma,
-              semicolon or brace. The value may start on the next line when the key's line
+              first word counts); it may be a prefixed or triple-quoted literal
+              (``b'...'``, ``r"..."``, C# ``@"..."``, ``'''...'''``). An unquoted value ends
+              at the first space, quote, comma, semicolon or brace; one that holds an
+              opening parenthesis is a call, and the rest of its line goes with it
+              (``os.getenv("API_KEY", "...")``). In a typed declaration
+              (``apiKey: string = "..."``, ``password: &str = ...``,
+              ``api_key: SecretStr = SecretStr("...")``) the type and the value after ``=``
+              are redacted together. The value may start on the next line when the key's line
               ends at the separator or at a YAML block indicator (``|``, ``>-``), and the
               next line is indented and holds only the value. A lone ``None``, ``null``,
               ``nil``, ``undefined``, ``true``, ``false``, ``enabled`` or ``disabled`` is
@@ -59,13 +73,18 @@ secret_token  prefixed keys and tokens: ``sk-...``, ``sk_live_``/``sk_test_``/
               ``whsec_``
 aws_key       ``AKIA``/``ASIA`` + 16 upper-case alphanumerics
 private_key   a PEM private-key block: ``-----BEGIN ... PRIVATE KEY-----`` (RSA, EC,
-              OPENSSH, ENCRYPTED, PGP ... ``BLOCK``) through its ``-----END ...-----``
-              line, header lines (``Proc-Type:``) included, with real line breaks or
-              escaped ones (a backslash and ``n``, as in a JSON string). Without an END
-              line it runs to the first character that cannot be in the block (anything
-              but base64 characters, white space, line breaks and header lines)
+              OPENSSH, ENCRYPTED, PGP ... ``BLOCK``) through the next
+              ``-----END ... PRIVATE KEY-----`` line, whatever lies between (escaped line
+              breaks and quotes of a JSON string, string literals joined across lines, a
+              prefix on every log line, ``<br>`` breaks), as long as no other BEGIN line
+              comes first and the END line starts within 16 KiB (an illustrative bound).
+              Without such an END line it runs to the first character that cannot be in
+              the block (anything but base64 characters, white space, escaped or real
+              line breaks and header lines such as ``Proc-Type:``)
 email         bounded-length local part (64) and labels, letters of any script, ``@`` or
-              its URL form ``%40``; found from each ``@``, so linear time
+              its URL form ``%40``; found from each ``@``, so linear time. The local part
+              may hold ``_.%+-``, combining marks and an apostrophe between two letters
+              (``o'brien``); letters written as JSON escapes (``jos\u00e9@``) count too
 ssn           ``123-45-6789`` or ``123 45 6789`` (SSA-invalid area/group/serial excluded),
               also with a dash right before or after it (``SSN-123-45-6789``) but not one
               that joins it to more digits
@@ -80,13 +99,16 @@ card          13-19 digits, Luhn-checked, alone or in groups joined by one or tw
               window must start like a payment card number: not with 0 or 7, with 1 only
               when 15 digits long, with 2 only in 2200-2204 or 2221-2720, and with 4 when
               13 digits long.
-ipv4          dotted quad with octets 0-255, not right after ``v`` or ``version ``
+ipv4          dotted quad with octets 0-255, not right after ``v`` or ``version ``; a
+              full stop may end it, but not join it to more digits (``1.2.3.4.5``)
 phone         US: ``(555) 123-4567``, ``555-123-4567``, ``555.123.4567``, ``555 123 4567``,
               with an optional ``1``/``+1``; ten digits with no separator only in the NANP
               shape (area code and exchange start with 2-9). International with a country
               code: 10-15 digits written together, or 8-15 with single spaces, dots or
               dashes and a trunk prefix or area code in parentheses (``+44 20 7946 0123``,
-              ``+44 (0)20 7946 0123``). Never part of a decimal number (``+152340.25``).
+              ``+44 (0)20 7946 0123``). Any dash counts (en and em dashes too), and the
+              plus sign may be written ``%2B`` (``?to=%2B14155550123``). Never part of a
+              decimal number (``+152340.25``).
 ============  ==========================================================================
 
 Not covered, and passed through unchanged:
@@ -100,47 +122,72 @@ Not covered, and passed through unchanged:
   or 7 (some fleet and fuel cards), with 1 and not 15 digits long, with 2 outside the two
   ranges, and 13-digit numbers that do not start with 4;
 * US phone numbers written as ten digits with no separator outside the NANP shape
-  (``5551234567``), and international ones of fewer than ten digits written together;
-* secrets in free text (``the password is hunter2``), in XML elements, inside URLs
-  (``scheme://user:password@host``), in PEM blocks other than private keys (a
-  certificate or a public key is not a secret), or after a key whose name ends
-  otherwise (``SECRET_KEY_BASE=``, ``session=``, cookies), is written in one case with no
-  separator (``DBPASSWORD``) or with more than one space (``API  Key``); and tokens with
-  prefixes other than those listed;
+  (``5551234567``), or with other separators (``212/555-0123``, ``(212)-555-0123``,
+  ``212 - 555 - 0123``, form-encoded ``212+555+0123``), and international ones of fewer
+  than ten digits written together;
+* secrets in free text (``the password is hunter2``), in XML elements, HTML attributes or
+  markdown table cells, in command-line flags (``curl -u user:password``,
+  ``-pPASSWORD``), inside URLs (``scheme://user:password@host``), in PEM blocks other
+  than private keys (a certificate or a public key is not a secret), or after a key whose
+  name ends otherwise (``SECRET_KEY_BASE=``, ``session=``, cookies), is written in one case
+  with no separator (``DBPASSWORD``) or with more than one space (``API  Key``); and
+  tokens with prefixes other than those listed;
+* PEM headers in lower case, with other than five dashes, or with more than three words
+  before ``PRIVATE KEY``;
 * the rest of an unquoted value after its first space, of an unclosed quoted value after
   its first word, and of any value that continues on the next line (a YAML block keeps
-  only its first line); a value on the next line that is not indented or shares that line
-  with other text;
-* emails written out in words (``jane at example dot com``), and the start of a local
-  part longer than 64 characters;
+  only its first line, and a call only the arguments on its first line); a value on the
+  next line that is not indented or shares that line with other text, and a
+  triple-quoted value that starts on the next line;
+* percent-encoded text other than ``%40`` in an email and ``%2B`` in a phone number
+  (``api_key%3D...``), and JSON ``\uXXXX`` escapes of anything but a letter in an email
+  (an SSN with ``\u00a0`` between its groups);
+* a token, a JWT or a phone number glued to a word by an underscore, which includes
+  markdown emphasis written with underscores (``_sk-..._``);
+* emails written out in words (``jane at example dot com``), the start of a local part
+  longer than 64 characters, and of one with punctuation other than the above
+  (``first&last@``, ``a/b@``, ``jane=doe@``: the part after it is redacted);
 * look-alike letters from other scripts (Cyrillic small a, U+0430, is not Latin ``a``),
   invisible code points that are not format characters (fillers, and combining marks
-  outside U+0300-U+036F), compatibility forms that are not short ASCII (``1/2`` written
-  as one code point), and a value with a format character inside it that another one
-  also glues to a word or number.
+  outside U+0300-U+036F except in an email's local part), compatibility forms that are
+  not short ASCII (``1/2`` written as one code point), and a value with a format
+  character inside it that another one also glues to a word or number.
 
 It also errs the other way: a value after a secret-named key is redacted even when it is
-harmless (``token = get_token()``, ``max_token=1024``, ``Secret Key: rotate monthly``);
-a Luhn-valid number with a card prefix is redacted whatever it really is; a list of
-numbers joined by spaces or dashes can hold a window that passes the checks by chance,
-which is redacted too; and a phone shape is redacted whatever it is. Measured on
+harmless (``token = get_token()``, ``max_token=1024``, ``Secret Key: rotate monthly``),
+a call takes the rest of its line with it, and a typed declaration loses its type too
+(``apiKey: string = ...``); a PEM private-key block takes everything up to its END line,
+up to 16 KiB of other text included; the escaped-text shadow reads every backslash as an
+escape, so ``C:\new`` holds a line break there; a Luhn-valid number with a card prefix is
+redacted whatever it really is; a list of numbers joined by spaces or dashes can hold a
+window that passes the checks by chance, which is redacted too; and a phone shape is
+redacted whatever it is. Measured on
 synthetic financial text (rates are of lines altered, and illustrative): six
 space-separated four-digit index levels on a line, 27%; rows of five four-digit numbers
 aligned with two spaces, 13.5%; random 16-digit order ids, 6.6% (card); random ten-digit
 order ids or volumes, about 70% (phone, NANP-shaped); dotted quads that are not
-addresses (``2.16.15.2``), always (ipv4); hex hashes and UUIDs, under 0.5% (a digit run
-inside them). Epoch seconds and milliseconds, ISO timestamps, prices, signed P&L,
-comma-formatted amounts, option symbols, ``ACCT-DEMO-0001`` style ids and short quantity
-lists were not altered.
+addresses (``2.16.15.2``), always (ipv4), also at the end of a sentence; hex hashes and
+UUIDs, under 0.5% (a digit run inside them). Epoch seconds and milliseconds, ISO
+timestamps, prices, signed P&L, comma-formatted amounts, option symbols,
+``ACCT-DEMO-0001`` style ids, short quantity lists, certificates and public keys (also
+inside JSON strings) were not altered.
+
+The cost is linear in the length of the text, and grows with the number of shadows and
+scans. Measured on one laptop core (illustrative): ordinary prose, logs and JSON take
+0.1 to 1 s per MiB; the worst inputs found, chains of glued values that need every scan
+in text holding both format characters and backslashes, about 6 s per MiB. The gateway
+scrubs in a worker thread, so the event loop keeps running meanwhile.
 
 :func:`scrub` walks nested payloads and **never raises**. It only descends into exact
 ``dict``/``list``/``tuple``/``set``/``frozenset`` structures via the built-in methods
 (user code such as an overridden ``items()`` or ``__str__`` is never run). Anything it
 cannot inspect is replaced by a placeholder rather than passed through. Cycles and
 excessive depth are cut. A whole number that reads as a card or a phone number is
-replaced by its placeholder string; other numbers pass unchanged. Strings longer than
-1 Mi code points (:data:`MAX_SCRUB_CHARS`) are truncated before scanning, which bounds
-the work; the dropped tail is never sent.
+replaced by its placeholder string; other numbers pass unchanged. Two dict keys (or set
+elements) that scrub to the same string are kept apart, the later one with a suffix
+(``[redacted:email]#2``), and counted as ``renamed``: no entry is merged into another.
+Strings longer than 1 Mi code points (:data:`MAX_SCRUB_CHARS`) are truncated before
+scanning, which bounds the work; the dropped tail is never sent.
 """
 
 from __future__ import annotations
@@ -267,22 +314,35 @@ def _shadow(text: str, folds: dict[str, str]) -> _Shadow:
     return _Shadow(text.translate(table) if table else text, starts, origins, lengths)
 
 
+def _with_escaped_breaks(text: str) -> str:
+    r"""``text`` with the letter of each escaped break (``\n``, ``\r``, ``\t``) made that break.
+
+    Each replacement is one code point for one, so every position stays where it was.
+    """
+    return text.replace("\\n", "\\\n").replace("\\r", "\\\r").replace("\\t", "\\\t")
+
+
 def _shadows(text: str) -> tuple[_Shadow, ...]:
     """The shadow copies of ``text`` that the rules are matched on.
 
     The first drops format characters, so a value split by one is whole. When the text
     holds any, a second turns each into a space instead, so a value glued to a word or a
-    number by one still starts and ends at a boundary.
+    number by one still starts and ends at a boundary. When the text holds a backslash, a
+    third reads it as escaped text (a JSON string, a log record, a string literal, or any
+    of those inside another): every backslash is dropped, and an escaped ``n``, ``r`` or
+    ``t`` becomes the break it stands for.
     """
-    if text.isascii():  # ASCII folds to itself
-        return (_shadow(text, {}),)
-    chars = set(text)
-    _learn_folds(chars)
-    folds = {char: _FOLDS[ord(char)] for char in chars if ord(char) in _FOLDS}
-    if "" not in folds.values():
-        return (_shadow(text, folds),)
-    spaced = {char: fold or " " for char, fold in folds.items()}
-    return _shadow(text, folds), _shadow(text, spaced)
+    folds: dict[str, str] = {}
+    if not text.isascii():  # ASCII folds to itself
+        chars = set(text)
+        _learn_folds(chars)
+        folds = {char: _FOLDS[ord(char)] for char in chars if ord(char) in _FOLDS}
+    shadows = [_shadow(text, folds)]
+    if "" in folds.values():
+        shadows.append(_shadow(text, {char: fold or " " for char, fold in folds.items()}))
+    if "\\" in text:
+        shadows.append(_shadow(_with_escaped_breaks(text), {**folds, "\\": ""}))
+    return tuple(shadows)
 
 
 # --------------------------------------------------------------------------- rules
@@ -306,12 +366,31 @@ _NOT_A_LITERAL = r"(?!(?:none|null|nil|true|false|undefined|enabled|disabled)(?:
 _BLOCK_INDICATOR = r"(?:[|>][1-9+-]{0,2}[ \t]*(?=\r?\n))?"
 _NEXT_LINE = r"(?P<next_line>\r?\n[ \t]+(?![A-Za-z_][\w.-]*[ \t]*[:=]))?"
 _WHOLE_LINE = r"(?(next_line)(?=[ \t]*(?:\r?\n|$)))"
+# A string literal may carry a prefix (``b"..."``, ``r'...'``, ``f"..."``, C# ``@"..."``) and be
+# triple-quoted (``"""..."""``); the value is what lies inside the innermost quotes.
+_LITERAL_START = r"(?:[bBrRuUfF]{1,2}|@)?"
+_DOUBLE_QUOTED = r"(?:[^\"\\\n]|\\.)+"
+_SINGLE_QUOTED = r"(?:[^'\\\n]|\\.)+"
+# An unquoted value. One that holds an opening parenthesis is a call, and the rest of its
+# line goes with it, so a default argument (``os.getenv("API_KEY", "...")``) is covered.
+_BARE_VALUE = r"(?=[^\s\"',;{}]{4})[^\s\"',;{}(]*+(?:\([^\r\n]*+)?"
+# A type annotation between the key and ``=`` (``apiKey: string = "..."``, ``password: &str
+# = "..."``, ``api_key: SecretStr = SecretStr("...")``): the type and the value are redacted
+# together. A type of up to 60 characters is looked for (an illustrative bound).
+_TYPE = r"&?(?:'[A-Za-z_]\w*[ \t]+)?[A-Za-z_][\w.:\[\]<>|,?& \t]{0,60}?"
+_TYPED_VALUE = (
+    rf"{_TYPE}[ \t]*=(?![=>])[ \t]*"
+    rf"(?:{_LITERAL_START}\"{_NOT_A_PLACEHOLDER}{_DOUBLE_QUOTED}\""
+    rf"|{_LITERAL_START}'{_NOT_A_PLACEHOLDER}{_SINGLE_QUOTED}'"
+    rf"|{_NOT_A_PLACEHOLDER}{_NOT_A_LITERAL}{_BARE_VALUE})"
+)
 _API_KEY_RE = re.compile(
     rf"(?i){_KEY_NAME_START}{_KEY_NAME_ENDINGS}{_KEY_SEPARATOR}{_BLOCK_INDICATOR}{_NEXT_LINE}"
-    rf"(?:\"{_NOT_A_PLACEHOLDER}(?P<double>(?:[^\"\\\n]|\\.)+)\""
-    rf"|'{_NOT_A_PLACEHOLDER}(?P<single>(?:[^'\\\n]|\\.)+)'"
-    rf"|[\"']{_NOT_A_PLACEHOLDER}(?P<unclosed>[^\s\"',;{{}}]{{4,}})"
-    rf"|{_NOT_A_PLACEHOLDER}{_NOT_A_LITERAL}(?P<bare>[^\s\"',;{{}}]{{4,}})){_WHOLE_LINE}"
+    rf"(?:{_NOT_A_PLACEHOLDER}{_NOT_A_LITERAL}(?P<typed>{_TYPED_VALUE})"
+    rf"|{_LITERAL_START}(?:\"\"(?=\"))?\"{_NOT_A_PLACEHOLDER}(?P<double>{_DOUBLE_QUOTED})\""
+    rf"|{_LITERAL_START}(?:''(?='))?'{_NOT_A_PLACEHOLDER}(?P<single>{_SINGLE_QUOTED})'"
+    rf"|{_LITERAL_START}[\"']{_NOT_A_PLACEHOLDER}(?P<unclosed>[^\s\"',;{{}}]{{4,}})"
+    rf"|{_NOT_A_PLACEHOLDER}{_NOT_A_LITERAL}(?P<bare>{_BARE_VALUE})){_WHOLE_LINE}"
 )
 # With a known scheme any credential counts; without one, only a token-like value does
 # (12+ token characters with a digit, then only ``=`` padding, not followed by a call's
@@ -341,18 +420,26 @@ _SECRET_TOKEN_RE = re.compile(
     r")"
 )
 _AWS_KEY_RE = re.compile(r"(?<![A-Za-z0-9])(?:AKIA|ASIA)[A-Z0-9]{16}(?![A-Za-z0-9])")
-# A PEM private-key block. The body is white space or escaped line breaks (``\n`` in a JSON
-# string), header lines (``Proc-Type: 4,ENCRYPTED``) and base64 runs. Every part is
-# possessive, so a block without an END line costs linear time.
+# A PEM private-key block runs from its BEGIN line to the next END line, whatever lies
+# between (quotes and escapes of a JSON string, string literals joined across lines, a
+# prefix on every log line), provided no other BEGIN line comes first and the END line is
+# at most _PEM_REACH characters on. Without one, the block runs over what a key body holds:
+# white space or escaped line breaks (``\n`` in a JSON string), header lines
+# (``Proc-Type: 4,ENCRYPTED``) and base64 runs. Every part is possessive, so that costs
+# linear time.
 _PEM_LABEL = r"(?:[A-Z0-9]+ ){0,3}PRIVATE KEY(?: BLOCK)?"
-_PEM_KEY_RE = re.compile(
-    rf"-----BEGIN {_PEM_LABEL}-----"
+_PEM_BEGIN_RE = re.compile(rf"-----BEGIN {_PEM_LABEL}-----")
+_PEM_END_RE = re.compile(rf"-----END {_PEM_LABEL}-----")
+_PEM_BODY_RE = re.compile(
     r"(?:\s++|\\[rn]|[A-Za-z][A-Za-z0-9-]*+:(?:[^\r\n\\]++|\\(?![rn]))*+|[A-Za-z0-9+/=]++)*+"
     rf"(?:-----END {_PEM_LABEL}-----)?"
 )
+# Room for an RSA-4096 key escaped twice, with a prefix on every line (illustrative).
+_PEM_REACH = 16 * 1024
 # Emails are found from each ``@``, or ``%40`` (an ``@`` written in a URL): the labels
-# after it, then up to 64 local-part characters before it. Letters of any script, and the
-# combining accents of U+0300-U+036F, count in both.
+# after it, then up to 64 local-part characters before it. Letters of any script count in
+# both, with the combining accents of U+0300-U+036F in the domain and any combining mark in
+# the local part.
 _EMAIL_AT_RE = re.compile(r"@|%40")
 _EMAIL_DOMAIN_RE = re.compile(r"(?:[\w\-\u0300-\u036f]{1,63}\.){1,8}[^\W\d_]{2,24}")
 _EMAIL_LOCAL_MAX = 64  # illustrative; the longest local part the email standard allows
@@ -375,24 +462,30 @@ _DIGIT_RUN_RE = re.compile(
 )
 _DIGIT_GROUP_RE = re.compile(r"\d+")
 _OCTET = r"(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)"
-# Not right after a ``v`` or ``version ``: ``v2.16.15.2`` is a release, not an address.
-_IPV4_RE = re.compile(rf"(?<![\d.vV])(?<!(?i:version) ){_OCTET}(?:\.{_OCTET}){{3}}(?![\d.])")
+# Not right after a ``v`` or ``version ``: ``v2.16.15.2`` is a release, not an address. A
+# full stop may end it (the end of a sentence) but not join it to more digits (``1.2.3.4.5``).
+_IPV4_RE = re.compile(rf"(?<![\d.vV])(?<!(?i:version) ){_OCTET}(?:\.{_OCTET}){{3}}(?!\.?\d)")
 _US_START = r"(?<![\w+])(?<!\d\.)"
+# A plus sign, or its URL form (``%2B``, as in ``?to=%2B14155550123``).
+_PLUS = r"(?:\+|%2[Bb])"
+# Between digit groups: a space, a dot or any dash (``212-555-0123``, or en dashes).
+_PHONE_SEP = rf"[ .{_DASHES}]"
 _PHONE_RE = re.compile(
     # US: ``(555) 123-4567``, ``555-123-4567``, ``555.123.4567``, ``555 123 4567``, with an
     # optional ``1`` or ``+1`` in front. Ten digits with no separator count only in the
     # shape of a NANP number (area code and exchange start with 2-9), so epoch seconds,
     # which start with 1, are left alone. Never part of a decimal number. An opening
     # parenthesis is boundary enough, whatever stands before it.
-    rf"(?:{_US_START}\+?1[ .-]?)?\(\d{{3}}\)\s?\d{{3}}[ .-]?\d{{4}}(?!\d)(?!\.\d)"
-    rf"|{_US_START}(?:\+?1[ .-]?)?(?:\d{{3}}[ .-]\d{{3}}[ .-]?|\d{{6}}[ .-]|[2-9]\d{{2}}[2-9]\d{{2}})"
+    rf"(?:{_US_START}{_PLUS}?1{_PHONE_SEP}?)?\(\d{{3}}\)\s?\d{{3}}{_PHONE_SEP}?\d{{4}}(?!\d)(?!\.\d)"
+    rf"|{_US_START}(?:{_PLUS}?1{_PHONE_SEP}?)?"
+    rf"(?:\d{{3}}{_PHONE_SEP}\d{{3}}{_PHONE_SEP}?|\d{{6}}{_PHONE_SEP}|[2-9]\d{{2}}[2-9]\d{{2}})"
     r"\d{4}(?!\d)(?!\.\d)"
     # International, with a country code: 10-15 digits written together (``+14155550123``),
     # or 8-15 digits with single separators between them, a trunk prefix or an area code
     # in parentheses (``+44 20 7946 0123``, ``+44 (0)20 7946 0123``, ``+49-30-1234-5678``).
     # A signed decimal (``+152340.25``) is not a phone number.
-    r"|(?<![\w+])\+(?!\d+\.\d+(?![ .-]?\d))[1-9]"
-    r"(?:\d{9,14}|(?=\d{0,13}[ .()-]\(?\d)(?:\)?[ .-]?\(?\d){7,14})(?!\d)(?!\.\d)"
+    rf"|(?<![\w+]){_PLUS}(?!\d+\.\d+(?!{_PHONE_SEP}?\d))[1-9]"
+    rf"(?:\d{{9,14}}|(?=\d{{0,13}}[ .(){_DASHES}]\(?\d)(?:\)?{_PHONE_SEP}?\(?\d){{7,14}})(?!\d)(?!\.\d)"
 )
 
 _Span = tuple[int, int]
@@ -529,8 +622,14 @@ def _cards_among(text: str, groups: list[_Span]) -> Iterator[_Span]:
 
 
 def _in_email_local_part(char: str) -> bool:
-    """Whether ``char`` may stand in an email's local part: a word character, ``.%+-`` or an accent."""
-    return char.isalnum() or char in "_.%+-" or "\u0300" <= char <= "\u036f"
+    """Whether ``char`` may stand in an email's local part: a word character, ``.%+-`` or a mark."""
+    return char.isalnum() or char in "_.%+-" or unicodedata.category(char).startswith("M")
+
+
+# An apostrophe counts in a local part between two of its letters (``o'brien``), never at its
+# start, so ``name='jane@...'`` keeps its quote. A character after a backslash is escaped
+# (the ``n`` of ``\n``) and is never part of it.
+_EMAIL_APOSTROPHES = "'\u2019"
 
 
 def _find_emails(text: str) -> Iterator[_Span]:
@@ -543,11 +642,47 @@ def _find_emails(text: str) -> Iterator[_Span]:
         if domain is None:
             continue
         start, limit = at.start(), max(floor, at.start() - _EMAIL_LOCAL_MAX)
-        while start > limit and _in_email_local_part(text[start - 1]):
+        while (
+            start > limit
+            and (start < 2 or text[start - 2] != "\\")
+            and (
+                _in_email_local_part(text[start - 1])
+                or (
+                    text[start - 1] in _EMAIL_APOSTROPHES
+                    and start - 1 > limit
+                    and text[start - 2].isalnum()
+                    and start < at.start()
+                )
+            )
+        ):
             start -= 1
         if start < at.start():
             yield start, domain.end()
             floor = domain.end()
+
+
+def _find_private_keys(text: str) -> Iterator[_Span]:
+    """PEM private-key blocks, each from its BEGIN line to its END line or over its body.
+
+    Each search for an END line starts past the last one found, so the cost stays linear
+    however many BEGIN lines the text holds.
+    """
+    begins = list(_PEM_BEGIN_RE.finditer(text))
+    end: re.Match[str] | None = None
+    searched = False
+    floor = 0
+    for index, begin in enumerate(begins):
+        if begin.start() < floor:
+            continue
+        if not searched or (end is not None and end.start() < begin.end()):
+            end, searched = _PEM_END_RE.search(text, begin.end()), True
+        following = begins[index + 1].start() if index + 1 < len(begins) else len(text)
+        if end is not None and end.start() <= following and end.start() - begin.end() <= _PEM_REACH:
+            floor = end.end()
+        else:
+            body = _PEM_BODY_RE.match(text, begin.end())
+            floor = body.end() if body is not None else begin.end()
+        yield begin.start(), floor
 
 
 def _find_cards(text: str) -> Iterator[_Span]:
@@ -561,13 +696,13 @@ def _find_cards(text: str) -> Iterator[_Span]:
 
 # Listed in priority order: on a tie (same start, same length) the earlier rule names the span.
 _RULES: tuple[tuple[str, Callable[[str], Iterator[_Span]]], ...] = (
-    ("api_key", _regex_finder(_API_KEY_RE, "double", "single", "unclosed", "bare")),
+    ("api_key", _regex_finder(_API_KEY_RE, "typed", "double", "single", "unclosed", "bare")),
     ("auth_header", _regex_finder(_AUTH_HEADER_RE, "value", "bare")),
     ("auth_header", _regex_finder(_BEARER_RE, "value")),
     ("jwt", _regex_finder(_JWT_RE)),
     ("secret_token", _regex_finder(_SECRET_TOKEN_RE)),
     ("aws_key", _regex_finder(_AWS_KEY_RE)),
-    ("private_key", _regex_finder(_PEM_KEY_RE)),
+    ("private_key", _find_private_keys),
     ("email", _find_emails),
     ("ssn", _regex_finder(_SSN_RE)),
     ("card", _find_cards),
@@ -576,20 +711,38 @@ _RULES: tuple[tuple[str, Callable[[str], Iterator[_Span]]], ...] = (
 )
 
 
+# The most backslashes a span takes in before it: enough for a value escaped three times
+# (an illustrative bound).
+_MAX_ESCAPES = 16
+
+
+def _escape_start(text: str, start: int) -> int:
+    r"""Where a span starting at ``start`` begins once the backslashes right before it join it.
+
+    A backslash escapes the character after it, so one left in front of a placeholder would
+    escape the placeholder's bracket instead (``\[redacted:email]``). It goes with the span.
+    """
+    floor = max(0, start - _MAX_ESCAPES)
+    while start > floor and text[start - 1] == "\\":
+        start -= 1
+    return start
+
+
 def _redactions(text: str) -> list[tuple[int, int, str]]:
     """Every rule's matches on every shadow of ``text``, as merged spans of ``text``.
 
-    Overlapping matches are merged into one span, labelled by the match that starts first,
-    then the longest, then the rule listed first. Every match of every rule lies wholly
-    inside one returned span.
+    A match takes in the backslashes right before it. Overlapping matches are merged into
+    one span, labelled by the match that starts first, then the longest, then the rule
+    listed first. Every match of every rule lies wholly inside one returned span.
     """
     found = sorted(
-        (first, first - stop, priority, kind)
+        (begin, begin - stop, priority, kind)
         for shadow in _shadows(text)
         for priority, (kind, finder) in enumerate(_RULES)
         for start, end in finder(shadow.text)
         if end > start
         for first, stop in (shadow.original_span(start, end),)
+        for begin in (_escape_start(text, first),)
     )
     spans: list[tuple[int, int, str]] = []
     for start, negative_length, _, kind in found:
@@ -711,23 +864,51 @@ def _walk(value: object, report: ScrubReport, *, depth: int, seen: set[int]) -> 
 
 def _walk_container(value: object, report: ScrubReport, *, depth: int, seen: set[int]) -> object:
     nxt = depth + 1
+    suffixes: Counter[str] = Counter()
     if issubclass(type(value), dict):
         pairs = dict.items(cast(dict[object, object], value))
-        return {_key(k, report): _walk(v, report, depth=nxt, seen=seen) for k, v in pairs}
+        scrubbed: dict[object, object] = {}
+        for k, v in pairs:
+            key = _distinct(_key(k, report), scrubbed, suffixes, report)
+            scrubbed[key] = _walk(v, report, depth=nxt, seen=seen)
+        return scrubbed
     if issubclass(type(value), list):
         items: Iterator[object] = list.__iter__(cast(list[object], value))
         return [_walk(item, report, depth=nxt, seen=seen) for item in items]
     if issubclass(type(value), tuple):
         items = tuple.__iter__(cast(tuple[object, ...], value))
         return tuple(_walk(item, report, depth=nxt, seen=seen) for item in items)
-    if issubclass(type(value), frozenset):
-        items = frozenset.__iter__(cast(frozenset[object], value))
-        return frozenset(_hashable(_walk(item, report, depth=nxt, seen=seen)) for item in items)
-    if issubclass(type(value), set):
-        items = set.__iter__(cast(set[object], value))
-        return {_hashable(_walk(item, report, depth=nxt, seen=seen)) for item in items}
+    if issubclass(type(value), frozenset | set):
+        if issubclass(type(value), frozenset):
+            items = frozenset.__iter__(cast(frozenset[object], value))
+        else:
+            items = set.__iter__(cast(set[object], value))
+        elements: set[object] = set()
+        for item in items:
+            element = _hashable(_walk(item, report, depth=nxt, seen=seen))
+            elements.add(_distinct(element, elements, suffixes, report))
+        return frozenset(elements) if issubclass(type(value), frozenset) else elements
     report.counts["unsupported"] += 1  # pragma: no cover - guarded by the caller
     return _placeholder("unsupported")  # pragma: no cover
+
+
+def _distinct(
+    name: object, taken: dict[object, object] | set[object], suffixes: Counter[str], report: ScrubReport
+) -> object:
+    """``name``, or ``name#2``, ``name#3``... when an earlier key or element already scrubbed to it.
+
+    Two keys (or set elements) that scrub to one string would otherwise merge into one
+    entry, and a value would be lost without a trace. Only strings can collide: any other
+    key or element passes unchanged, and was already distinct.
+    """
+    if not issubclass(type(name), str) or name not in taken:
+        return name
+    report.counts["renamed"] += 1
+    text = cast(str, name)
+    while text in taken:
+        suffixes[text] += 1
+        text = f"{text}#{suffixes[text] + 1}"
+    return text
 
 
 def _key(key: object, report: ScrubReport) -> object:
