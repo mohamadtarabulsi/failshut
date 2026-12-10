@@ -60,7 +60,7 @@ mutation: ## Mutation gate on lines changed since BASE (default origin/main)
 mutation-selftest: ## Show the gate going red on an unpinned guard
 	$(PYTHON) tools/mutation_selftest.py
 
-licenses: ## Fail on a dependency licence that is not permissive (two named MPL-2.0 exceptions)
+licenses: ## Fail on a dependency license that is not permissive (two named MPL-2.0 exceptions)
 	$(PYTHON) -m piplicenses --partial-match --ignore-packages certifi pathspec \
 	  --allow-only="MIT;BSD;Apache;PSF;ISC"
 	$(PYTHON) -m piplicenses --partial-match --packages certifi pathspec \
@@ -79,4 +79,4 @@ demo: ## Run the four scenarios (needs Postgres and Redis: `make up`)
 demo-logs: ## The four scenarios with the structured log lines they emit
 	$(PYTHON) -m demo.run --logs
 
-check: lint typecheck pit-check test licenses ## lint, types, point-in-time scan, tests, licences (CI also runs the demo, the mutation gate and its self-test, gitleaks and the compose stack)
+check: lint typecheck pit-check test licenses ## lint, types, point-in-time scan, tests, licenses (CI also runs the demo, the mutation gate and its self-test, gitleaks and the compose stack)

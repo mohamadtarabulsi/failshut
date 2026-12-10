@@ -46,6 +46,7 @@ from failshut.mcp.tools import (
     TenantBookSource,
     ToolDeps,
     ToolOutput,
+    ToolRefusalError,
     ToolSpec,
     money_text,
 )
@@ -71,6 +72,7 @@ __all__ = [
     "TokenVerifier",
     "ToolDeps",
     "ToolOutput",
+    "ToolRefusalError",
     "ToolSpec",
     "UnknownSymbolError",
     "UnknownTenantError",

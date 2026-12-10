@@ -295,7 +295,7 @@ def test_mutants_flip_shift_and_delete_guards() -> None:
 
 
 SPLICED = '''\
-# Licence: Apache-2.0
+# License: Apache-2.0
 def withdraw(balance: int, amount: int) -> int:
     """Take amount out of balance."""
     if (amount  # requested
@@ -325,7 +325,7 @@ def test_a_mutant_changes_only_the_mutated_text() -> None:
     for source in mutants.values():
         compile(source, "mutant", "exec")
         assert len(source.splitlines()) == len(SPLICED.splitlines())
-        assert source.startswith("# Licence: Apache-2.0\n")
+        assert source.startswith("# License: Apache-2.0\n")
 
 
 def test_a_byte_order_mark_and_crlf_line_ends_are_kept() -> None:
@@ -1055,17 +1055,17 @@ def test_a_kill_that_happens_once_is_undecidable(tmp_path: Path, capsys: pytest.
 def test_a_test_that_reads_the_source_cannot_fake_a_kill(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    licence = "# Licence: Apache-2.0\n"
+    license = "# License: Apache-2.0\n"
     tests = WEAK_TESTS + textwrap.dedent(
         """
         from pathlib import Path
 
-        def test_the_licence_header_is_kept():
+        def test_the_license_header_is_kept():
             source = Path(__file__).parents[1] / "src" / "bank.py"
-            assert source.read_text().startswith("# Licence: Apache-2.0")
+            assert source.read_text().startswith("# License: Apache-2.0")
         """
     )
-    repo = make_repo(tmp_path, tests=tests, base=licence + BASE, change=licence + GUARDED)
+    repo = make_repo(tmp_path, tests=tests, base=license + BASE, change=license + GUARDED)
     code, out = run_gate(repo, capsys)
     assert code == 1, out
     assert "SURVIVED    src/bank.py:5 `amount > balance` -> `amount >= balance`" in out

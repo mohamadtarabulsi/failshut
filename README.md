@@ -358,6 +358,15 @@ service = await create_mcp_app(Settings.from_env(), market=MyMarket(), tools=[*T
 `quote(symbol)`, which returns a `Quote` (symbol, bid, ask, last and `asof`, prices in
 `Decimal`) or raises `UnknownSymbolError`.
 
+**Real market data.** The demo and tests use synthetic prices; in your service, `market`
+reads your own feed. `quote()` is not async, so it cannot wait on a network call:
+[`examples/live_market.py`](examples/live_market.py) has a background task fetch quotes
+into a cache, and `quote()` reads the cache. A quote older than `max_age_s` is refused
+with the reason `stale_quote`, so a feed that stops answering makes calls refuse rather
+than serve old prices. Raise `ToolRefusalError` from `quote()` to refuse for a reason of
+your own. Tools on other MCP servers an agent connects to get none of these guards; to
+guard one, serve it from here as a `ToolSpec`.
+
 - **Tokens** come from your identity provider: set exactly one of
   `FAILSHUT_MCP_JWKS_URL` and `FAILSHUT_MCP_PUBLIC_KEY_FILE` (one PEM public key;
   `.env.example` sets this one, so empty it for a JWKS URL), the issuer and the audience,
@@ -682,7 +691,7 @@ The first five decisions each have an ADR in [`docs/adr`](docs/adr).
   (exit 2), never as killed.
 - **The point-in-time scan is lexical.** It is not a SQL parser: the obvious parser is
   GPL-licensed and this project keeps to permissive dependencies (see
-  [Licence](#licence)).
+  [License](#license)).
   It checks every query block in Python strings and `.sql` files, treats an interpolated
   table name as a point-in-time table, and counts a bound only where it filters the table
   (an outer join's `ON` clause does not filter its preserved side). It catches unbounded
@@ -698,7 +707,7 @@ make install   # .venv with the package and dev tools
 make up        # Postgres, Redis, the gateway on :8080 and the MCP server on :8765 (127.0.0.1 only)
 make test      # the suite, on real Postgres and Redis
 make demo      # the four scenarios; `make demo-logs` also shows the log lines they emit
-make check     # lint, mypy --strict, point-in-time scan, tests, licences
+make check     # lint, mypy --strict, point-in-time scan, tests, licenses
 make secrets   # gitleaks 8.19+ over the tree and the history
 make down      # stop and delete volumes
 ```
@@ -764,8 +773,8 @@ annotations, complexity at most 10), `mypy --strict`, the point-in-time scan, py
 Postgres 16 and Redis 7 service containers followed by the demo, the documented Compose
 stack end to end, the mutation gate on pull requests, a self-test that commits an unpinned
 guard in a scratch clone and expects the gate to go red, gitleaks over the tree and the
-history, and a licence check (permissive licences only, apart from the two MPL-2.0
-packages named under [Licence](#licence)). A version tag (`v*`, naming the version in
+history, and a license check (permissive licenses only, apart from the two MPL-2.0
+packages named under [License](#license)). A version tag (`v*`, naming the version in
 `pyproject.toml`) runs `.github/workflows/release.yml`, which builds, checks and installs
 the package, then publishes it to PyPI through trusted publishing, once the one-time setup
 in [docs/releasing.md](docs/releasing.md) is done; no release has been published yet.
@@ -782,8 +791,8 @@ src/failshut/
   cli/         failshut-migrate, failshut-kill-switch, failshut-spend-cap
   tools/       failshut-mutation-gate, failshut-pit-check
   migrations/  ledger, breaker transitions, kill switch, tool audit, tenants + RLS, PIT table
-examples/      the gateway (your provider, or OpenRouter), the MCP server and point-in-time
-               reads, each in your own code
+examples/      the gateway (your provider, or OpenRouter), the MCP server, live market data
+               and point-in-time reads, each in your own code
 demo/          synthetic market, local servers, the four scenarios
 docker/        the Postgres init script for `make up` (creates the test database)
 tools/         the mutation gate's self-test
@@ -814,13 +823,13 @@ failshut distils the engineering behind Falak, my private automated investment s
 The code here was written fresh for this repository, so that the patterns can be read, run
 and tested in a few minutes.
 
-## Licence
+## License
 
 Apache License 2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
 
 Every dependency of an installed package, with or without the `anthropic` and `gate`
-extras, is under a permissive licence (MIT, BSD, Apache-2.0, PSF, ISC). The `dev` extra
-(tests, linting, type checking) brings in two packages under MPL-2.0, a file-level licence
+extras, is under a permissive license (MIT, BSD, Apache-2.0, PSF, ISC). The `dev` extra
+(tests, linting, type checking) brings in two packages under MPL-2.0, a file-level license
 that applies to those packages' own files: `certifi`, through `httpx`, which the tests use
 as an HTTP client, and `pathspec`, through `mypy`. Neither is modified or bundled here.
-`make licenses` and CI fail on any other licence outside the permissive set.
+`make licenses` and CI fail on any other license outside the permissive set.

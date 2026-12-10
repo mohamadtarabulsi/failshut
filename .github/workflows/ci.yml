@@ -205,7 +205,7 @@ jobs:
       - run: gitleaks git --redact --verbose .
 
   licenses:
-    name: permissive licences, plus two named MPL-2.0 packages
+    name: permissive licenses, plus two named MPL-2.0 packages
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
