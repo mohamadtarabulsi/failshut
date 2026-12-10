@@ -3,6 +3,11 @@
 Every limit here is an EXAMPLE value: illustrative, not production. They exist so the
 demo and tests have numbers to trip; a real deployment sets its own through the
 environment (see ``.env.example``).
+
+Every ``FAILCLOSED_*`` variable must mean something: :meth:`Settings.from_env` refuses
+names that match no field, so a misspelled cap (``FAILCLOSED_DAILY_CAP_USD``) stops
+start-up instead of leaving the default in force. The only other names it accepts are
+:data:`OTHER_ENV_NAMES` and anything starting with :data:`OTHER_ENV_PREFIXES`.
 """
 
 from __future__ import annotations
@@ -15,11 +20,40 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from failclosed.core.decimal_money import to_non_negative_money
 
+ENV_PREFIX = "FAILCLOSED_"
+# FAILCLOSED_* names accepted besides the ones the Settings fields read.
+OTHER_ENV_NAMES: frozenset[str] = frozenset(
+    {
+        # Turns on the hosted-model adapter (failclosed.llm.providers.anthropic).
+        "FAILCLOSED_ANTHROPIC_ENABLED",
+    }
+)
+# The test suite's own connections (FAILCLOSED_TEST_DATABASE_URL, FAILCLOSED_TEST_REDIS_URL);
+# .env.example sets them, and docker compose passes .env to the app containers.
+OTHER_ENV_PREFIXES: tuple[str, ...] = ("FAILCLOSED_TEST_",)
+
+
+class UnknownSettingError(ValueError):
+    """``FAILCLOSED_*`` environment variables that no setting reads (usually a misspelling)."""
+
+    def __init__(self, names: list[str]) -> None:
+        """Record the offending names.
+
+        Args:
+            names: The unknown variable names, sorted.
+        """
+        super().__init__(f"unknown {ENV_PREFIX}* environment variables: {', '.join(names)}")
+        self.names = names
+
 
 class Settings(BaseModel):
-    """Process configuration. Limits are illustrative, not production."""
+    """Process configuration. Limits are illustrative, not production.
 
-    model_config = ConfigDict(frozen=True, extra="forbid")
+    Float settings refuse infinity and NaN; money settings refuse negative amounts,
+    whether built from the environment or constructed directly.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
 
     database_url: str = "postgresql://failclosed:failclosed@localhost:5432/failclosed"
     redis_url: str = "redis://localhost:6379/0"
@@ -41,9 +75,9 @@ class Settings(BaseModel):
     breaker_telemetry_queue: int = Field(default=1024, gt=0)
 
     # Spend limits in USD (illustrative, not production).
-    daily_cap_usd_per_provider: Decimal = Decimal("25")
-    global_monthly_cap_usd: Decimal = Decimal("500")
-    tier_monthly_budget_usd: Decimal = Decimal("200")
+    daily_cap_usd_per_provider: Decimal = Field(default=Decimal("25"), ge=0)
+    global_monthly_cap_usd: Decimal = Field(default=Decimal("500"), ge=0)
+    tier_monthly_budget_usd: Decimal = Field(default=Decimal("200"), ge=0)
 
     # The demo gateway service's bind address.
     gateway_host: str = "127.0.0.1"
@@ -57,7 +91,7 @@ class Settings(BaseModel):
     mcp_max_body_bytes: int = Field(default=65_536, gt=0)
     mcp_tool_timeout_s: float = Field(default=5.0, gt=0)
     mcp_token_max_lifetime_s: int = Field(default=3600, gt=0)
-    max_loss_limit_usd: Decimal = Decimal("25000")
+    max_loss_limit_usd: Decimal = Field(default=Decimal("25000"), ge=0)
     # Where token signing keys come from: a PEM file holding the issuer's PUBLIC key (the
     # private key never reaches the server), or an identity provider's JWKS URL. One of them.
     mcp_public_key_file: str = ""
@@ -95,12 +129,25 @@ class Settings(BaseModel):
 
         Returns:
             Validated settings.
+
+        Raises:
+            UnknownSettingError: A ``FAILCLOSED_*`` variable matches no setting and is not
+                one of :data:`OTHER_ENV_NAMES` or :data:`OTHER_ENV_PREFIXES`.
+            MoneyError: A money setting is not a finite, non-negative amount.
+            pydantic.ValidationError: Any other setting is invalid.
         """
         env = os.environ if environ is None else environ
-        prefix = "FAILCLOSED_"
+        known = {ENV_PREFIX + name.upper() for name in cls.model_fields} | OTHER_ENV_NAMES
+        unknown = sorted(
+            name
+            for name in env
+            if name.startswith(ENV_PREFIX) and name not in known and not name.startswith(OTHER_ENV_PREFIXES)
+        )
+        if unknown:
+            raise UnknownSettingError(unknown)
         values: dict[str, object] = {}
         for name, field in cls.model_fields.items():
-            raw = env.get(prefix + name.upper())
+            raw = env.get(ENV_PREFIX + name.upper())
             if raw is None:
                 continue
             values[name] = to_non_negative_money(raw) if field.annotation is Decimal else raw

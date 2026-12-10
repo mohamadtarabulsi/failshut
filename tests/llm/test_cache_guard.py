@@ -24,6 +24,18 @@ def registry() -> StaticBlockRegistry:
         ("The account holds $12,000.", "dollar_amount"),
         ("Last price: 101.25", "labelled_number"),
         ("Summarise {headline} for the user.", "format_placeholder"),
+        ("Spot is 101.5 USD as of Jan 15 2026, 3pm. Last close 99.2.", "month_date"),
+        ("As of January 15, 2026 the desk is open.", "month_date"),
+        ("Contracts settle on 15th of March.", "month_date"),
+        ("Figures for MAR 2026 follow.", "month_date"),
+        ("The auction runs at 3pm.", "clock_time"),
+        ("Orders close at 11 a.m. sharp.", "clock_time"),
+        ("Spot is 101.5 USD.", "currency_amount"),
+        ("Notional is EUR 250 per lot.", "currency_amount"),
+        ("The fee is \u20ac12 per trade.", "currency_amount"),
+        ("Last close 99.2", "market_number"),
+        ("Spot is 101.5", "market_number"),
+        ("The book shows bid 101 ask 102", "market_number"),
     ],
 )
 def test_live_data_in_a_static_block_is_refused(text: str, finding: str) -> None:
@@ -37,11 +49,54 @@ def test_live_field_names_are_refused_even_with_harmless_values(field: str) -> N
         StaticBlockRegistry().declare("bad", "Context: {%s}" % field, fields={field: "n/a"})  # noqa: UP031
 
 
+@pytest.mark.parametrize(
+    "value",
+    [
+        "101.5",
+        "1,234",
+        "-3.5%",
+        "$12",
+        "1e5",
+        "7",
+        "2026-01-15",
+        "2026-01-15T14:30:00",
+        "14:30",
+        "15/01/2026",
+    ],
+)
+def test_field_values_that_read_as_numbers_or_dates_are_refused(value: str) -> None:
+    with pytest.raises(CacheGuardError, match="live-data field values"):
+        StaticBlockRegistry().declare("bad", "Spot reference is {p}.", fields={"p": value})
+
+
+def test_non_string_field_values_are_refused() -> None:
+    with pytest.raises(CacheGuardError, match="live-data field values"):
+        StaticBlockRegistry().declare("bad", "Use {n} items.", fields={"n": 3})  # type: ignore[dict-item]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Ask 2 clarifying questions before answering.",
+        "Use the last 5 messages of context and close the ticket when done.",
+        "Summarise the last 25 messages, then ask 1 follow-up question.",
+        "You may cite sources. Keep answers to 3 bullet points and under 200 words.",
+        "Spot 3 differences between the drafts; mark the answer as final.",
+        "Bid farewell politely. Escalate after 3 failed attempts.",
+        "Write in a plain style. Version 2 of the policy applies.",
+    ],
+)
+def test_ordinary_static_instructions_are_accepted(text: str) -> None:
+    assert StaticBlockRegistry().declare("ok", text).text == text
+
+
 def test_static_fields_render_into_the_block() -> None:
     block = StaticBlockRegistry().declare(
-        "persona", "You write for {audience}.", fields={"audience": "engineers"}
+        "persona",
+        "You write for {audience} in a {tone} tone.",
+        fields={"audience": "engineers", "tone": "v2"},
     )
-    assert block.text == "You write for engineers."
+    assert block.text == "You write for engineers in a v2 tone."
 
 
 @pytest.mark.parametrize(

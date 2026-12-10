@@ -34,6 +34,7 @@ from dataclasses import dataclass
 
 from redis.exceptions import RedisError
 
+from failclosed.cli import load_settings
 from failclosed.core.db import DB_ERRORS, DirectSource
 from failclosed.core.redis_client import make_redis
 from failclosed.core.settings import Settings
@@ -272,8 +273,11 @@ def main(argv: list[str] | None = None) -> int:
         4 when ``status`` finds Redis CLEAR (callers serving) but the durable record ENGAGED.
     """
     args = parse_args(argv)
+    settings = load_settings()
+    if settings is None:
+        return 2
     try:
-        return asyncio.run(_run(Settings.from_env(), args))
+        return asyncio.run(_run(settings, args))
     except _UNREACHABLE as exc:
         print(f"state unreachable ({type(exc).__name__}): nothing was changed", file=sys.stderr)
         return 1

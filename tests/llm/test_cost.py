@@ -9,7 +9,7 @@ from pydantic import ValidationError
 from failclosed.core.db import SingleConnectionSource
 from failclosed.llm.budgets import BudgetAlert, BudgetMonitor
 from failclosed.llm.ledger import CostLedger, LedgerEntry, month_bounds
-from failclosed.llm.pricing import ModelPrice, cost_usd, worst_case_cost_usd
+from failclosed.llm.pricing import LongContextPrice, ModelPrice, cost_usd, worst_case_cost_usd
 from failclosed.llm.types import Usage
 
 PRICE = ModelPrice(
@@ -51,6 +51,75 @@ def test_worst_case_prices_input_at_the_dearer_rate_and_full_output() -> None:
 def test_prices_must_be_finite_non_negative_and_at_most_six_places(bad: object) -> None:
     with pytest.raises(ValidationError):
         ModelPrice(input_per_mtok=bad, output_per_mtok=1, cache_read_per_mtok=1, cache_write_per_mtok=1)  # type: ignore[arg-type]
+
+
+# Illustrative rates, not any provider's: above 1,000 prompt tokens every rate is dearer.
+LONG = LongContextPrice(
+    above_input_tokens=1000,
+    input_per_mtok=Decimal("4"),
+    output_per_mtok=Decimal("15"),
+    cache_read_per_mtok=Decimal("0.4"),
+    cache_write_per_mtok=Decimal("5"),
+)
+TIERED = ModelPrice(
+    input_per_mtok=Decimal("2"),
+    output_per_mtok=Decimal("10"),
+    cache_read_per_mtok=Decimal("0.2"),
+    cache_write_per_mtok=Decimal("2.5"),
+    long_context=LONG,
+)
+
+
+def test_long_context_rates_apply_to_the_whole_call_above_the_threshold() -> None:
+    # At the threshold: base rates. 2*1000 + 10*100 = 3000 per million.
+    assert cost_usd(TIERED, Usage(input_tokens=1000, output_tokens=100)) == Decimal("0.003")
+    # One token over: long-context rates for every token. 4*1001 + 15*100 = 5504 per million.
+    assert cost_usd(TIERED, Usage(input_tokens=1001, output_tokens=100)) == Decimal("0.005504")
+
+
+def test_cached_prompt_tokens_count_toward_the_long_context_threshold() -> None:
+    usage = Usage(input_tokens=400, output_tokens=100, cache_read_tokens=500, cache_write_tokens=101)
+    # 1001 prompt tokens: 4*400 + 15*100 + 0.4*500 + 5*101 = 3805 per million.
+    assert cost_usd(TIERED, usage) == Decimal("0.003805")
+
+
+def test_worst_case_uses_the_long_context_card_when_the_input_bound_exceeds_the_threshold() -> None:
+    # Dearest input rate times the bound, plus the full output: 2.5*1000 + 10*100 = 3500.
+    assert worst_case_cost_usd(TIERED, input_tokens=1000, max_output_tokens=100) == Decimal("0.0035")
+    # 5*1001 + 15*100 = 6505.
+    assert worst_case_cost_usd(TIERED, input_tokens=1001, max_output_tokens=100) == Decimal("0.006505")
+
+
+@pytest.mark.parametrize("bound", [1, 999, 1000, 1001, 1500])
+def test_worst_case_never_under_counts_any_usage_within_its_bounds(bound: int) -> None:
+    worst = worst_case_cost_usd(TIERED, input_tokens=bound, max_output_tokens=100)
+    for cached in (0, bound // 2, bound):
+        for kind in ("cache_read_tokens", "cache_write_tokens"):
+            usage = Usage(input_tokens=bound - cached, output_tokens=100, **{kind: cached})
+            assert cost_usd(TIERED, usage) <= worst
+
+
+def test_worst_case_prices_input_at_a_dear_cache_read_rate_too() -> None:
+    odd = ModelPrice(input_per_mtok=1, output_per_mtok=1, cache_read_per_mtok=9, cache_write_per_mtok=2)
+    assert worst_case_cost_usd(odd, input_tokens=1000, max_output_tokens=0) == Decimal("0.009")
+    assert cost_usd(odd, Usage(input_tokens=0, output_tokens=0, cache_read_tokens=1000)) == Decimal("0.009")
+
+
+@pytest.mark.parametrize(
+    "rate", ["input_per_mtok", "output_per_mtok", "cache_read_per_mtok", "cache_write_per_mtok"]
+)
+def test_long_context_rates_below_the_base_rates_are_refused(rate: str) -> None:
+    cheaper = LONG.model_copy(update={rate: Decimal("0.1")})
+    with pytest.raises(ValidationError, match="below the base rates"):
+        TIERED.model_validate({**TIERED.model_dump(), "long_context": cheaper.model_dump()})
+
+
+@pytest.mark.parametrize(
+    "change", [{"above_input_tokens": 0}, {"input_per_mtok": "NaN"}, {"output_per_mtok": "0.0000001"}]
+)
+def test_long_context_threshold_and_rates_are_validated(change: dict[str, object]) -> None:
+    with pytest.raises(ValidationError):
+        LongContextPrice.model_validate({**LONG.model_dump(), **change})
 
 
 def test_month_bounds_roll_over_the_year() -> None:

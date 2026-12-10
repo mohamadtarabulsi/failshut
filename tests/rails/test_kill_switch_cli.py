@@ -1,5 +1,7 @@
 """The kill-switch CLI refuses a scope the server does not read (no database needed)."""
 
+import importlib
+
 import pytest
 
 from failclosed.cli.kill_switch import SERVED_SCOPE, parse_args
@@ -20,3 +22,24 @@ def test_a_scope_the_server_does_not_read_is_refused(scope: str, capsys: pytest.
 def test_a_custom_scope_needs_saying_so() -> None:
     args = parse_args(["--scope", "desk-2", "--custom-scope", "status"])
     assert args.scope == "desk-2"
+
+
+COMMANDS = [("kill_switch", ["status"]), ("spend_cap", ["status"]), ("migrate", [])]
+BAD = [("FAILCLOSED_MAX_LOS_LIMIT_USD", "1"), ("FAILCLOSED_DB_STATEMENT_TIMEOUT_S", "inf")]
+
+
+@pytest.mark.parametrize("command", COMMANDS, ids=[c[0] for c in COMMANDS])
+@pytest.mark.parametrize("setting", BAD, ids=[b[0] for b in BAD])
+def test_a_bad_setting_is_one_line_and_exit_2(
+    command: tuple[str, list[str]],
+    setting: tuple[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv(*setting)
+    module, argv = command
+    cli = importlib.import_module(f"failclosed.cli.{module}")
+    assert cli.main(argv) == 2
+    err = capsys.readouterr().err
+    assert err.startswith("settings refused:")
+    assert "Traceback" not in err

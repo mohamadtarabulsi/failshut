@@ -60,6 +60,7 @@ def build_stack(
     daily_caps: dict[str, str] | None = None,
     ledger_db: ConnectionSource | None = None,
     provider_timeout_s: float = 0.2,
+    primary_price: ModelPrice = PRICE,
 ) -> Stack:
     primary = FakeProvider("primary")
     backup = FakeProvider("backup")
@@ -68,7 +69,7 @@ def build_stack(
     router = TierRouter(
         {"standard": ["model-a", "model-b"], "solo": ["model-a"]},
         [
-            ModelSpec(name="model-a", provider="primary", price=PRICE),
+            ModelSpec(name="model-a", provider="primary", price=primary_price),
             ModelSpec(name="model-b", provider="backup", price=CHEAP),
         ],
     )

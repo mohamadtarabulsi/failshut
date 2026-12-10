@@ -41,6 +41,7 @@ from failclosed.llm.gateway import (
     Gateway,
 )
 from failclosed.llm.pricing import (
+    LongContextPrice,
     ModelPrice,
 )
 from failclosed.llm.providers.base import (
@@ -79,6 +80,7 @@ __all__ = [
     "GatewayStack",
     "LLMRequest",
     "LedgerUnavailableError",
+    "LongContextPrice",
     "Message",
     "ModelPrice",
     "ModelSpec",

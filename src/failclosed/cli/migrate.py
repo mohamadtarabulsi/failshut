@@ -18,6 +18,7 @@ from pathlib import Path
 
 import asyncpg
 
+from failclosed.cli import load_settings
 from failclosed.core.db import (
     DB_ERRORS,
     MigrationsNotFoundError,
@@ -86,7 +87,10 @@ def main(argv: list[str] | None = None) -> int:
             _print_sql(args.dir)
             return 0
         configure_logging(json=False)
-        applied = asyncio.run(_run(Settings.from_env(), args.dir, wait_s=args.wait))
+        settings = load_settings()
+        if settings is None:
+            return 2
+        applied = asyncio.run(_run(settings, args.dir, wait_s=args.wait))
     except MigrationsNotFoundError as exc:
         print(f"migration failed: {exc}", file=sys.stderr)
         return 1

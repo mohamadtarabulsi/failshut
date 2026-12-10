@@ -1,12 +1,17 @@
 """Settings come from FAILCLOSED_* variables and are validated."""
 
+import re
 from decimal import Decimal
 
 import pytest
 from pydantic import ValidationError
 
 from failclosed.core.decimal_money import MoneyError
-from failclosed.core.settings import Settings
+from failclosed.core.settings import Settings, UnknownSettingError
+from tests.conftest import ROOT
+
+FLOAT_FIELDS = sorted(name for name, field in Settings.model_fields.items() if field.annotation is float)
+MONEY_FIELDS = sorted(name for name, field in Settings.model_fields.items() if field.annotation is Decimal)
 
 
 def test_defaults_are_illustrative_and_overridable() -> None:
@@ -47,3 +52,74 @@ def test_bad_values_are_refused(name: str, value: str) -> None:
 def test_money_limits_must_be_finite_and_non_negative(value: str) -> None:
     with pytest.raises(MoneyError):
         Settings.from_env({"FAILCLOSED_DAILY_CAP_USD_PER_PROVIDER": value})
+
+
+@pytest.mark.parametrize("value", ["inf", "-inf", "Infinity", "nan", "NaN"])
+def test_float_settings_refuse_infinity_and_nan(value: str) -> None:
+    with pytest.raises(ValidationError, match="finite"):
+        Settings.from_env({"FAILCLOSED_PROVIDER_TIMEOUT_S": value})
+
+
+@pytest.mark.parametrize("name", FLOAT_FIELDS)
+def test_every_float_setting_refuses_infinity_when_constructed_directly(name: str) -> None:
+    with pytest.raises(ValidationError, match="finite"):
+        Settings(**{name: float("inf")})  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("name", MONEY_FIELDS)
+@pytest.mark.parametrize("amount", ["-0.01", "-5", "NaN", "Infinity"])
+def test_money_settings_refuse_negative_or_non_finite_amounts_when_constructed_directly(
+    name: str, amount: str
+) -> None:
+    with pytest.raises(ValidationError):
+        Settings(**{name: Decimal(amount)})  # type: ignore[arg-type]
+
+
+def test_a_zero_money_limit_is_allowed() -> None:
+    assert Settings(daily_cap_usd_per_provider=Decimal(0)).daily_cap_usd_per_provider == Decimal(0)
+
+
+def test_unknown_failclosed_variables_are_refused_and_listed() -> None:
+    env = {
+        "FAILCLOSED_DAILY_CAP_USD": "1",  # the field is daily_cap_usd_per_provider
+        "FAILCLOSED_MCP_PROT": "9000",
+        "FAILCLOSED_GLOBAL_MONTHLY_CAP_USD": "12.50",
+        "UNRELATED": "ignored",
+    }
+    with pytest.raises(UnknownSettingError) as caught:
+        Settings.from_env(env)
+    assert caught.value.names == ["FAILCLOSED_DAILY_CAP_USD", "FAILCLOSED_MCP_PROT"]
+    assert "FAILCLOSED_DAILY_CAP_USD, FAILCLOSED_MCP_PROT" in str(caught.value)
+
+
+def test_variables_read_outside_settings_are_accepted() -> None:
+    settings = Settings.from_env(
+        {
+            "FAILCLOSED_TEST_DATABASE_URL": "postgresql://failclosed:failclosed@localhost:5432/failclosed_test",
+            "FAILCLOSED_TEST_REDIS_URL": "redis://localhost:6379/15",
+            "FAILCLOSED_ANTHROPIC_ENABLED": "0",
+            "FAILCLOSED_SPEND_CAP_CONFIRMATION": "I confirm the budget is reviewed",
+        }
+    )
+    assert settings.database_url == Settings().database_url
+
+
+def _documented_names() -> set[str]:
+    files = [
+        ROOT / name for name in (".env.example", "README.md", "Makefile", "docker-compose.yml", "Dockerfile")
+    ]
+    files += [*(ROOT / ".github").rglob("*.yml"), *(ROOT / "docs").rglob("*.md")]
+    names: set[str] = set()
+    for path in files:
+        names |= set(re.findall(r"\bFAILCLOSED_[A-Z0-9_]*[A-Z0-9]\b", path.read_text(encoding="utf-8")))
+    return names
+
+
+def test_every_variable_the_repository_documents_is_accepted() -> None:
+    names = _documented_names()
+    assert {"FAILCLOSED_TEST_DATABASE_URL", "FAILCLOSED_ANTHROPIC_ENABLED", "FAILCLOSED_MCP_PORT"} <= names
+    defaults = Settings()
+    for name in sorted(names):
+        field = name.removeprefix("FAILCLOSED_").lower()
+        value = str(getattr(defaults, field)) if field in Settings.model_fields else "1"
+        Settings.from_env({name: value})

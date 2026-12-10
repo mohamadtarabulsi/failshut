@@ -112,7 +112,9 @@ printed SQL), and it refuses to reuse an existing role of that name that can log
 bypass row-level security.
 
 Every setting is a `FAILCLOSED_*` environment variable read by `Settings.from_env()`;
-[`.env.example`](.env.example) lists them with their example values. Processes that share
+[`.env.example`](.env.example) lists them with their example values. An unknown
+`FAILCLOSED_*` name stops start-up (`UnknownSettingError` lists it), so a misspelled limit
+cannot leave the default in force. Processes that share
 caps and switches must share `FAILCLOSED_REDIS_KEY_PREFIX`; two deployments on one Redis
 must not.
 
@@ -155,6 +157,19 @@ finally:
 - **A request id is billed once.** `LLMRequest.request_id` defaults to a fresh UUID. Pass
   your own idempotency key to make retries safe: a second request with the same id is
   refused (`DuplicateRequestError`) unless every earlier attempt was certainly not billed.
+- **PII and secrets are scrubbed, best effort.** Every message is matched on a normalised
+  copy (zero-width and other format characters dropped, fullwidth forms folded) and only
+  the matched spans are replaced with typed placeholders such as `[redacted:api_key]`:
+  values after secret-named keys, `Authorization` headers, JWTs, common token prefixes,
+  emails, SSNs, card numbers, IPv4 addresses and phone numbers. Names, postal addresses,
+  bank account numbers and secrets written as prose are not caught; the module docstring
+  of `failclosed.llm.pii` has the full table. Keep secrets out of prompts anyway.
+- **Static blocks are for static text.** Blocks declared for the prompt cache are refused
+  when they look like live data (dates, times, amounts, prices): a heuristic, so put live
+  data in `messages`.
+- **Prices** are `ModelPrice` per million tokens; a model that charges more for long
+  prompts takes a `LongContextPrice` as well, used for the whole call above its threshold
+  and for the worst case reserved before it.
 - **Text only.** The gateway sends text messages and returns text; tool use, images and
   streaming are not proxied.
 - **Your own pool and client:** `build_gateway(db, redis, ...)` takes any connection

@@ -30,6 +30,7 @@ from failclosed.core.redis_client import (
 )
 from failclosed.core.settings import (
     Settings,
+    UnknownSettingError,
 )
 
 __all__ = [
@@ -42,6 +43,7 @@ __all__ = [
     "PoolSource",
     "Settings",
     "SystemClock",
+    "UnknownSettingError",
     "apply_migrations",
     "configure_logging",
     "create_pool",

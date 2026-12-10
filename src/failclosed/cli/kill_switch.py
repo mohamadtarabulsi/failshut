@@ -16,6 +16,7 @@ from collections.abc import Awaitable, Callable
 
 from redis.exceptions import RedisError
 
+from failclosed.cli import load_settings
 from failclosed.core.db import DB_ERRORS, DirectSource
 from failclosed.core.redis_client import make_redis
 from failclosed.core.settings import Settings
@@ -158,8 +159,11 @@ def main(argv: list[str] | None = None) -> int:
         finds the switch engaged.
     """
     args = parse_args(argv)
+    settings = load_settings()
+    if settings is None:
+        return 2
     try:
-        return asyncio.run(_run(Settings.from_env(), args))
+        return asyncio.run(_run(settings, args))
     except KillSwitchConfirmationError:
         print(
             "refused: confirmation phrase, actor or reason missing or wrong (attempt recorded)",

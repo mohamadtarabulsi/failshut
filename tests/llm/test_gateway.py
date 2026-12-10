@@ -25,7 +25,7 @@ from failclosed.llm.errors import (
     SpendCapEngagedError,
     UnknownTierError,
 )
-from failclosed.llm.pricing import cost_usd
+from failclosed.llm.pricing import LongContextPrice, ModelPrice, cost_usd
 from failclosed.llm.providers.fake import FakeFailure, FakeHang, FakeReply
 from failclosed.llm.types import LLMRequest, Usage
 from tests.llm.stack import PRICE, ask, build_stack
@@ -63,6 +63,57 @@ async def test_pii_is_scrubbed_before_the_provider_sees_it(infra: Fixtures) -> N
     response = await stack.gateway.complete(ask("Email jane@example.com from 192.0.2.7"))
     assert stack.primary.calls[0].messages[0].content == "Email [redacted:email] from [redacted:ipv4]"
     assert response.pii_redactions == 2
+
+
+async def test_a_secret_in_a_prefixed_variable_never_reaches_the_provider(infra: Fixtures) -> None:
+    stack = build_stack(*infra)
+    live_shaped = "sk_" + "live_" + "51Habcdef" + "GHIJKL0123"  # the shape of a key, not a key
+    response = await stack.gateway.complete(ask(f"Fix my config:\nPAYMENTS_API_KEY={live_shaped}\n"))
+    assert (
+        stack.primary.calls[0].messages[0].content == "Fix my config:\nPAYMENTS_API_KEY=[redacted:api_key]\n"
+    )
+    assert response.pii_redactions == 1
+
+
+# Illustrative rates: the long-context card doubles every rate above 2,000 prompt tokens.
+LONG_PRICED = ModelPrice(
+    input_per_mtok=Decimal("3"),
+    output_per_mtok=Decimal("15"),
+    cache_read_per_mtok=Decimal("0.3"),
+    cache_write_per_mtok=Decimal("3.75"),
+    long_context=LongContextPrice(
+        above_input_tokens=2000,
+        input_per_mtok=Decimal("6"),
+        output_per_mtok=Decimal("30"),
+        cache_read_per_mtok=Decimal("0.6"),
+        cache_write_per_mtok=Decimal("7.5"),
+    ),
+)
+LONG_PROMPT = "Summarise this passage. " + "x" * 12_000
+
+
+async def test_a_long_prompt_is_ledgered_at_long_context_rates(
+    infra: Fixtures, db_conn: asyncpg.Connection
+) -> None:
+    stack = build_stack(*infra, primary_price=LONG_PRICED)
+    response = await stack.gateway.complete(ask(LONG_PROMPT))
+    usage = response.usage
+    assert usage.input_tokens > 2000
+    assert response.cost_usd == (6 * usage.input_tokens + 30 * usage.output_tokens) / Decimal(1_000_000)
+    ledgered = await db_conn.fetchval(
+        "SELECT cost_usd FROM llm_cost_ledger WHERE request_id = $1", response.request_id
+    )
+    assert ledgered == response.cost_usd
+    assert await stack.daily_cap.spent_usd("primary") == response.cost_usd
+
+
+async def test_a_long_prompt_reserves_its_worst_case_at_long_context_rates(infra: Fixtures) -> None:
+    # About 12,100 input tokens at most and 200 output: the base card's worst case is
+    # about $0.048, the long-context card's about $0.097. A $0.07 cap admits only the first.
+    stack = build_stack(*infra, primary_price=LONG_PRICED, daily_caps={"primary": "0.07", "backup": "10"})
+    response = await stack.gateway.complete(ask(LONG_PROMPT))
+    assert response.attempts == (("model-a", "daily_cap_exceeded"), ("model-b", "ok"))
+    assert stack.primary.calls == []
 
 
 async def test_provider_outage_falls_back_and_the_breaker_stops_calling_it(infra: Fixtures) -> None:
