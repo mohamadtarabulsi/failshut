@@ -182,7 +182,7 @@ class Settings(BaseModel):
             Validated settings.
 
         Raises:
-            UnknownSettingError: A ``AGENTFUSE_*`` variable matches no setting and is not
+            UnknownSettingError: An ``AGENTFUSE_*`` variable matches no setting and is not
                 one of :data:`OTHER_ENV_NAMES` or :data:`OTHER_ENV_PREFIXES`.
             MoneyError: A money setting is not a finite, non-negative amount.
             pydantic.ValidationError: Any other setting is invalid.

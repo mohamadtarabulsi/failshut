@@ -151,7 +151,7 @@ From Postgres 16 on, a membership granted `WITH SET FALSE` does not let the logi
 switch to the app role; a plain `GRANT` leaves that option as it is, so the hint says
 `GRANT agentfuse_app TO app WITH SET TRUE`.
 
-Every setting is a `AGENTFUSE_*` environment variable read by `Settings.from_env()`;
+Every setting is an `AGENTFUSE_*` environment variable read by `Settings.from_env()`;
 [`.env.example`](.env.example) lists them with their example values. An unknown
 `AGENTFUSE_*` name stops start-up (`UnknownSettingError` lists it), so a misspelled limit
 cannot leave the default in force; so does an infinite or negative limit, or a timeout

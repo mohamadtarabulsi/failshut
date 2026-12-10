@@ -182,6 +182,13 @@ def _documented_names() -> set[str]:
     return names
 
 
+def test_env_example_lists_every_setting() -> None:
+    text = (ROOT / ".env.example").read_text(encoding="utf-8")
+    listed = set(re.findall(r"^(AGENTFUSE_[A-Z0-9_]+)=", text, flags=re.MULTILINE))
+    fields = {f"AGENTFUSE_{name.upper()}" for name in Settings.model_fields}
+    assert sorted(fields - listed) == []
+
+
 def test_every_variable_the_repository_documents_is_accepted() -> None:
     names = _documented_names()
     assert {"AGENTFUSE_TEST_DATABASE_URL", "AGENTFUSE_ANTHROPIC_ENABLED", "AGENTFUSE_MCP_PORT"} <= names
