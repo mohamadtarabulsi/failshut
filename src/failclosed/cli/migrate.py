@@ -117,7 +117,9 @@ def main(argv: list[str] | None = None) -> int:
         print(f"migration failed: {exc}", file=sys.stderr)
         return 1
     except DB_ERRORS as exc:
-        print(f"migration failed: {type(exc).__name__}: {exc}", file=sys.stderr)
+        # A server error's own message, without the HINT line str() appends; the hint follows once.
+        message = getattr(exc, "message", None) or str(exc)
+        print(f"migration failed: {type(exc).__name__}: {message}", file=sys.stderr)
         if hint := getattr(exc, "hint", None):
             print(f"hint: {hint}", file=sys.stderr)
         return 1

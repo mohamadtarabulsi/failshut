@@ -96,11 +96,16 @@ def _parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="action", required=True)
     sub.add_parser("status", help="print the effective and durable mode (exit 3 unless CLEAR)")
     engage = sub.add_parser("engage", help="PAUSE or HALT every tool")
-    engage.add_argument("--mode", choices=[KillMode.PAUSE.value, KillMode.HALT.value], default="HALT")
+    engage.add_argument(
+        "--mode",
+        choices=[KillMode.PAUSE.value, KillMode.HALT.value],
+        default="HALT",
+        help="recorded as given; both modes refuse every tool call (default: HALT)",
+    )
     clear = sub.add_parser("clear", help="resume (reads the confirmation phrase from stdin)")
     for command in (engage, clear):
-        command.add_argument("--reason", required=True)
-        command.add_argument("--actor", required=True)
+        command.add_argument("--reason", required=True, help="why, recorded in the durable history")
+        command.add_argument("--actor", required=True, help="who, recorded in the durable history")
     return parser
 
 

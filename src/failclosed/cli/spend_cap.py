@@ -214,11 +214,13 @@ def _parser() -> argparse.ArgumentParser:
         "(exit 3 if ENGAGED, 4 if INCONSISTENT, 1 if unreadable)",
     )
     engage = sub.add_parser("engage", help="stop all spending: the gateway refuses every call")
-    engage.add_argument("--reason", required=True)
-    engage.add_argument("--actor", required=True)
+    engage.add_argument("--reason", required=True, help="why, recorded in the durable history")
+    engage.add_argument("--actor", required=True, help="who, recorded in the durable history")
     clear = sub.add_parser("clear", help="resume spending (reads the confirmation phrase from stdin)")
-    clear.add_argument("--actor", "--operator", dest="operator", required=True)
-    clear.add_argument("--reason", required=True)
+    clear.add_argument(
+        "--actor", "--operator", dest="operator", required=True, help="who, recorded in the durable history"
+    )
+    clear.add_argument("--reason", required=True, help="why, recorded in the durable history")
     return parser
 
 
