@@ -293,9 +293,12 @@ covers their settings, exit codes, limits and a GitHub Actions job for each.
 
 - `failclosed-pit-check` fails the build when code reads a point-in-time table without
   bounding both time axes (settings under `[tool.failclosed.pit]` in `pyproject.toml`).
-- `failclosed-mutation-gate --base origin/main` (extra `gate`) breaks the guards on the
-  changed lines one at a time and fails the build when no test notices (settings under
-  `[tool.failclosed.mutation]`).
+- `failclosed-mutation-gate --base origin/main` breaks the comparisons, guards and
+  `raise` statements on the changed lines one at a time and fails the build when no test
+  notices (settings under `[tool.failclosed.mutation]`). Beyond the standard library it
+  needs only `coverage`: install it in your test environment with `pip install --no-deps`
+  beside `coverage[toml]>=7.5`, so that failclosed's runtime dependencies cannot clash
+  with your pins.
 
 ## Operating it
 
@@ -379,12 +382,13 @@ Each decision has an ADR in [`docs/adr`](docs/adr).
   is valued at one expiry, so calendars are refused and options held long on another
   expiry count as worthless; the limit applies per underlying, not across the account.
 - **A diff-scoped mutation gate instead of a coverage target.** It flips comparisons,
-  shifts boundaries and constants, and deletes guard branches on changed lines only, in a
-  scratch copy of the commit. Each mutant runs against the test files that execute its
-  line, and a kill counts only if it repeats on the mutant and those tests pass again on
-  the clean source. Trade-off: the covering set is found per test file, which is coarser
-  than per test, every run is a fresh interpreter, and a mutant that breaks collection is
-  reported as undecidable (exit 2), never as killed.
+  shifts boundaries and constants, deletes guard branches and turns added `raise`
+  statements into `pass` on changed lines only, in a scratch copy of the commit. Each
+  mutant runs against the test files that execute its line, and a kill counts only if it
+  repeats on the mutant and those tests pass again on the clean source. Trade-off: the
+  covering set is found per test file, which is coarser than per test, every run is a
+  fresh interpreter, and a mutant that breaks collection is reported as undecidable
+  (exit 2), never as killed.
 - **The point-in-time scan is lexical.** It is not a SQL parser: the obvious parser is
   GPL-licensed and this project keeps to permissive dependencies. It checks every query
   block in Python strings and `.sql` files, treats an interpolated table name as a

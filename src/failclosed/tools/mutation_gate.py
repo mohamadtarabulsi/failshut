@@ -6,11 +6,22 @@ bugs usually do and runs the tests that execute that line:
 * flipped comparisons (``<`` becomes ``>=``, ``==`` becomes ``!=``, ``in`` becomes ``not in``);
 * boundary shifts (``<`` becomes ``<=``) and integer constants in comparisons moved by one;
 * deleted guard branches (an ``if`` with no ``else`` whose body ends in ``raise`` or
-  ``return`` is removed).
+  ``return`` is removed);
+* added ``raise`` statements replaced by ``pass`` (one that ends a guard is covered by
+  the guard's deletion, and ``raise NotImplementedError`` is left alone).
+
+When a change adds the ``raise`` that ends a branch of an ``if``, or the ``return`` that
+ends a guard, the ``if`` counts as changed: its condition is mutated as if its line had
+been added. The script entry point ``if __name__ == "__main__":`` and comparisons inside
+a self-documenting f-string (``f"{a > b=}"``, whose text is also a string constant) are
+not mutated. Line numbers are Python's: a carriage return that no line feed follows ends
+a line for Python but not for git, and the gate translates between the two.
 
 Nothing else is mutated: caps written as ``min``/``max``, ``and``/``or``/``not``,
 arithmetic, an ``if`` that clamps a value without ``raise`` or ``return``, deleted lines,
-and files outside ``src_paths`` are not checked.
+and files outside ``src_paths`` are not checked. A change that adds nothing the gate
+mutates is green with 0 mutants; if it adds Python lines under ``src_paths``, the gate
+prints a note that nothing on them was checked.
 
 A mutant the covering tests still pass on is a SURVIVOR. A changed guard that no test
 executes is UNTESTED. Either fails the gate (exit 1). A mutant is KILLED only if its
@@ -47,10 +58,14 @@ Settings live in ``[tool.failclosed.mutation]`` in pyproject.toml at ``--head``:
   measurement sees every test.
 * ``mutant_timeout_s`` (required): time limit for each run, in seconds.
 * ``test_globs``: test file names, default ``["test_*.py", "*_test.py"]``.
-* ``exclude_tests``: globs of repository-relative test files that are never run.
+* ``exclude_tests``: globs of repository-relative test files that are never run; may be
+  empty. Each test file is passed to the test command by name, which bypasses pytest's
+  ``collect_ignore`` and ``norecursedirs``, so files the project's pytest configuration
+  never collects must be listed here.
 * ``import_roots``: directories put first on ``PYTHONPATH`` so that the tests import the
   scratch copy, not an installed package. Default: the directory that holds the top-level
-  package of each ``src_paths`` entry (``src`` for ``src/failclosed``).
+  package of each ``src_paths`` entry (``src`` for ``src/failclosed``). A namespace
+  package has no ``__init__.py`` to find it by, so set this (or pytest's ``pythonpath``).
 * ``runner_image``: empty to run on the host; an image name to run each command in
   ``docker run`` on the host network, as the gate's user, with the scratch copy mounted
   at ``/work`` and the ``FAILCLOSED_*`` variables of the gate's environment passed
@@ -58,21 +73,27 @@ Settings live in ``[tool.failclosed.mutation]`` in pyproject.toml at ``--head``:
   ``docker build --target test -t failclosed-test:local .``; host networking needs Docker
   Engine on Linux.
 
-Unknown keys, wrong types, empty lists and paths missing from the commit are refused.
+Unknown keys, wrong types, empty lists (other than ``exclude_tests``) and paths missing
+from the commit are refused.
 
 Usage: ``failclosed-mutation-gate [--repo .] [--base origin/main] [--head HEAD]``, from the
-repository's top level (needs the ``gate`` extra, which adds ``coverage``).
-Exit codes: 0 every mutant killed, 1 survivor or untested guard, 2 undecidable.
+repository's top level. The gate imports only the standard library and ``coverage``, so
+``pip install --no-deps`` of this package next to ``coverage[toml]>=7.5`` is enough.
+Exit codes: 0 every mutant killed (or nothing to mutate), 1 survivor or untested guard,
+2 undecidable, also when SIGTERM stops the gate; it then kills the running tests and
+removes its scratch copy first.
 """
 
 from __future__ import annotations
 
 import argparse
 import ast
+import bisect
 import contextlib
 import copy
 import dataclasses
 import fnmatch
+import io
 import itertools
 import math
 import os
@@ -81,10 +102,11 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import tomllib
 import traceback
 import uuid
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path, PurePosixPath
@@ -124,6 +146,8 @@ _XDIST_LOADED = re.compile(r"--numprocesses\b")
 _LINE = re.compile(r"[^\r\n]*(?:\r\n|\r|\n)|[^\r\n]+\Z")
 _LINE_BREAK = re.compile(r"\r\n|\r|\n")
 _OPERATOR_WORD = re.compile(r"[<>=!]+|[A-Za-z]+")
+# What follows the expression of a self-documenting f-string field: ``{a > b=}``, ``{a > b = }``.
+_SELF_DOCUMENTING = re.compile(r"[ \t\f\r\n]*=")
 _BOM = "\ufeff"
 # Environment variables that change git diff's output whatever its options say.
 _GIT_DIFF_ENV = frozenset({"GIT_DIFF_OPTS", "GIT_EXTERNAL_DIFF"})
@@ -618,6 +642,36 @@ def _is_guard(node: ast.If) -> bool:
     return not node.orelse and isinstance(node.body[-1], ast.Raise | ast.Return)
 
 
+def _is_main_check(node: ast.expr) -> bool:
+    """Whether ``node`` is the script entry check ``__name__ == "__main__"``, either way round.
+
+    Its mutants say nothing about the code: imported by the tests, a flipped check runs
+    the entry point with the test runner's arguments, and deleting it changes nothing
+    the tests can see.
+    """
+    if not (isinstance(node, ast.Compare) and len(node.ops) == 1 and isinstance(node.ops[0], ast.Eq)):
+        return False
+    pair = (node.left, node.comparators[0])
+    names = [o for o in pair if isinstance(o, ast.Name) and o.id == "__name__"]
+    mains = [o for o in pair if isinstance(o, ast.Constant) and o.value == "__main__"]
+    return len(names) == len(mains) == 1
+
+
+def _raises_not_implemented(node: ast.Raise) -> bool:
+    """Whether ``node`` raises ``NotImplementedError``, which marks a stub, not a refusal."""
+    raised = node.exc.func if isinstance(node.exc, ast.Call) else node.exc
+    return isinstance(raised, ast.Name) and raised.id == "NotImplementedError"
+
+
+def _raise_text(node: ast.Raise) -> str:
+    """The ``raise`` statement, with call arguments and the cause left out."""
+    if node.exc is None:
+        return "raise"
+    if isinstance(node.exc, ast.Call):
+        return f"raise {ast.unparse(node.exc.func)}(...)"
+    return f"raise {ast.unparse(node.exc)}"
+
+
 def _int_constant(node: ast.expr) -> bool:
     return isinstance(node, ast.Constant) and type(node.value) is int
 
@@ -677,6 +731,29 @@ class _Text:
             The character index.
         """
         return self.offset(node.end_lineno, node.end_col_offset)
+
+    def python_lines(self, git_lines: Collection[int]) -> set[int]:
+        r"""Python's numbers for the lines that git numbers ``git_lines``.
+
+        git ends a line at ``\n`` only. Python, and so the AST and coverage, also ends one
+        at a ``\r`` that no ``\n`` follows, so after such a ``\r`` the two numberings
+        differ, and a git line that holds one covers more than one Python line.
+
+        Args:
+            git_lines: 1-based line numbers as ``git diff`` gives them.
+
+        Returns:
+            Every Python line that holds part of one of those lines.
+        """
+        found: set[int] = set()
+        start = 0
+        for number, line in enumerate(self.text.split("\n"), start=1):
+            if number in git_lines:
+                first = bisect.bisect_right(self._starts, start)
+                last = bisect.bisect_right(self._starts, start + max(len(line) - 1, 0))
+                found.update(n for n in range(first, last + 1) if n <= len(self.lines))
+            start += len(line) + 1
+        return found
 
 
 def _compare_edits(node: ast.Compare) -> Iterator[tuple[int, _Change]]:
@@ -740,8 +817,8 @@ def _apply_compare(
     return [(text.start(operand), text.end(operand), str(value))]
 
 
-def _guard_edits(text: _Text, node: ast.If) -> list[_Edit]:
-    """Text edits that replace a guard with ``pass`` and keep every line break.
+def _pass_edits(text: _Text, node: ast.stmt) -> list[_Edit]:
+    """Text edits that replace a statement with ``pass`` and keep every line break.
 
     The guard of an ``elif`` becomes ``else: pass``, which is what the tree holds once
     the branch is removed.
@@ -751,7 +828,7 @@ def _guard_edits(text: _Text, node: ast.If) -> list[_Edit]:
     return [(start, end, statement + "".join(_LINE_BREAK.findall(text.text, start, end)))]
 
 
-def _replace_statement(tree: ast.AST, target: ast.stmt) -> None:
+def _replace_statement(tree: ast.AST, target: ast.AST) -> None:
     for parent in ast.walk(tree):
         for name in ("body", "orelse", "finalbody"):
             block = getattr(parent, name, None)
@@ -782,21 +859,150 @@ def _mutant_text(text: _Text, edits: Sequence[_Edit], mutated: ast.Module, *, la
     return edited
 
 
-def _skipped(source_lines: Sequence[str], lines: frozenset[int]) -> bool:
-    return any(_SKIP.search(source_lines[n - 1]) for n in lines if 0 < n <= len(source_lines))
+@dataclass(frozen=True)
+class _Source:
+    """One file to mutate: its text, its tree and the lines the change touches."""
+
+    path: str
+    text: _Text
+    tree: ast.Module
+    bom: str
+    # Python line numbers: the lines the change adds, and those plus the condition of each
+    # ``if`` whose exit it adds.
+    added: frozenset[int]
+    touched: frozenset[int]
+
+    def skipped(self, lines: frozenset[int]) -> bool:
+        """Whether any of ``lines`` carries the skip pragma.
+
+        Args:
+            lines: Line numbers of a node of :attr:`tree`.
+
+        Returns:
+            Whether the mutants on those lines are skipped.
+        """
+        return any(_SKIP.search(self.text.lines[n - 1]) for n in lines)
+
+    def mutant(
+        self,
+        node: ast.stmt | ast.expr,
+        lines: frozenset[int],
+        description: str,
+        edits: Sequence[_Edit],
+        mutated: ast.Module,
+    ) -> Mutant:
+        """Write one mutant, checking that its text parses to exactly ``mutated``.
+
+        Args:
+            node: The mutated node, in the original tree.
+            lines: Lines whose covering tests judge the mutant.
+            description: What was changed.
+            edits: Text edits that make the change.
+            mutated: The expected tree.
+
+        Returns:
+            The mutant.
+        """
+        label = f"{self.path}:{node.lineno} {description}"
+        edited = _mutant_text(self.text, edits, mutated, label=label)
+        return Mutant(self.path, node.lineno, lines, description, self.bom + edited)
+
+    def without(self, index: int, node: ast.stmt, lines: frozenset[int], description: str) -> Mutant:
+        """The mutant that replaces the statement ``node`` with ``pass``.
+
+        Args:
+            index: Position of ``node`` in :func:`_nodes` order.
+            node: The statement, in the original tree.
+            lines: Lines whose covering tests judge the mutant.
+            description: What was changed.
+
+        Returns:
+            The mutant.
+        """
+        mutated = copy.deepcopy(self.tree)
+        _replace_statement(mutated, _nodes(mutated)[index])
+        return self.mutant(node, lines, description, _pass_edits(self.text, node), mutated)
+
+
+def _compare_mutants(file: _Source, index: int, node: ast.Compare) -> list[Mutant]:
+    span = _span(node)
+    if not span & file.touched or file.skipped(span) or _is_main_check(node):
+        return []
+    found: list[Mutant] = []
+    for position, change in _compare_edits(node):
+        mutated = copy.deepcopy(file.tree)
+        target = _nodes(mutated)[index]
+        assert isinstance(target, ast.Compare)  # noqa: S101 - same walk order on a deep copy
+        before = ast.unparse(target)
+        edits = _apply_compare(file.text, node, target, position, change)
+        found.append(file.mutant(node, span, f"`{before}` -> `{ast.unparse(target)}`", edits, mutated))
+    return found
+
+
+def _guard_mutants(file: _Source, index: int, node: ast.If) -> list[Mutant]:
+    test_span = _span(node.test)
+    if not _is_guard(node) or not test_span & file.touched or file.skipped(test_span):
+        return []
+    if _is_main_check(node.test):
+        return []
+    return [file.without(index, node, test_span, f"guard `if {ast.unparse(node.test)}:` deleted")]
+
+
+def _raise_mutants(file: _Source, index: int, node: ast.Raise, guard_exits: set[int]) -> list[Mutant]:
+    span = _span(node)
+    if not span & file.added or file.skipped(span) or id(node) in guard_exits:
+        return []
+    if _raises_not_implemented(node):
+        return []
+    return [file.without(index, node, span, f"`{_raise_text(node)}` -> `pass`")]
+
+
+def _conditions_of_new_exits(nodes: Sequence[ast.AST], added: frozenset[int]) -> set[int]:
+    """Lines of each ``if`` condition that decides an exit the change adds.
+
+    The exit is an added ``raise`` that ends the body or the ``else`` branch, or an added
+    ``return`` that ends a guard. Turning a logged warning into a ``raise`` changes what
+    the condition decides even when its own line is untouched, so the condition is
+    mutated too.
+    """
+    lines: set[int] = set()
+    for node in nodes:
+        if isinstance(node, ast.If):
+            ends = [node.body[-1], *node.orelse[-1:]]
+            if any(_span(end) & added and (isinstance(end, ast.Raise) or _is_guard(node)) for end in ends):
+                lines |= _span(node.test)
+    return lines
+
+
+def _self_documented(text: _Text, nodes: Sequence[ast.AST], touched: frozenset[int]) -> set[int]:
+    """Ids of the nodes inside a self-documenting f-string field (``f"{a > b=}"``).
+
+    Python copies such a field's source text into a string constant, so a mutant of the
+    expression would have to change that constant too, which a text edit of the
+    expression cannot do. These expressions are logging, not guards: they are not mutated.
+    """
+    hidden: set[int] = set()
+    for node in nodes:
+        if (
+            isinstance(node, ast.FormattedValue)
+            and _span(node) & touched
+            and _SELF_DOCUMENTING.match(text.text, text.end(node.value))
+        ):
+            hidden.update(id(inner) for inner in ast.walk(node.value))
+    return hidden
 
 
 def mutants_for(path: str, source: str, changed: set[int]) -> list[Mutant]:
     """Every mutant of ``source`` that touches a changed line.
 
     A mutant's source is the original text with only the mutated operator, constant or
-    guard rewritten, so comments, formatting and line numbers are unchanged; each is
+    statement rewritten, so comments, formatting and line numbers are unchanged; each is
     checked to parse to exactly the intended tree.
 
     Args:
         path: Repository-relative path (for reporting).
         source: File text.
-        changed: Changed line numbers.
+        changed: Changed line numbers, as ``git diff`` numbers them.
 
     Returns:
         Mutants, in source order.
@@ -810,34 +1016,22 @@ def mutants_for(path: str, source: str, changed: set[int]) -> list[Mutant]:
         original = ast.parse(text.text, filename=path)
     except SyntaxError as exc:
         raise Undecidable(f"{path} does not parse: {exc}") from exc
-    source_lines = [line.rstrip("\r\n") for line in text.lines]
+    nodes = _nodes(original)
+    added = frozenset(text.python_lines(changed))
+    touched = added | _conditions_of_new_exits(nodes, added)
+    file = _Source(path, text, original, bom, added, touched)
+    hidden = _self_documented(text, nodes, touched)
+    guard_exits = {id(node.body[-1]) for node in nodes if isinstance(node, ast.If) and _is_guard(node)}
     found: list[Mutant] = []
-    for index, node in enumerate(_nodes(original)):
-        if (
-            isinstance(node, ast.Compare)
-            and (span := _span(node)) & changed
-            and not _skipped(source_lines, span)
-        ):
-            for position, change in _compare_edits(node):
-                mutated = copy.deepcopy(original)
-                target = _nodes(mutated)[index]
-                assert isinstance(target, ast.Compare)  # noqa: S101 - same walk order on a deep copy
-                before = ast.unparse(target)
-                edits = _apply_compare(text, node, target, position, change)
-                description = f"`{before}` -> `{ast.unparse(target)}`"
-                edited = _mutant_text(text, edits, mutated, label=f"{path}:{node.lineno} {description}")
-                found.append(Mutant(path, node.lineno, span, description, bom + edited))
-        elif isinstance(node, ast.If) and _is_guard(node):
-            test_span = _span(node.test)
-            if test_span & changed and not _skipped(source_lines, test_span):
-                mutated = copy.deepcopy(original)
-                target = _nodes(mutated)[index]
-                assert isinstance(target, ast.If)  # noqa: S101 - same walk order on a deep copy
-                _replace_statement(mutated, target)
-                description = f"guard `if {ast.unparse(node.test)}:` deleted"
-                edits = _guard_edits(text, node)
-                edited = _mutant_text(text, edits, mutated, label=f"{path}:{node.lineno} {description}")
-                found.append(Mutant(path, node.lineno, test_span, description, bom + edited))
+    for index, node in enumerate(nodes):
+        if id(node) in hidden:
+            continue
+        if isinstance(node, ast.Compare):
+            found += _compare_mutants(file, index, node)
+        elif isinstance(node, ast.If):
+            found += _guard_mutants(file, index, node)
+        elif isinstance(node, ast.Raise):
+            found += _raise_mutants(file, index, node, guard_exits)
     return sorted(found, key=lambda m: (m.line, m.description))
 
 
@@ -923,16 +1117,17 @@ def _run(
     cwd: Path,
     timeout_s: float,
     env: Mapping[str, str],
-    on_timeout: Callable[[], None] | None = None,
+    on_stop: Callable[[], None] | None = None,
 ) -> tuple[int | None, str]:
     """Run once; return the exit code (``None`` on timeout) and the whole output.
 
-    The command starts a new session and leads its process group. When it exits or
-    times out, every process left in that group is killed, so a server a test started
-    cannot outlive the run and disturb the next one. A process that leaves the group
-    (``setsid``, ``start_new_session=True``, a daemon that detaches) is not stopped.
-    Output goes to a file, not a pipe, so a leftover process that holds the output open
-    cannot stall the gate.
+    The command starts a new session and leads its process group. When it exits, times
+    out or is cut short (SIGTERM or Ctrl-C to the gate), every process left in that group
+    is killed, so a server a test started cannot outlive the run and disturb the next
+    one. ``on_stop`` is called first when the run times out or is cut short. A process
+    that leaves the group (``setsid``, ``start_new_session=True``, a daemon that
+    detaches) is not stopped. Output goes to a file, not a pipe, so a leftover process
+    that holds the output open cannot stall the gate.
     """
     with tempfile.TemporaryFile() as output:
         try:
@@ -951,8 +1146,12 @@ def _run(
         try:
             code = process.wait(timeout=timeout_s)
         except subprocess.TimeoutExpired:
-            if on_timeout is not None:
-                on_timeout()
+            if on_stop is not None:
+                on_stop()
+        except BaseException:
+            if on_stop is not None:
+                on_stop()
+            raise
         finally:
             _kill_group(process)
             process.wait()
@@ -1008,8 +1207,8 @@ class Runner:
         command = build_command(
             self.settings, self.workspace, args, import_roots=self.import_roots, name=name
         )
-        on_timeout = (lambda: _docker_kill(name)) if name is not None else None
-        return _run(command, self.workspace, self.settings.mutant_timeout_s, self.environment(), on_timeout)
+        on_stop = (lambda: _docker_kill(name)) if name is not None else None
+        return _run(command, self.workspace, self.settings.mutant_timeout_s, self.environment(), on_stop)
 
     def test_args(self, files: Sequence[str]) -> list[str]:
         """Arguments that run ``files`` with the configured test command.
@@ -1119,7 +1318,9 @@ def coverage_map(runner: Runner, wanted: Mapping[str, set[int]]) -> dict[tuple[s
                 f"baseline run of {test_file} did not pass ({why}) on the unmutated commit. The gate "
                 f"ran `{' '.join(['python', *command])}` in a copy that holds only the files tracked in "
                 "that commit (no generated, git-ignored or submodule files); the tests must pass "
-                f"there before any mutant can be judged\n{_tail(output)}"
+                "there before any mutant can be judged. The file is passed by name, so pytest's "
+                "collect_ignore and norecursedirs do not apply: list a file the project's own run "
+                f"never collects in exclude_tests\n{_tail(output)}"
             )
         data = coverage.CoverageData(basename=str(runner.workspace / data_file))
         data.read()
@@ -1270,8 +1471,54 @@ def gate(repo: Path, base: str, head: str) -> Report:
             for mutant in mutants_for(path, _read_source(workspace, path), lines)
         ]
         if not mutants:
+            if changed:
+                count = sum(map(len, changed.values()))
+                print(
+                    f"mutation gate: note: the change adds {count} Python line(s) under src_paths and "
+                    "none holds a comparison, a guard or a raise the gate mutates; nothing was checked",
+                    file=sys.stderr,
+                )
             return Report()
         return Report(_check(mutants, prepare_runner(settings, workspace)))
+
+
+class _Stopped(BaseException):
+    """SIGTERM reached the gate. A BaseException, so that ``except Exception`` lets it pass."""
+
+
+@contextlib.contextmanager
+def _stop_on_sigterm() -> Iterator[None]:
+    """Turn the first SIGTERM into :class:`_Stopped` while the block runs.
+
+    The default action ends the process at once: the running tests, which lead their own
+    session, and the scratch copy would be left behind. Raised instead, the exception
+    unwinds through the clean-up that kills the run's process group and removes the
+    copy. Later SIGTERMs are ignored so that the clean-up can finish. Outside the main
+    thread, where no handler can be set, nothing changes.
+    """
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    fired = False
+
+    def stop(_signum: int, _frame: object) -> None:
+        nonlocal fired
+        if not fired:
+            fired = True
+            raise _Stopped
+
+    previous = signal.signal(signal.SIGTERM, stop)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, previous if previous is not None else signal.SIG_DFL)
+
+
+def _escape_unencodable_output() -> None:
+    """Escape what the output encoding cannot show, rather than fail after a full run."""
+    for stream in (sys.stdout, sys.stderr):
+        if isinstance(stream, io.TextIOWrapper):
+            stream.reconfigure(errors="backslashreplace")
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -1297,8 +1544,22 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--head", default="HEAD", help="the commit to check; it need not be checked out (default: HEAD)"
     )
     args = parser.parse_args(argv)
+    _escape_unencodable_output()
     try:
-        report = gate(args.repo.resolve(), args.base, args.head)
+        with _stop_on_sigterm():
+            return _run_and_report(args.repo.resolve(), args.base, args.head)
+    except _Stopped:
+        print(
+            "mutation gate: UNDECIDABLE: stopped by SIGTERM; the running tests were killed and "
+            "the scratch copy removed",
+            file=sys.stderr,
+        )
+        return 2
+
+
+def _run_and_report(repo: Path, base: str, head: str) -> int:
+    try:
+        report = gate(repo, base, head)
     except Undecidable as exc:
         print(f"mutation gate: UNDECIDABLE: {exc}", file=sys.stderr)
         return 2

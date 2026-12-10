@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import signal
 import subprocess
 import sys
 import textwrap
+import threading
+import time
 from collections.abc import Iterator, Mapping
 from pathlib import Path
 
@@ -340,7 +343,7 @@ def test_a_byte_order_mark_and_crlf_line_ends_are_kept() -> None:
 def test_a_mutant_that_cannot_be_written_exactly_is_undecidable(monkeypatch: pytest.MonkeyPatch) -> None:
     # Stands in for any source the text edit gets wrong: the edit is lost, so the written
     # file would be the unmutated source, which the tests pass. That must never count.
-    monkeypatch.setattr(gate, "_guard_edits", lambda *_: [])
+    monkeypatch.setattr(gate, "_pass_edits", lambda *_: [])
     with pytest.raises(gate.Undecidable, match=r"cannot write the mutant src/bank\.py:4 guard"):
         gate.mutants_for("src/bank.py", textwrap.dedent(GUARDED), {4})
 
@@ -348,6 +351,167 @@ def test_a_mutant_that_cannot_be_written_exactly_is_undecidable(monkeypatch: pyt
 def test_a_skip_pragma_excludes_a_line() -> None:
     source = "def f(x: int) -> bool:\n    return x > 0  # mutation: skip equivalent for unsigned input\n"
     assert gate.mutants_for("src/f.py", source, {2}) == []
+
+
+EXITS = """\
+def settle(ledger: dict[str, int], account: str, amount: int, kind: str) -> int:
+    try:
+        balance = ledger[account]
+    except KeyError:
+        raise LookupError("unknown account") from None
+    if amount <= balance:
+        balance -= amount
+    else:
+        raise ValueError("overdraft")
+    match kind:
+        case "debit":
+            return balance
+        case _:
+            raise ValueError(f"unknown kind {kind}")
+
+
+def stub() -> int:
+    raise NotImplementedError
+
+
+def reread(ledger: dict[str, int], account: str) -> int:
+    try:
+        return ledger[account]
+    except KeyError:
+        print("unknown account")
+        raise
+
+
+def refuse(amount: int) -> None:
+    if amount > 100:
+        raise ValueError("over the example limit")
+"""
+
+
+def test_an_added_raise_is_replaced_by_pass() -> None:
+    # Before, only comparisons and guard conditions on added lines were mutated: a change
+    # that only added these raises had 0 mutants and was green whatever the tests did.
+    mutants = gate.mutants_for("src/bank.py", EXITS, {5, 9, 14, 18, 26, 31})
+    assert [(m.line, m.description) for m in mutants] == [
+        (5, "`raise LookupError(...)` -> `pass`"),
+        # The raise that ends the else branch makes the condition count as changed.
+        (6, "`amount <= balance` -> `amount < balance`"),
+        (6, "`amount <= balance` -> `amount > balance`"),
+        (9, "`raise ValueError(...)` -> `pass`"),
+        (14, "`raise ValueError(...)` -> `pass`"),
+        (26, "`raise` -> `pass`"),
+        # A guard's own raise is covered by deleting the guard; a stub raise is left alone.
+        (30, "`amount > 100` -> `amount <= 100`"),
+        (30, "`amount > 100` -> `amount > 101`"),
+        (30, "`amount > 100` -> `amount > 99`"),
+        (30, "`amount > 100` -> `amount >= 100`"),
+        (30, "guard `if amount > 100:` deleted"),
+    ]
+    by_line = {m.line: m for m in mutants}
+    assert by_line[5].source == EXITS.replace('raise LookupError("unknown account") from None', "pass")
+    assert by_line[5].lines == frozenset({5}), "judged by the tests that reach the raise"
+    for mutant in mutants:
+        compile(mutant.source, "mutant", "exec")
+
+
+GUARD_GAINS_A_RAISE = """\
+def withdraw(balance: int, amount: int) -> int:
+    if amount > balance:
+        log.warning("overdraft")
+        raise ValueError("overdraft")
+    return balance - amount
+"""
+
+
+def test_a_guard_whose_raise_is_added_counts_as_changed() -> None:
+    # Only line 4 is added: the condition was there before, guarding a logged warning.
+    mutants = gate.mutants_for("src/bank.py", GUARD_GAINS_A_RAISE, {4})
+    assert [m.description for m in mutants] == [
+        "`amount > balance` -> `amount <= balance`",
+        "`amount > balance` -> `amount >= balance`",
+        "guard `if amount > balance:` deleted",
+    ]
+    assert {m.lines for m in mutants} == {frozenset({2})}
+    # A line added in the body that is not the guard's exit leaves the guard alone.
+    assert gate.mutants_for("src/bank.py", GUARD_GAINS_A_RAISE, {3}) == []
+
+
+def test_the_script_entry_check_is_not_mutated() -> None:
+    # Before: flipped, it ran main() with pytest's arguments on import (exit 2), and
+    # deleted, it survived (RED), for every module with a command line.
+    source = textwrap.dedent(
+        """\
+        def main() -> int:
+            return 0
+
+
+        if __name__ == "__main__":
+            raise SystemExit(main())
+        if "__main__" == __name__:
+            raise SystemExit(main())
+        """
+    )
+    assert gate.mutants_for("src/cli.py", source, set(range(1, 9))) == []
+    # Only that check is left alone: another test of __name__, and a guard whose condition
+    # is not a comparison, are mutated as usual.
+    other = textwrap.dedent(
+        """\
+        def f(flag: bool) -> None:
+            if not flag:
+                raise ValueError("flag required")
+            if __name__ != "__main__":
+                return
+        """
+    )
+    assert [m.description for m in gate.mutants_for("src/f.py", other, set(range(1, 6)))] == [
+        "guard `if not flag:` deleted",
+        "`__name__ != '__main__'` -> `__name__ == '__main__'`",
+        "guard `if __name__ != '__main__':` deleted",
+    ]
+
+
+def test_a_self_documenting_f_string_is_not_mutated() -> None:
+    # Python copies the text of `amount > balance` into a string constant for the `=`
+    # form. Before, the mutant could not be written and the whole gate exited 2.
+    source = textwrap.dedent(
+        """\
+        def withdraw(balance: int, amount: int) -> int:
+            log.debug(f"{amount > balance=} {amount >= 0 = }")
+            log.debug(f"{amount < 0}")
+            if amount > balance:
+                raise ValueError("overdraft")
+            return balance - amount
+        """
+    )
+    mutants = gate.mutants_for("src/bank.py", source, {2, 3, 4, 5})
+    assert [(m.line, m.description) for m in mutants] == [
+        (3, "`amount < 0` -> `amount < -1`"),
+        (3, "`amount < 0` -> `amount < 1`"),
+        (3, "`amount < 0` -> `amount <= 0`"),
+        (3, "`amount < 0` -> `amount >= 0`"),
+        (4, "`amount > balance` -> `amount <= balance`"),
+        (4, "`amount > balance` -> `amount >= balance`"),
+        (4, "guard `if amount > balance:` deleted"),
+    ]
+
+
+def test_a_lone_carriage_return_does_not_shift_the_changed_lines() -> None:
+    # git ends lines at \n only; Python also at a \r that no \n follows. git numbers the
+    # added guard 3, Python 4. Before, line 3 (the def) was searched: 0 mutants, green.
+    source = "x = 1\r\r\ndef f(a: int) -> int:\r\n    if a > 1: raise ValueError\r\n    return a\r\n"
+    assert source.split("\n")[2] == "    if a > 1: raise ValueError\r", "git's line 3"
+    mutants = gate.mutants_for("src/f.py", source, {3})
+    assert [(m.line, m.description) for m in mutants] == [
+        (4, "`a > 1` -> `a <= 1`"),
+        (4, "`a > 1` -> `a > 0`"),
+        (4, "`a > 1` -> `a > 2`"),
+        (4, "`a > 1` -> `a >= 1`"),
+        (4, "guard `if a > 1:` deleted"),
+    ]
+    # A git line that holds a lone \r covers two Python lines; the last line maps too,
+    # and a line past the end maps to nothing.
+    assert gate._Text(source).python_lines({1}) == {1, 2}
+    assert gate._Text(source).python_lines({4, 5}) == {5}
 
 
 # --------------------------------------------------------------------------- settings
@@ -513,11 +677,135 @@ def test_a_guard_no_test_executes_is_red(tmp_path: Path, capsys: pytest.CaptureF
     assert "UNTESTED    src/bank.py:11 guard `if amount <= 0:` deleted" in out
 
 
+LEDGER_BASE = '''
+import logging
+
+log = logging.getLogger(__name__)
+
+
+class LimitError(Exception):
+    """Refused."""
+
+
+def withdraw(balance: int, amount: int) -> int:
+    """Take amount out of balance."""
+    if amount > balance:
+        log.warning("overdraft")
+    return balance - amount
+
+
+def settle(ledger: dict[str, int], account: str, amount: int) -> int:
+    """Take amount out of an account's balance."""
+    try:
+        balance = ledger[account]
+    except KeyError:
+        log.warning("unknown account")
+        balance = 0
+    return balance - amount
+
+
+def capped(balance: int, amount: int) -> int:
+    """Take amount out of balance, or nothing if it does not fit."""
+    if amount <= balance:
+        return balance - amount
+    return balance
+'''
+
+LEDGER_TESTS = """
+from bank import capped, settle, withdraw
+
+def test_withdraw():
+    assert withdraw(10, 3) == 7
+
+def test_settle():
+    assert settle({"ACCT-DEMO-0001": 10}, "ACCT-DEMO-0001", 3) == 7
+
+def test_capped():
+    assert capped(10, 3) == 7
+"""
+
+# Each change turns a logged or silent fallback into a refusal, the usual way to make
+# code fail closed, and the tests above check none of the refusals.
+FAIL_CLOSED_CHANGES = {
+    "guard body": (
+        'log.warning("overdraft")',
+        'raise LimitError("overdraft")',
+        "SURVIVED    src/bank.py:13 guard `if amount > balance:` deleted",
+    ),
+    "except branch": (
+        'log.warning("unknown account")\n        balance = 0',
+        'raise LimitError("unknown account") from None',
+        "UNTESTED    src/bank.py:23 `raise LimitError(...)` -> `pass`",
+    ),
+    "else branch": (
+        "        return balance - amount\n    return balance\n",
+        '        return balance - amount\n    else:\n        raise LimitError("does not fit")\n',
+        "UNTESTED    src/bank.py:33 `raise LimitError(...)` -> `pass`",
+    ),
+}
+
+
+@pytest.mark.parametrize("where", sorted(FAIL_CLOSED_CHANGES))
+def test_a_new_refusal_no_test_checks_is_red(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], where: str
+) -> None:
+    # Before, each of these changes gave 0 mutants and exit 0.
+    old, new, expected = FAIL_CLOSED_CHANGES[where]
+    assert old in LEDGER_BASE
+    change = LEDGER_BASE.replace(old, new)
+    code, out = run_gate(make_repo(tmp_path, tests=LEDGER_TESTS, base=LEDGER_BASE, change=change), capsys)
+    assert code == 1, out
+    assert expected in out
+
+
+def test_a_new_refusal_the_tests_check_is_green(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    old, new, _ = FAIL_CLOSED_CHANGES["else branch"]
+    change = LEDGER_BASE.replace(old, new)
+    tests = LEDGER_TESTS + textwrap.dedent(
+        """
+        import pytest
+        from bank import LimitError
+
+        def test_whole_balance_fits():
+            assert capped(10, 10) == 0
+
+        def test_one_more_is_refused():
+            with pytest.raises(LimitError):
+                capped(10, 11)
+        """
+    )
+    code, out = run_gate(make_repo(tmp_path, tests=tests, base=LEDGER_BASE, change=change), capsys)
+    assert code == 0, out
+    assert "killed      src/bank.py:33 `raise LimitError(...)` -> `pass`" in out
+    assert out.count("killed") == 3
+
+
 def test_a_failing_baseline_is_undecidable(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     broken = PINNED_TESTS + "\ndef test_already_broken():\n    assert withdraw(1, 1) == 1\n"
     code, out = run_gate(make_repo(tmp_path, tests=broken), capsys)
     assert code == 2, out
     assert "baseline run of tests/test_bank.py did not pass" in out
+
+
+def test_a_test_file_pytest_never_collects_is_named_with_the_fix(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # Sample input shaped like a test file, which the project's own run skips through
+    # collect_ignore. The gate passes files by name, so pytest runs it anyway.
+    extra = {
+        "tests/conftest.py": 'collect_ignore = ["data"]\n',
+        "tests/data/test_sample_input.py": "def test_sample():\n    assert False\n",
+    }
+    code, out = run_gate(make_repo(tmp_path, extra=extra), capsys)
+    assert code == 2, out
+    assert "baseline run of tests/data/test_sample_input.py did not pass" in out
+    assert "collect_ignore and norecursedirs do not apply" in out
+    assert "never collects in exclude_tests" in out
+
+    pyproject = PYPROJECT + 'exclude_tests = ["tests/data/*"]\n'
+    (tmp_path / "excluded").mkdir()
+    code, out = run_gate(make_repo(tmp_path / "excluded", extra=extra, pyproject=pyproject), capsys)
+    assert code == 0, out
 
 
 def test_an_unknown_base_is_undecidable(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -531,6 +819,8 @@ def test_a_change_with_nothing_to_mutate_is_green(tmp_path: Path, capsys: pytest
     code, out = run_gate(make_repo(tmp_path, tests=PINNED_TESTS, change=renamed), capsys)
     assert code == 0, out
     assert "0 mutant(s)" in out
+    # Green, but not silently: the adopter is told that nothing was checked.
+    assert "note: the change adds 1 Python line(s) under src_paths and none holds a comparison" in out
 
 
 def test_a_kill_that_does_not_repeat_on_clean_source_is_undecidable(
@@ -781,6 +1071,36 @@ def test_an_unexpected_error_is_undecidable(
     assert "UNDECIDABLE: internal error: RuntimeError('unforeseen')" in out
 
 
+def test_an_output_encoding_without_the_characters_still_reports(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # As with PYTHONIOENCODING=ascii or a C locale on some systems. Before, printing the
+    # first result raised UnicodeEncodeError after the whole run: exit 1, read as red.
+    mutant = gate.Mutant("src/fx.py", 3, frozenset({3}), "`currency == '€'` -> `currency != '€'`", "")
+    monkeypatch.setattr(
+        gate, "gate", lambda *_: gate.Report([(mutant, gate.Status.KILLED, "1 test file(s)")])
+    )
+    stdout = io.TextIOWrapper(io.BytesIO(), encoding="ascii")
+    monkeypatch.setattr(sys, "stdout", stdout)
+    assert gate.main(["--repo", str(tmp_path), "--base", "HEAD~1"]) == 0
+    stdout.flush()
+    assert "killed      src/fx.py:3 `currency == '\\u20ac'`" in stdout.buffer.getvalue().decode("ascii")
+
+
+def test_the_gate_imports_only_the_standard_library() -> None:
+    # The documented install is `pip install --no-deps` beside coverage, so the gate must
+    # not need any of the package's runtime dependencies.
+    probe = (
+        "import sys\n"
+        "before = set(sys.modules)\n"
+        "import failclosed.tools.mutation_gate\n"
+        "print(' '.join(sorted({m.split('.')[0] for m in set(sys.modules) - before})))\n"
+    )
+    done = subprocess.run([sys.executable, "-c", probe], check=True, capture_output=True, text=True)
+    imported = set(done.stdout.split())
+    assert imported - set(sys.stdlib_module_names) == {"failclosed"}
+
+
 # --------------------------------------------------------------------------- processes
 
 COUNTDOWN_BASE = '''
@@ -853,6 +1173,111 @@ def test_a_timed_out_mutant_leaves_no_process_behind(
     assert "undecidable src/bank.py:6 guard `if n == 0:` deleted (timed out)" in out
     assert out.count("killed") == 3
     assert len(pids) == 9, "baseline, four mutants, a second run of each of the three kills, one clean re-run"
+
+
+def test_sigterm_kills_the_running_tests_and_removes_the_copy(tmp_path: Path, pid_dir: Path) -> None:
+    # SIGTERM is what timeout, docker stop and CI cancellation send. Before, it ended the
+    # gate at once: the test run, which leads its own session, and the scratch copy
+    # outlived it.
+    tests = PINNED_TESTS + textwrap.dedent(
+        f"""
+        import os
+        import time
+        from pathlib import Path
+
+        def test_slow():
+            Path({str(pid_dir)!r}, str(os.getpid())).touch()
+            time.sleep(120)
+        """
+    )
+    repo = make_repo(tmp_path, tests=tests)
+    scratch = tmp_path / "tmp"
+    scratch.mkdir()
+    command = [
+        sys.executable,
+        "-m",
+        "failclosed.tools.mutation_gate",
+        "--repo",
+        str(repo),
+        "--base",
+        "HEAD~1",
+    ]
+    with subprocess.Popen(
+        command, env={**os.environ, "TMPDIR": str(scratch)}, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+    ) as running:
+        try:
+            deadline = time.monotonic() + 60
+            while not any(pid_dir.iterdir()):
+                assert running.poll() is None, running.communicate()
+                assert time.monotonic() < deadline, "the test run never started"
+                time.sleep(0.1)
+            running.send_signal(signal.SIGTERM)
+            _, err = running.communicate(timeout=30)
+        finally:
+            if running.poll() is None:
+                running.kill()
+    assert running.returncode == 2, err
+    assert b"UNDECIDABLE: stopped by SIGTERM" in err
+    assert [pid for pid in (int(p.name) for p in pid_dir.iterdir()) if _alive(pid)] == []
+    assert list(scratch.iterdir()) == [], "the scratch copy outlived the gate"
+
+
+def test_the_first_sigterm_raises_and_later_ones_are_ignored() -> None:
+    def callers_own_handler(*_: object) -> None:
+        pass
+
+    previous = signal.signal(signal.SIGTERM, callers_own_handler)
+    try:
+        with gate._stop_on_sigterm():
+            with pytest.raises(gate._Stopped):
+                signal.raise_signal(signal.SIGTERM)
+            signal.raise_signal(signal.SIGTERM)  # during the clean-up: ignored
+        assert signal.getsignal(signal.SIGTERM) is callers_own_handler, "the handler is put back"
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+
+def test_sigterm_handling_is_skipped_outside_the_main_thread() -> None:
+    # signal.signal refuses to run there; main() called from a worker thread must still work.
+    errors: list[BaseException] = []
+
+    def enter() -> None:
+        try:
+            with gate._stop_on_sigterm():
+                pass
+        except BaseException as exc:  # noqa: BLE001 - recorded for the assertion below
+            errors.append(exc)
+
+    worker = threading.Thread(target=enter)
+    worker.start()
+    worker.join()
+    assert errors == []
+
+
+def test_a_run_cut_short_kills_its_group_and_stops_the_container(tmp_path: Path, pid_dir: Path) -> None:
+    # Killing the docker client does not stop its container, so a run cut short must
+    # call on_stop (docker kill) as a timeout does. Before, only a timeout called it.
+    stopped: list[bool] = []
+
+    class CutShort(Exception):
+        pass
+
+    def cut_short(*_: object) -> None:
+        raise CutShort
+
+    child = (
+        f"import os, pathlib, time; pathlib.Path({str(pid_dir)!r}, str(os.getpid())).touch(); time.sleep(60)"
+    )
+    previous = signal.signal(signal.SIGALRM, cut_short)
+    signal.setitimer(signal.ITIMER_REAL, 1.0)
+    try:
+        with pytest.raises(CutShort):
+            gate._run([sys.executable, "-c", child], tmp_path, 60, os.environ, lambda: stopped.append(True))
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+    assert stopped == [True]
+    assert [pid for pid in (int(p.name) for p in pid_dir.iterdir()) if _alive(pid)] == []
 
 
 # --------------------------------------------------------------------------- runner_image

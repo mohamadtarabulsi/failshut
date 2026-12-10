@@ -7,17 +7,20 @@ run or decide, which must fail the build too.
 
 ## Mutation gate
 
-`failclosed-mutation-gate` fails a change whose guards the tests do not pin. It checks every line the change adds under `src_paths`. On each line it breaks a comparison or a guard, one mutant at a time, and runs the test files that execute that line. If those tests still pass, the gate is red.
+`failclosed-mutation-gate` fails a change whose guards the tests do not pin. It checks every line the change adds under `src_paths`. On each line it breaks a comparison, a guard or a `raise`, one mutant at a time, and runs the test files that execute that line. If those tests still pass, the gate is red.
 
 ### Install
 
-Install it into the environment your tests run in. The gate runs your test command under its own interpreter, so that interpreter needs your project, its test dependencies and `coverage` (the `gate` extra). It needs Python 3.12 or newer.
+Install it into the environment your tests run in. The gate runs your test command under its own interpreter, so that interpreter needs your project, its test dependencies and `coverage`. It needs Python 3.12 or newer.
+
+The gate itself imports only the standard library and `coverage`. Install the package without its dependencies, so that the library's runtime dependencies (such as `pydantic>=2.12` and `mcp>=2.3`) stay out of your test environment and cannot conflict with your own pins:
 
 ```bash
-pip install "failclosed[gate] @ git+https://github.com/mohamadtarabulsi/failclosed"
+pip install "coverage[toml]>=7.5"
+pip install --no-deps "failclosed @ git+https://github.com/mohamadtarabulsi/failclosed"
 ```
 
-The `failclosed` name on PyPI belongs to an unrelated project, so `pip install 'failclosed[gate]'` without the URL installs that project instead. When failclosed is already installed without the extra, add the dependency the extra names: `pip install 'coverage[toml]>=7.5'`.
+`pip check` then reports those dependencies as missing, which is expected for this install. If your project already uses failclosed as a library, the gate is installed with it: add `coverage[toml]>=7.5` (the dependency the `gate` extra names) to your test dependencies instead. The `failclosed` name on PyPI belongs to an unrelated project, so always install from the URL or from a wheel you build: `pip install 'failclosed[gate]'` without the URL installs that project instead.
 
 ### Configure
 
@@ -42,13 +45,13 @@ exclude_tests = ["tests/slow/*"]            # optional
 | `test_command` | `["python", "-m", "<module>", ...]`. `python3` and `pythonX.Y` are accepted and mean the gate's own interpreter. A bare `pytest` means `python -m pytest`. A shell, a launcher or a path to another interpreter is refused: run the gate itself inside the project's environment. |
 | `mutant_timeout_s` | Limit for every run the gate starts. A run that hits it is undecidable. |
 | `test_globs` | Test file names. The default matches pytest's. |
-| `exclude_tests` | Repository-relative globs of test files that are never run. Use it for tests that need infrastructure the gate's job lacks, or that never execute `src_paths`. |
-| `import_roots` | Directories put first on `PYTHONPATH`, so that the tests import the scratch copy rather than an installed copy of the package. The default (`src` for `src/yourpkg`, `.` for a top-level package) fits most layouts. |
+| `exclude_tests` | Repository-relative globs of test files that are never run; may be empty. Use it for tests that need infrastructure the gate's job lacks, or that never execute `src_paths`. The gate passes each test file to the test command by name, which bypasses pytest's `collect_ignore`, `norecursedirs` and `testpaths`: list here any file under `test_paths` that matches `test_globs` but that your own pytest run never collects, such as sample inputs named like tests. |
+| `import_roots` | Directories put first on `PYTHONPATH`, so that the tests import the scratch copy rather than an installed copy of the package. The default is the directory above the top-level package of each `src_paths` entry, found by its `__init__.py`: `src` for `src/yourpkg`, `.` for a top-level package. A namespace package has no `__init__.py`, so for `src/acme/bank` imported as `acme.bank` the default is `src/acme`, which is wrong: set `import_roots = ["src"]`, or `pythonpath = ["src"]` in your pytest settings. |
 | `runner_image` | Empty: run on the host. An image name: run every command in `docker run --network host` as the gate's user. The scratch copy is mounted at `/work` and every `FAILCLOSED_*` variable is passed through by name. The image needs `python` on its `PATH`, with the project's test dependencies and `coverage`. Host networking needs Docker Engine on Linux. |
 
 The gate refuses these with exit 2, and the message names the key:
 
-- an unknown key, a wrong type or an empty list;
+- an unknown key, a wrong type or an empty list (`exclude_tests` may be empty);
 - a path that is not a directory in the commit (names are case-sensitive);
 - a `test_command` of another shape.
 
@@ -65,8 +68,8 @@ failclosed-mutation-gate --base main --head feature     # any commit; it need no
 
 | Code | Meaning |
 | --- | --- |
-| 0 | Green. Every mutant was killed: the covering tests failed on it twice, and passed again on the unmutated source afterwards. |
-| 1 | Red. A mutant survived (the covering tests still pass on it), or no test executes a changed guard (UNTESTED). |
+| 0 | Green. Every mutant was killed: the covering tests failed on it twice, and passed again on the unmutated source afterwards. A change that adds nothing the gate mutates is green too, with 0 mutants. When it adds Python lines under `src_paths` that hold nothing to mutate (only docstrings, arithmetic or logging, say), the gate prints a note that nothing was checked. |
+| 1 | Red. A mutant survived (the covering tests still pass on it), or no test executes the line of a mutant, such as a changed guard or an added `raise` (UNTESTED). |
 | 2 | Undecidable. Never treat 2 as a pass. See the causes below. |
 
 Causes of exit 2:
@@ -77,6 +80,7 @@ Causes of exit 2:
 - a run errors (for example, a mutant that breaks import) or times out;
 - a kill did not repeat (the second run on the mutant passed, or the clean re-run failed);
 - a mutant cannot be written into the source exactly;
+- the gate received SIGTERM (it kills the running tests and removes its scratch copy first);
 - the gate itself failed.
 
 A CI step fails on any nonzero exit, so 2 fails the job.
@@ -84,7 +88,7 @@ A CI step fails on any nonzero exit, so 2 fails the job.
 ### Requirements
 
 - **Full history.** The gate diffs `--head` against its merge base with `--base`. In CI, check out with `fetch-depth: 0`. Without a merge base the result is undecidable.
-- **`coverage` in the interpreter that runs the tests** (the `gate` extra). Each test file runs once under `python -m coverage run`.
+- **`coverage` in the interpreter that runs the tests** (see [Install](#install)). Each test file runs once under `python -m coverage run`.
 - **Commit first.** The gate checks the commit `--head`, never the working tree. It runs your tests in a scratch copy of that commit, and the copy holds tracked files only: no generated, git-ignored or submodule files.
   - If your package imports a file generated at build time (a version file, for example), the import must tolerate its absence, or the file must be committed. Otherwise the unmutated tests fail and the gate exits 2; the message says why.
 - **Tests that pass on the commit and give the same result every run.**
@@ -95,6 +99,7 @@ A CI step fails on any nonzero exit, so 2 fails the job.
   - Code that runs only in subprocesses your tests start is not measured. Lines run only there are reported UNTESTED (red). If nothing under `src_paths` is measured at all, the gate exits 2.
 - **Run it on the repository's top level.** `--repo` (default: the current directory) must be the top level. A subproject of a monorepo with its own `pyproject.toml` is not supported.
 - **Linux or macOS.** Each run leads its own process group, which is killed when the run ends or times out. A process that leaves the group (`setsid`, `start_new_session=True`, a daemon) is not stopped: tests must stop such helpers themselves.
+- **Stopping it.** On SIGTERM (what `timeout`, `docker stop` and a cancelled CI job send) or Ctrl-C, the gate kills the running tests' process group (under `runner_image`, it also stops the container with `docker kill`) and removes its scratch copy before it exits. After SIGTERM the exit code is 2.
 
 ### What it mutates, and what it does not
 
@@ -103,21 +108,27 @@ These are mutated, on lines the change adds under `src_paths` only:
 - comparisons flipped: `<` to `>=`, `<=` to `>`, `==` to `!=`, `in` to `not in`, `is` to `is not`, and back;
 - boundaries shifted: `<` to `<=`, `>` to `>=`, and back;
 - integer literals in a comparison moved by one in each direction;
-- guard branches deleted: an `if` or `elif` with no `else` whose body ends in `raise` or `return` is replaced by `pass`.
+- guard branches deleted: an `if` or `elif` with no `else` whose body ends in `raise` or `return` is replaced by `pass`;
+- an added `raise` replaced by `pass`: in an `else` or `except` branch, a `match` case, or anywhere else. The `raise` that ends a guard is covered by deleting the guard, and `raise NotImplementedError` is left alone.
 
-A mutant changes only the text of that operator, literal or guard. Comments, formatting and line numbers stay as they are, so a test that reads the source cannot tell a mutant by its layout.
+An `if` also counts as changed when the change adds the `raise` that ends one of its branches, or the `return` that ends a guard, even if the condition's own line is untouched. Turning `log.warning("overdraft")` into `raise LimitError("overdraft")` under an existing `if amount > balance:` therefore mutates that condition and deletes the guard.
+
+A mutant changes only the text of that operator, literal or statement. Comments, formatting and line numbers stay as they are, so a test that reads the source cannot tell a mutant by its layout.
 
 These are not checked:
 
 - caps written as `min(...)` or `max(...)`;
 - `and`, `or` and `not`;
 - arithmetic and assignments;
-- an `if` that clamps a value without `raise` or `return`, and an `if` with an `else`;
+- an `if` that clamps a value without `raise` or `return`, and an `if` with an `else` unless the change adds the `raise` that ends one of its branches;
+- a `return` other than the one that ends a guard;
 - limits that are not integer literals, such as `Decimal("100")`, floats or named constants (only the operator next to them is flipped);
+- the script entry point `if __name__ == "__main__":`, which the tests import rather than run;
+- comparisons inside a self-documenting f-string field (`f"{amount > cap=}"`), whose text Python also copies into a string;
 - deleted lines, and lines that a rename only moves;
 - files outside `src_paths`, such as SQL migrations, scripts and configuration.
 
-A guard at module level whose mutant breaks import makes pytest exit 2, so it is undecidable. Mark such a line, or a line whose mutant is equivalent, with `# mutation: skip <reason>`. The pragma skips every mutant on that line.
+A guard at module level whose mutant breaks import makes pytest exit 2, so it is undecidable. A `raise` no test can reach, such as the default case of a `match` that covers every value, is reported UNTESTED. Mark such a line, or a line whose mutant is equivalent, with `# mutation: skip <reason>`. The pragma skips every mutant on that line; a guard's deletion belongs to its `if` line.
 
 ### Cost
 
@@ -128,7 +139,7 @@ Every run is a fresh interpreter, limited by `mutant_timeout_s`:
 3. one run per mutant, of only the test files that executed its line, and a second run for each mutant those files fail on;
 4. one re-run on the clean source per distinct set of test files that killed a mutant.
 
-A comparison operator gives 2 mutants, each integer literal in it 2 more, and a guard 1. For example, `if amount > cap: raise ...` gives 3. The baseline dominates small changes. On this repository, the self-test (one changed guard, 3 mutants, a baseline of 33 test files, the gate's own tests among them) takes a few minutes. Use `exclude_tests` for test files that can never execute `src_paths`.
+`<`, `<=`, `>` and `>=` give 2 mutants each (a flip and a boundary shift); `==`, `!=`, `in`, `not in`, `is` and `is not` give 1 (a flip). Each integer literal in a comparison gives 2 more, a guard 1 and an added `raise` outside a guard 1. For example, `if amount > cap: raise ...` gives 3, and `if currency == "EUR": raise ...` gives 2. The baseline dominates small changes. On this repository, the self-test (one changed guard, 3 mutants, a baseline of 33 test files, the gate's own tests among them) takes a few minutes. Use `exclude_tests` for test files that can never execute `src_paths`.
 
 ### GitHub Actions
 
@@ -144,7 +155,12 @@ A comparison operator gives 2 mutants, each integer literal in it 2 more, and a 
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pip install -e '.[dev]' "failclosed[gate] @ git+https://github.com/mohamadtarabulsi/failclosed"
+      # Placeholder: install your project and its test dependencies (pytest included) your usual way.
+      - run: pip install -e '.[dev]'
+      # The gate without failclosed's runtime dependencies, which could clash with your pins.
+      - run: |
+          pip install "coverage[toml]>=7.5"
+          pip install --no-deps "failclosed @ git+https://github.com/mohamadtarabulsi/failclosed"
       - run: failclosed-mutation-gate --base "origin/${{ github.base_ref }}"
 ```
 
