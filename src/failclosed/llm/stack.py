@@ -212,7 +212,11 @@ class GatewayService:
         return self.stack.gateway
 
     async def aclose(self) -> None:
-        """Finish ledger updates that outlived their callers and telemetry, then close Redis and Postgres."""
+        """Drain the gateway, flush telemetry, then close Redis and Postgres.
+
+        Draining refuses new calls and waits (up to 5 s) for the calls in flight and their
+        ledger and counter updates, including those of callers cancelled a moment ago.
+        """
         try:
             await self.stack.gateway.drain()
             await self.telemetry.aclose()

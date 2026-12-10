@@ -103,6 +103,15 @@ class SpendFlagUnavailableError(GatewayRefusedError):
     reason = "spend_flag_unavailable"
 
 
+class GatewayClosedError(GatewayRefusedError):
+    """The gateway is shutting down (:meth:`~failclosed.llm.gateway.Gateway.drain` was called).
+
+    It takes no new calls; calls already in flight finish, with their bookkeeping.
+    """
+
+    reason = "gateway_closed"
+
+
 class CacheGuardError(GatewayRefusedError):
     """A cached prompt prefix would contain live data, PII or undeclared text."""
 

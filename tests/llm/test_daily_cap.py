@@ -2,6 +2,7 @@
 
 import asyncio
 import uuid
+from datetime import UTC, datetime
 from decimal import Decimal
 
 import pytest
@@ -10,7 +11,7 @@ from structlog.testing import capture_logs
 
 from failclosed.core.clock import ManualClock
 from failclosed.core.db import SingleConnectionSource
-from failclosed.core.redis_atomic import CappedCounter
+from failclosed.core.redis_atomic import COUNTED_SUFFIX, CappedCounter
 from failclosed.llm.daily_cap import DailyCap
 from failclosed.llm.errors import DailyCapReachedError, DailyCapUnavailableError
 from failclosed.llm.ledger import CostLedger, LedgerHold
@@ -136,3 +137,50 @@ async def test_a_counted_attempt_over_the_cap_is_refused_and_comes_back_out(
     assert await cap.spent_usd("fake") == Decimal("0.30"), "the refused attempt holds nothing"
     await cap.reserve("fake", Decimal("0.30"), attempt=first.attempt)
     assert await cap.spent_usd("fake") == Decimal("0.30")
+
+
+async def test_a_counter_whose_counted_set_redis_dropped_is_rebuilt_not_counted_twice(
+    db: SingleConnectionSource, redis: aioredis.Redis, key_prefix: str, clock: ManualClock
+) -> None:
+    ledger = CostLedger(db, timeout_s=5)
+    cap = DailyCap(
+        CappedCounter(redis, ttl_s=2 * 86_400),
+        caps_usd={"fake": Decimal("1.00")},
+        key_prefix=key_prefix,
+        clock=clock,
+        ledger=ledger,
+    )
+    first, second, third = [await _reserve_row(ledger, clock, worst) for worst in ("0.10", "0.20", "0.30")]
+    await cap.reserve("fake", Decimal("0.10"), attempt=first.attempt)
+    assert await cap.spent_usd("fake") == Decimal("0.60"), "rebuilt: all three rows, each once"
+    await redis.delete(f"{key_prefix}:dailycap:fake:{clock.now().date().isoformat()}{COUNTED_SUFFIX}")
+    with capture_logs() as logs:
+        await cap.reserve("fake", Decimal("0.20"), attempt=second.attempt)
+        await cap.reserve("fake", Decimal("0.30"), attempt=third.attempt)
+    assert await cap.spent_usd("fake") == Decimal("0.60"), "still each once, as the ledger counts them"
+    assert ("daily_cap.counted_set_lost", "warning") in [(e["event"], e["log_level"]) for e in logs]
+
+
+async def test_an_attempt_is_counted_on_the_day_of_its_ledger_row(
+    db: SingleConnectionSource, redis: aioredis.Redis, key_prefix: str, clock: ManualClock
+) -> None:
+    ledger = CostLedger(db, timeout_s=5)
+    cap = DailyCap(
+        CappedCounter(redis, ttl_s=2 * 86_400),
+        caps_usd={"fake": Decimal("1.00")},
+        key_prefix=key_prefix,
+        clock=clock,
+        ledger=ledger,
+    )
+    clock.set_wall(datetime(2026, 1, 15, 23, 59, 59, 990_000, tzinfo=UTC))
+    row = await _reserve_row(ledger, clock, "0.25")
+    clock.advance(0.02)  # midnight passes between the ledger row and the reservation
+    held = await cap.reserve("fake", Decimal("0.25"), attempt=row.attempt, at=row.occurred_at)
+    assert held.key.endswith(":2026-01-15"), "the row's day, not the clock's"
+    assert await cap.spent_usd("fake") == Decimal(0), "nothing on the 16th"
+    clock.set_wall(datetime(2026, 1, 15, 23, 0, tzinfo=UTC))
+    assert await cap.spent_usd("fake") == Decimal("0.25"), "counted once, by the rebuild from its own day"
+    await cap.withdraw("fake", Decimal("0.25"), attempt=row.attempt, at=row.occurred_at)
+    assert await cap.spent_usd("fake") == Decimal("0.25"), "it reserved: nothing to take back"
+    with pytest.raises(ValueError, match="timezone-aware"):
+        await cap.reserve("fake", Decimal("0.01"), at=datetime(2026, 1, 15, 12, 0))

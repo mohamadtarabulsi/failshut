@@ -26,8 +26,12 @@ request) is spend the cap never sees.
   request was sent, a broken reply, a caller cancelled while the provider ran). Cancelling
   the caller never cuts this bookkeeping short: the steps before the provider call and the
   settling after it run in their own task, so a caller cancelled before the call has its
-  attempt released and one cancelled after it still records the exact cost. A row a
-  crashed worker leaves `reserved` keeps counting at its worst case. The ledger can
+  attempt released and one cancelled after it still records the exact cost. An update
+  that the database refuses or times out is retried in the background until it lands.
+  Shutting down drains the gateway first: new calls are refused, and the calls in flight
+  and their bookkeeping finish before the pool closes. A row a crashed worker leaves
+  `reserved`, or one a draining worker could not write before it gave up (it logs the
+  state and cost the row should hold), keeps counting at its worst case. The ledger can
   over-count; it cannot miss an attempt that may have billed.
 - **The monthly cap is a reservation too.** A trigger keeps running totals per UTC month
   (`llm_spend_months`: spent, and reserved in flight). The reservation locks the month's
@@ -46,7 +50,11 @@ request) is spend the cap never sees.
   Redis does not hand out a second day's budget. Those rows include attempts whose own
   reservation has not happened yet (the row is written first); the rebuild names them in
   a set beside the counter, and their reservations then add nothing, so a burst at the
-  start of a day counts each attempt once. A counter's TTL must outlive its day.
+  start of a day counts each attempt once. The set also holds a marker that nothing
+  removes: a counter found without it lost its set (Redis evicted that key alone) and is
+  rebuilt too, rather than counting those attempts twice. An attempt reserves on the
+  counter of its ledger row's UTC day, even when midnight passes between the two, so each
+  day's counter and ledger cover the same attempts. A counter's TTL must outlive its day.
 - **Reaching the cap engages a flag only an operator clears.** When the month's settled
   spend leaves no room for a call that no model in its tier can fit, the gateway engages
   the spend flag. A call crowded out only by calls still in flight is refused without

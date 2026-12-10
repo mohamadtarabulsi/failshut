@@ -16,8 +16,14 @@ second day's budget. The gateway writes each attempt's ledger row before it rese
 the rows can include attempts that have not reserved yet: the rebuilt counter records
 which (see :class:`~failclosed.core.redis_atomic.CappedCounter`), and their reservations
 then add nothing, so each attempt is counted once however many calls are in flight.
-Settling never creates a missing counter; the next reservation rebuilds it. Without a
-ledger a lost counter restarts at zero, which the constructor's docstring states.
+Settling never creates a missing counter; the next reservation rebuilds it. A counter
+whose set of counted attempts Redis dropped alone is rebuilt the same way, since its
+attempts would otherwise count twice. Without a ledger a lost counter restarts at zero,
+which the constructor's docstring states.
+
+An attempt is counted on the UTC day of its ledger row (``at``), even when its reservation
+runs a moment after midnight: the counter it reserves on, and the rebuild of that counter,
+are the row's day, so each day's counter and ledger cover the same attempts.
 
 If Redis or the ledger cannot be read the call is refused. An unknown provider has no
 budget and is refused too.
@@ -27,7 +33,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Protocol
 
@@ -96,14 +102,24 @@ class DailyCap:
         self._prefix = key_prefix
         self._clock = clock or SystemClock()
 
-    def _key(self, provider: str) -> str:
-        day = self._clock.now().date().isoformat()
-        return f"{self._prefix}:dailycap:{provider}:{day}"
+    def _day(self, at: datetime | None) -> datetime:
+        when = self._clock.now() if at is None else at
+        if when.tzinfo is None:
+            raise ValueError("a daily cap needs a timezone-aware time to pick its UTC day")
+        return when
+
+    def _key(self, provider: str, day: datetime) -> str:
+        return f"{self._prefix}:dailycap:{provider}:{day.astimezone(UTC).date().isoformat()}"
 
     async def reserve(
-        self, provider: str, worst_case_usd: Decimal, *, attempt: str | None = None
+        self,
+        provider: str,
+        worst_case_usd: Decimal,
+        *,
+        attempt: str | None = None,
+        at: datetime | None = None,
     ) -> Reservation:
-        """Hold ``worst_case_usd`` against today's counter, or refuse.
+        """Hold ``worst_case_usd`` against the day's counter, or refuse.
 
         Args:
             provider: Provider name.
@@ -113,6 +129,9 @@ class DailyCap:
                 from rows that include it counts it already, so this reservation adds
                 nothing for it. A refusal takes it back out of such a counter; after any
                 other failure, release the row and call :meth:`withdraw`.
+            at: Picks the UTC day: the time of the attempt's ledger row
+                (:attr:`~failclosed.llm.ledger.LedgerHold.occurred_at`), so that an attempt
+                written just before midnight is counted on the day its row is. Defaults to now.
 
         Returns:
             The reservation to settle or release later.
@@ -120,17 +139,22 @@ class DailyCap:
         Raises:
             DailyCapReachedError: The reservation would exceed the cap, or the provider has none.
             DailyCapUnavailableError: The counter (or the ledger it is rebuilt from) could not be read.
+            ValueError: ``at`` is naive.
         """
         cap = self._caps.get(provider)
         if cap is None:
             raise DailyCapReachedError(f"no daily cap configured for provider {provider!r}")
-        key = self._key(provider)
+        day = self._day(at)
+        key = self._key(provider, day)
         micros = usd_to_micros(worst_case_usd)
         rebuild = self._ledger is not None
         try:
             result = await self._counter.reserve(key, micros, cap, require_existing=rebuild, member=attempt)
             if result.missing:
-                await self._rebuild(provider, key)
+                if result.seed_lost:
+                    # Redis dropped the set but kept the counter: rebuilt, its attempts count once.
+                    logger.warning("daily_cap.counted_set_lost", provider=provider, key=key)
+                await self._rebuild(provider, key, day)
                 result = await self._counter.reserve(key, micros, cap, require_existing=True, member=attempt)
         except CounterUnavailableError as exc:
             logger.critical("daily_cap.unavailable_refusing", provider=provider, error=str(exc))
@@ -144,11 +168,11 @@ class DailyCap:
             )
         return Reservation(provider=provider, key=key, micros=micros)
 
-    async def _rebuild(self, provider: str, key: str) -> None:
+    async def _rebuild(self, provider: str, key: str, at: datetime) -> None:
         if self._ledger is None:
             raise CounterUnavailableError(f"{key!r} is missing and there is no ledger to rebuild it from")
         try:
-            day = await self._ledger.day_position(provider, self._clock.now())
+            day = await self._ledger.day_position(provider, at)
         except DB_ERRORS as exc:
             logger.critical("daily_cap.rebuild_unreadable_refusing", provider=provider, error=repr(exc))
             raise CounterUnavailableError(f"ledger unreadable while rebuilding {key!r}") from exc
@@ -156,7 +180,9 @@ class DailyCap:
         if await self._counter.seed(key, seed, counted=sorted(day.in_flight)):
             _log_seeded(provider, seed, day)
 
-    async def withdraw(self, provider: str, worst_case_usd: Decimal, *, attempt: str) -> None:
+    async def withdraw(
+        self, provider: str, worst_case_usd: Decimal, *, attempt: str, at: datetime | None = None
+    ) -> None:
         """Take back an attempt that will never hold a reservation, if a rebuild counted it.
 
         Call it when :meth:`reserve` raised (or never ran) for an attempt whose ledger row
@@ -168,11 +194,13 @@ class DailyCap:
             provider: Provider name.
             worst_case_usd: The attempt's worst case, as given to :meth:`reserve`.
             attempt: The attempt's key, as given to :meth:`reserve`.
+            at: The time given to :meth:`reserve` (it picks the day's counter).
         """
         if provider not in self._caps:
             return
+        key = self._key(provider, self._day(at))
         try:
-            await self._counter.withdraw(self._key(provider), attempt, usd_to_micros(worst_case_usd))
+            await self._counter.withdraw(key, attempt, usd_to_micros(worst_case_usd))
         except CounterUnavailableError as exc:
             logger.error("daily_cap.withdraw_failed", provider=provider, error=str(exc))
 
@@ -219,7 +247,7 @@ class DailyCap:
             DailyCapUnavailableError: The counter could not be read.
         """
         try:
-            return micros_to_usd(await self._counter.read(self._key(provider)))
+            return micros_to_usd(await self._counter.read(self._key(provider, self._clock.now())))
         except CounterUnavailableError as exc:
             raise DailyCapUnavailableError(str(exc)) from exc
 

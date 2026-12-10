@@ -61,6 +61,7 @@ def build_stack(
     ledger_db: ConnectionSource | None = None,
     provider_timeout_s: float = 0.2,
     primary_price: ModelPrice = PRICE,
+    statement_timeout_s: float = 5,
 ) -> Stack:
     primary = FakeProvider("primary")
     backup = FakeProvider("backup")
@@ -80,7 +81,7 @@ def build_stack(
         clock=clock,
     )
     caps = daily_caps or {"primary": "10", "backup": "10"}
-    ledger = CostLedger(ledger_db or db, timeout_s=5)
+    ledger = CostLedger(ledger_db or db, timeout_s=statement_timeout_s)
     daily_cap = DailyCap(
         CappedCounter(redis, ttl_s=2 * 86_400),
         caps_usd={name: Decimal(value) for name, value in caps.items()},

@@ -10,6 +10,12 @@ work whose own reservation has not happened yet. The seed names that work (its
 :data:`COUNTED_SUFFIX`). A reservation that names a member it finds there adds nothing,
 because the seed counts it already; so the rebuilt counter counts everything once.
 
+The two keys are meant to live and die together, but Redis can drop one of them alone (an
+eviction policy picks keys one at a time). A lost counter is rebuilt. A lost set would
+make its members count twice, so every seed also adds :data:`SEEDED_MARKER`, which no
+reservation takes out: a reservation that requires the counter and finds it without its
+marker deletes the counter and reports it missing, so the caller rebuilds both.
+
 Any Redis fault (connection, timeout, a non-integer value in the key) surfaces as
 :class:`CounterUnavailableError`. Callers treat that as a refusal, never as zero.
 """
@@ -26,10 +32,16 @@ from redis.exceptions import RedisError
 COUNTED_SUFFIX = ":counted"
 """Appended to a counter's key to name the set of members its seed already counts."""
 
+SEEDED_MARKER = "#seeded"
+"""Every seed puts this in its counted set and nothing takes it out: a seeded counter whose
+set lacks it has lost the set. It cannot be a member."""
+
 # KEYS[1]=counter  KEYS[2]=its counted set  ARGV[1]=amount  ARGV[2]=cap  ARGV[3]=ttl seconds
-# ARGV[4]='1' to require the key  ARGV[5]=member ('' for none)
+# ARGV[4]='1' to require the key  ARGV[5]=member ('' for none)  ARGV[6]=the seed's marker
 # Returns {1, new_total} when admitted, {0, current_total} when it would exceed the cap, and
 # {-1, 0} when the key is missing and ARGV[4] asks for it to exist (the caller seeds it first).
+# A required key whose set has lost the marker is deleted and reported as {-2, 0}: its seed's
+# members would otherwise count twice, so the caller rebuilds it as if it were missing.
 # A member the seed already counted adds nothing when admitted; when refused, its amount
 # comes back out of the counter, since the seed added it. Either way it leaves the set.
 # A non-integer value makes tonumber() return nil and the script raise: unreadable, not zero.
@@ -43,6 +55,10 @@ if raw then
   current = tonumber(raw)
   if current == nil or current ~= math.floor(current) then
     return redis.error_reply('FAILCLOSED_COUNTER_CORRUPT')
+  end
+  if ARGV[4] == '1' and redis.call('SISMEMBER', KEYS[2], ARGV[6]) == 0 then
+    redis.call('DEL', KEYS[1], KEYS[2])
+    return {-2, 0}
   end
 end
 local amount = tonumber(ARGV[1])
@@ -68,8 +84,10 @@ end
 return {1, total}
 """
 
-# KEYS[1]=counter  KEYS[2]=its counted set  ARGV[1]=amount  ARGV[2]=ttl seconds  ARGV[3..]=members
-# Creates the counter at ARGV[1] and replaces the counted set, unless the counter exists.
+# KEYS[1]=counter  KEYS[2]=its counted set  ARGV[1]=amount  ARGV[2]=ttl seconds
+# ARGV[3]=the seed's marker  ARGV[4..]=members
+# Creates the counter at ARGV[1] and replaces the counted set (the marker and the members, with
+# the counter's TTL), unless the counter exists.
 # Returns 1 when this call created it, 0 when another writer got there first.
 _SEED_LUA = """
 if redis.call('EXISTS', KEYS[1]) == 1 then
@@ -80,9 +98,7 @@ redis.call('DEL', KEYS[2])
 for i = 3, #ARGV, 500 do
   redis.call('SADD', KEYS[2], unpack(ARGV, i, math.min(i + 499, #ARGV)))
 end
-if #ARGV > 2 then
-  redis.call('EXPIRE', KEYS[2], tonumber(ARGV[2]))
-end
+redis.call('EXPIRE', KEYS[2], tonumber(ARGV[2]))
 return 1
 """
 
@@ -170,6 +186,8 @@ class ReserveResult:
     total: int
     missing: bool = False
     """The key did not exist and the caller required it to (nothing was added)."""
+    seed_lost: bool = False
+    """The key existed without its seed's counted set, so it was deleted (``missing`` too)."""
 
 
 class CappedCounter:
@@ -209,6 +227,8 @@ class CappedCounter:
             cap: Inclusive ceiling; must be >= 0.
             require_existing: Report a missing key (``missing=True``) instead of treating it as
                 zero, so the caller can rebuild it from a durable record with :meth:`seed`.
+                Only :meth:`seed` may create such a key: one found without its seed's counted
+                set is deleted and reported missing too (``seed_lost=True``).
             member: Names this reservation. If the seed of ``key`` counted it already, nothing
                 is added: it is admitted while the total is at or below ``cap``, and when
                 refused its ``amount`` is taken back out.
@@ -220,20 +240,30 @@ class CappedCounter:
             CounterUnavailableError: On any Redis failure or a corrupt counter value.
         """
         _check_units(amount, cap)
+        _check_member(member or "")
         try:
             raw = await self._reserve(
                 keys=[key, key + COUNTED_SUFFIX],
-                args=[amount, cap, self._ttl_s, "1" if require_existing else "0", member or ""],
+                args=[
+                    amount,
+                    cap,
+                    self._ttl_s,
+                    "1" if require_existing else "0",
+                    member or "",
+                    SEEDED_MARKER,
+                ],
             )
         except RedisError as exc:
             raise CounterUnavailableError(f"reserve on {key!r} failed: {exc}") from exc
         admitted, total = (int(v) for v in cast(list[int], raw))
         if admitted < 0:
-            return ReserveResult(admitted=False, total=0, missing=True)
+            return ReserveResult(admitted=False, total=0, missing=True, seed_lost=admitted == -2)
         return ReserveResult(admitted=bool(admitted), total=total)
 
     async def seed(self, key: str, amount: int, *, counted: Iterable[str] = ()) -> bool:
         """Create ``key`` at ``amount`` with the TTL, unless it already exists.
+
+        Its counted set is replaced by ``counted`` and :data:`SEEDED_MARKER`, with the same TTL.
 
         Args:
             key: Counter key.
@@ -246,10 +276,16 @@ class CappedCounter:
 
         Raises:
             CounterUnavailableError: On any Redis failure.
+            ValueError: A member is :data:`SEEDED_MARKER`.
         """
         _check_units(amount, 0)
+        members = list(counted)
+        for member in members:
+            _check_member(member)
         try:
-            created = await self._seed(keys=[key, key + COUNTED_SUFFIX], args=[amount, self._ttl_s, *counted])
+            created = await self._seed(
+                keys=[key, key + COUNTED_SUFFIX], args=[amount, self._ttl_s, SEEDED_MARKER, *members]
+            )
         except RedisError as exc:
             raise CounterUnavailableError(f"seed of {key!r} failed: {exc}") from exc
         return bool(created)
@@ -272,6 +308,7 @@ class CappedCounter:
             CounterUnavailableError: On any Redis failure or a corrupt counter value.
         """
         _check_units(amount, 0)
+        _check_member(member)
         try:
             return bool(await self._withdraw(keys=[key, key + COUNTED_SUFFIX], args=[member, amount]))
         except RedisError as exc:
@@ -369,3 +406,8 @@ def _check_units(amount: int, cap: int) -> None:
         raise TypeError("counter units must be int, not bool")
     if amount < 0 or cap < 0:
         raise ValueError("counter units must be >= 0")
+
+
+def _check_member(member: str) -> None:
+    if member == SEEDED_MARKER:
+        raise ValueError(f"{SEEDED_MARKER!r} marks a seed; it cannot name a member")

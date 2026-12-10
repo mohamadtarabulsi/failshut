@@ -1,10 +1,12 @@
 """The whole pipeline: PII -> cache guard -> breaker -> ledger row -> daily cap -> spend flag -> provider."""
 
 import asyncio
+import contextvars
 import json
 import threading
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
 
@@ -16,7 +18,7 @@ from pydantic import ValidationError
 from structlog.testing import capture_logs
 
 from failclosed.core.clock import ManualClock
-from failclosed.core.db import SingleConnectionSource
+from failclosed.core.db import PoolSource, SingleConnectionSource, create_pool
 from failclosed.core.decimal_money import usd_to_micros
 from failclosed.llm import gateway as gateway_module
 from failclosed.llm.budgets import BudgetAlert
@@ -26,6 +28,7 @@ from failclosed.llm.errors import (
     CacheGuardError,
     DailyCapUnavailableError,
     DuplicateRequestError,
+    GatewayRefusedError,
     LedgerUnavailableError,
     NoModelAvailableError,
     ProviderRefusalError,
@@ -45,7 +48,7 @@ from failclosed.llm.providers.fake import (
     request_input_tokens,
 )
 from failclosed.llm.spend_cap import CLEAR, SpendCapGuard
-from failclosed.llm.types import LLMRequest, Usage
+from failclosed.llm.types import LLMRequest, Message, ProviderRequest, ProviderResponse, Usage
 from tests.llm.stack import PRICE, ask, build_stack
 
 Fixtures = tuple[SingleConnectionSource, aioredis.Redis, str, ManualClock]
@@ -133,21 +136,92 @@ async def test_a_long_message_of_authorization_keys_does_not_stall_the_gateway(i
     assert loop.time() - started < 5.0  # an illustrative budget, far under the old stall
 
 
+CALLER = contextvars.ContextVar[str]("caller", default="-")
+LONG_TEXT = "Email jane@example.com. " + "Plain words, nothing to redact. " * 40
+
+
 async def test_messages_are_scrubbed_off_the_event_loop(
     infra: Fixtures, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # Scrubbing a long message takes CPU time; while it runs, other tasks must keep going.
-    threads: list[int] = []
+    threads: list[tuple[int, str]] = []
 
     def recording_scrub(text: str) -> tuple[str, ScrubReport]:
-        threads.append(threading.get_ident())
+        threads.append((threading.get_ident(), CALLER.get()))
         return scrub_text(text)
 
     monkeypatch.setattr(gateway_module, "scrub_text", recording_scrub)
     stack = build_stack(*infra)
-    await stack.gateway.complete(ask("Email jane@example.com"))
+    CALLER.set("request-0001")  # what structlog's bound context variables ride on
+    response = await stack.gateway.complete(ask(LONG_TEXT))
+    assert response.pii_redactions == 1
     assert threads
-    assert threading.get_ident() not in threads
+    assert all(ident != threading.get_ident() for ident, _ in threads)
+    assert {caller for _, caller in threads} == {"request-0001"}, "the thread sees the caller's context"
+
+
+async def test_long_scrubs_run_one_at_a_time_and_leave_short_calls_and_the_executor_free(
+    infra: Fixtures, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A burst of long messages must not take every thread of the default executor.
+
+    asyncio resolves the host of every new Redis or Postgres connection there, and a short
+    call must not queue behind scrubs that hold the GIL anyway.
+    """
+    loop = asyncio.get_running_loop()
+    started = asyncio.Event()
+    release = threading.Event()
+    lock = threading.Lock()
+    running = [0, 0]  # now, most at once
+
+    def slow_scrub(text: str) -> tuple[str, ScrubReport]:
+        if len(text) > 1024:
+            with lock:
+                running[0] += 1
+                running[1] = max(running)
+            loop.call_soon_threadsafe(started.set)
+            release.wait(10)
+            with lock:
+                running[0] -= 1
+        return scrub_text(text)
+
+    monkeypatch.setattr(gateway_module, "scrub_text", slow_scrub)
+    stack = build_stack(*infra)
+    checked, all_checked = [0], asyncio.Event()
+    original_check = stack.spend_cap.check
+
+    async def counted_check() -> None:
+        await original_check()
+        checked[0] += 1
+        if checked[0] == 40:
+            all_checked.set()
+
+    monkeypatch.setattr(stack.spend_cap, "check", counted_check)
+    burst = [asyncio.ensure_future(stack.gateway.complete(ask(LONG_TEXT))) for _ in range(40)]
+    try:
+        await asyncio.wait_for(asyncio.gather(all_checked.wait(), started.wait()), timeout=5)
+        await asyncio.sleep(0.05)  # every call of the burst is at its scrub now
+        await asyncio.wait_for(asyncio.to_thread(int), timeout=2)
+        short = await asyncio.wait_for(stack.gateway.complete(ask("Email jane@example.com")), timeout=5)
+        assert short.pii_redactions == 1
+    finally:
+        release.set()
+    responses = await asyncio.gather(*burst)
+    assert [r.pii_redactions for r in responses] == [1] * 40
+    assert running[1] == 1, "one long scrub at a time"
+
+
+async def test_a_long_request_the_cache_guard_refuses_raises_its_own_error(infra: Fixtures) -> None:
+    stack = build_stack(*infra)
+    request = LLMRequest(
+        tier="standard",
+        static_blocks=("todays_prices",),
+        messages=(Message(role="user", content=LONG_TEXT),),
+        max_output_tokens=10,
+    )
+    with pytest.raises(CacheGuardError):
+        await stack.gateway.complete(request)
+    assert stack.primary.calls == []
 
 
 async def test_a_message_at_the_size_bound_may_grow_when_scrubbed(infra: Fixtures) -> None:
@@ -691,6 +765,212 @@ async def test_a_call_cancelled_while_it_settles_still_records_the_exact_cost(
     assert usd_to_micros(await stack.daily_cap.spent_usd("primary")) == await db_conn.fetchval(
         DAY_MICROS, "primary"
     )
+
+
+async def test_drain_waits_for_a_caller_cancelled_while_the_provider_cleans_up(
+    infra: Fixtures, db_conn: asyncpg.Connection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A server shutting down cancels its requests and drains in the same tick."""
+    stack = build_stack(*infra, provider_timeout_s=5)
+    at_provider = asyncio.Event()
+
+    async def closes_its_stream_when_cancelled(request: ProviderRequest) -> ProviderResponse:
+        at_provider.set()
+        try:
+            await asyncio.sleep(10)
+        except asyncio.CancelledError:
+            await asyncio.sleep(0.05)  # as an HTTP client does when it closes its stream
+            raise
+        raise AssertionError("cancelled before this")
+
+    monkeypatch.setattr(stack.primary, "complete", closes_its_stream_when_cancelled)
+    request = ask(tier="solo")
+    call = asyncio.ensure_future(stack.gateway.complete(request))
+    await at_provider.wait()
+    call.cancel()
+    assert await stack.gateway.drain()
+    rows = await db_conn.fetch(LEDGER_ROWS, request.request_id)
+    assert [(r["model"], r["state"]) for r in rows] == [("model-a", "estimated")], "kept at the worst case"
+    with pytest.raises(asyncio.CancelledError):
+        await call
+
+
+async def test_drain_waits_for_bookkeeping_started_while_it_waits(
+    infra: Fixtures, db_conn: asyncpg.Connection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stack = build_stack(*infra)
+    reserving = asyncio.Event()
+    withdrawn: list[str] = []
+    original_withdraw = stack.daily_cap.withdraw
+
+    async def slow_then_unreachable(provider: str, worst: Decimal, **_: object) -> Reservation:
+        reserving.set()
+        await asyncio.sleep(0.05)
+        raise DailyCapUnavailableError("daily cap counter unreadable")
+
+    async def slow_withdraw(provider: str, worst: Decimal, **kwargs: Any) -> None:
+        await asyncio.sleep(0.05)
+        await original_withdraw(provider, worst, **kwargs)
+        withdrawn.append(provider)
+
+    monkeypatch.setattr(stack.daily_cap, "reserve", slow_then_unreachable)
+    monkeypatch.setattr(stack.daily_cap, "withdraw", slow_withdraw)
+    request = ask(tier="solo")
+    call = asyncio.ensure_future(stack.gateway.complete(request))
+    await reserving.wait()
+    assert await stack.gateway.drain()
+    assert withdrawn == ["primary"], "the withdraw the admission started is waited for too"
+    with pytest.raises(DailyCapUnavailableError):
+        await call
+    rows = await db_conn.fetch(LEDGER_ROWS, request.request_id)
+    assert [(r["model"], r["state"]) for r in rows] == [("model-a", "released")]
+
+
+async def test_a_drained_gateway_refuses_new_calls_before_any_work(infra: Fixtures) -> None:
+    stack = build_stack(*infra)
+    await stack.gateway.complete(ask())
+    assert await stack.gateway.drain()
+    with pytest.raises(GatewayRefusedError, match="shutting down") as refused:
+        await stack.gateway.complete(ask())
+    assert refused.value.reason == "gateway_closed"
+    assert len(stack.primary.calls) == 1
+
+
+async def test_a_spend_evaluation_cut_off_by_shutdown_does_not_engage_the_flag(
+    infra: Fixtures, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """drain() gave up and the pool closed under a settle: that stops one worker, not all of them."""
+    stack = build_stack(*infra)
+    settling = asyncio.Event()
+    original_settle = stack.daily_cap.settle
+
+    async def slow_settle(reservation: Reservation, actual: Decimal) -> None:
+        settling.set()
+        await asyncio.sleep(0.2)
+        await original_settle(reservation, actual)
+
+    async def pool_closing() -> Decimal:
+        raise asyncpg.InterfaceError("pool is closing")
+
+    monkeypatch.setattr(stack.daily_cap, "settle", slow_settle)
+    monkeypatch.setattr(stack.spend_cap, "evaluate", pool_closing)
+    call = asyncio.ensure_future(stack.gateway.complete(ask(tier="solo")))
+    await settling.wait()
+    with capture_logs() as logs:
+        assert not await stack.gateway.drain(timeout_s=0.05)
+        await call
+    assert await stack.spend_cap.state() == CLEAR
+    events = [(e["event"], e["log_level"]) for e in logs if e["event"].startswith(("gateway.", "spend_cap."))]
+    assert ("gateway.spend_evaluation_skipped_closing", "critical") in events
+    assert not [event for event, _ in events if event.startswith("spend_cap.")]
+
+
+async def test_a_settle_held_up_past_the_statement_timeout_lands_once_the_database_frees(
+    scratch_database: str,
+    redis: aioredis.Redis,
+    key_prefix: str,
+    clock: ManualClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pool = await create_pool(scratch_database, connect_timeout_s=5, statement_timeout_s=5)
+    locker = await asyncpg.connect(scratch_database)
+    try:
+        stack = build_stack(
+            PoolSource(pool, acquire_timeout_s=5), redis, key_prefix, clock, statement_timeout_s=0.2
+        )
+        at_provider, stalled = asyncio.Event(), asyncio.Event()
+        original = stack.primary.complete
+
+        async def replies_once_the_database_stalls(request: ProviderRequest) -> ProviderResponse:
+            at_provider.set()
+            await stalled.wait()
+            return await original(request)
+
+        monkeypatch.setattr(stack.primary, "complete", replies_once_the_database_stalls)
+        request = ask(tier="solo")
+        call = asyncio.ensure_future(stack.gateway.complete(request))
+        await at_provider.wait()
+        stall = locker.transaction()
+        await stall.start()
+        # Every ledger update also updates its month's totals row: hold that row.
+        await locker.execute("SELECT 1 FROM llm_spend_months FOR UPDATE")
+        with capture_logs() as logs:
+            stalled.set()
+            response = await call
+            await asyncio.sleep(0.6)  # several tries, each cut off by the statement timeout
+            await stall.rollback()
+            assert await stack.gateway.drain()
+        row = await pool.fetchrow(LEDGER_ROWS, request.request_id)
+        assert (row["state"], row["cost_usd"]) == ("billed", response.cost_usd), (
+            "the exact cost, not the hold"
+        )
+        month = await pool.fetchrow("SELECT spent_usd, reserved_usd FROM llm_spend_months")
+        assert (month["spent_usd"], month["reserved_usd"]) == (response.cost_usd, 0)
+        events = [e["event"] for e in logs if e["event"].startswith("gateway.ledger_update")]
+        assert events[0] == "gateway.ledger_update_retrying"
+        assert events[-1] == "gateway.ledger_update_recovered"
+        assert "gateway.ledger_update_failed" not in events
+    finally:
+        await locker.close()
+        await pool.close()
+
+
+async def test_a_ledger_update_drain_gives_up_on_logs_what_the_row_should_hold(
+    infra: Fixtures, db_conn: asyncpg.Connection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stack = build_stack(*infra)
+
+    async def never_lands(*_: object) -> None:
+        raise TimeoutError
+
+    monkeypatch.setattr(stack.ledger, "settle", never_lands)
+    request = ask(tier="solo")
+    with capture_logs() as logs:
+        response = await stack.gateway.complete(request)
+        assert not await stack.gateway.drain(timeout_s=0.3)
+    rows = await db_conn.fetch(LEDGER_ROWS, request.request_id)
+    assert [(r["model"], r["state"]) for r in rows] == [("model-a", "reserved")], "still counted"
+    failed = [e for e in logs if e["event"] == "gateway.ledger_update_failed"]
+    assert [(e["log_level"], e["state"], e["cost_usd"], e["model"]) for e in failed] == [
+        ("critical", "billed", str(response.cost_usd), "model-a")
+    ], "enough for an operator to settle the row exactly"
+    assert failed[0]["usage"] == response.usage.model_dump()
+
+
+async def test_a_ledger_update_that_breaks_is_logged_with_what_the_row_should_hold(
+    infra: Fixtures, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stack = build_stack(*infra)
+
+    async def broken(*_: object) -> None:
+        raise RuntimeError("a bug, not a database error")
+
+    monkeypatch.setattr(stack.ledger, "settle", broken)
+    with capture_logs() as logs, pytest.raises(RuntimeError):
+        await stack.gateway.complete(ask(tier="solo"))
+    assert await stack.gateway.drain(timeout_s=1)
+    failed = [
+        (e["state"], e["model"], e["error"]) for e in logs if e["event"] == "gateway.ledger_update_failed"
+    ]
+    assert failed == [("billed", "model-a", repr(RuntimeError("a bug, not a database error")))]
+
+
+async def test_an_attempt_written_before_midnight_is_counted_on_that_day(
+    infra: Fixtures, redis: aioredis.Redis, key_prefix: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stack = build_stack(*infra)
+    stack.clock.set_wall(datetime(2026, 1, 15, 23, 59, 59, 990_000, tzinfo=UTC))
+    original = stack.ledger.reserve
+
+    async def midnight_passes_as_it_commits(**kwargs: Any) -> LedgerHold:
+        hold = await original(**kwargs)
+        stack.clock.advance(0.02)  # it waited on the month's row while the day turned
+        return hold
+
+    monkeypatch.setattr(stack.ledger, "reserve", midnight_passes_as_it_commits)
+    response = await stack.gateway.complete(ask(tier="solo"))
+    counters = [await redis.get(f"{key_prefix}:dailycap:primary:2026-01-{day}") for day in (15, 16)]
+    assert counters == [str(usd_to_micros(response.cost_usd)), None], "on the day of its ledger row"
 
 
 async def test_a_ledger_timeout_is_logged_by_name(infra: Fixtures) -> None:

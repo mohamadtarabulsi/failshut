@@ -5,7 +5,7 @@ import asyncio
 import pytest
 import redis.asyncio as aioredis
 
-from failclosed.core.redis_atomic import COUNTED_SUFFIX, CappedCounter, CounterUnavailableError
+from failclosed.core.redis_atomic import COUNTED_SUFFIX, SEEDED_MARKER, CappedCounter, CounterUnavailableError
 
 
 async def test_reserve_admits_up_to_the_cap_and_refuses_beyond(
@@ -80,7 +80,7 @@ async def test_a_member_the_seed_counted_adds_nothing_and_leaves_the_set(
     counter = CappedCounter(redis, ttl_s=60)
     key = f"{key_prefix}:counted"
     assert await counter.seed(key, 30, counted=["call-a", "call-b"])
-    assert await redis.smembers(key + COUNTED_SUFFIX) == {"call-a", "call-b"}
+    assert await redis.smembers(key + COUNTED_SUFFIX) == {"call-a", "call-b", SEEDED_MARKER}
     assert 0 < await redis.ttl(key + COUNTED_SUFFIX) <= 60
     admitted = await counter.reserve(key, 10, 100, require_existing=True, member="call-a")
     assert (admitted.admitted, admitted.total) == (True, 30), "the seed already counts it"
@@ -88,7 +88,7 @@ async def test_a_member_the_seed_counted_adds_nothing_and_leaves_the_set(
     assert (again.admitted, again.total) == (True, 40), "counted once: a second reservation adds"
     other = await counter.reserve(key, 10, 100, require_existing=True, member="call-c")
     assert (other.admitted, other.total) == (True, 50), "a member the seed did not count adds"
-    assert await redis.smembers(key + COUNTED_SUFFIX) == {"call-b"}
+    assert await redis.smembers(key + COUNTED_SUFFIX) == {"call-b", SEEDED_MARKER}
 
 
 async def test_a_counted_member_that_is_refused_comes_back_out(
@@ -124,13 +124,13 @@ async def test_a_new_seed_replaces_the_members_of_a_lost_counter(
     key = f"{key_prefix}:reseeded"
     await counter.seed(key, 10, counted=["call-a"])
     assert not await counter.seed(key, 99, counted=["call-b"]), "the counter exists: nothing changes"
-    assert await redis.smembers(key + COUNTED_SUFFIX) == {"call-a"}
+    assert await redis.smembers(key + COUNTED_SUFFIX) == {"call-a", SEEDED_MARKER}
     await redis.delete(key)
     assert await counter.seed(key, 20, counted=["call-b"])
-    assert await redis.smembers(key + COUNTED_SUFFIX) == {"call-b"}
+    assert await redis.smembers(key + COUNTED_SUFFIX) == {"call-b", SEEDED_MARKER}
     await redis.delete(key)
     assert await counter.seed(key, 0)
-    assert await redis.exists(key + COUNTED_SUFFIX) == 0
+    assert await redis.smembers(key + COUNTED_SUFFIX) == {SEEDED_MARKER}
 
 
 async def test_a_seed_can_count_thousands_of_members(redis: aioredis.Redis, key_prefix: str) -> None:
@@ -138,4 +138,37 @@ async def test_a_seed_can_count_thousands_of_members(redis: aioredis.Redis, key_
     key = f"{key_prefix}:many"
     members = [f"call-{i}" for i in range(10_000)]
     assert await counter.seed(key, 10_000, counted=members)
-    assert await redis.scard(key + COUNTED_SUFFIX) == 10_000
+    assert await redis.scard(key + COUNTED_SUFFIX) == 10_000 + 1, "and the seed's marker"
+
+
+async def test_a_counter_whose_counted_set_was_dropped_alone_is_reported_missing(
+    redis: aioredis.Redis, key_prefix: str
+) -> None:
+    """Redis can evict the set but keep the counter: its members must not count twice."""
+    counter = CappedCounter(redis, ttl_s=60)
+    key = f"{key_prefix}:evicted"
+    await counter.seed(key, 30, counted=["call-a", "call-b"])
+    await redis.delete(key + COUNTED_SUFFIX)
+    lost = await counter.reserve(key, 10, 100, require_existing=True, member="call-a")
+    assert lost.missing, "call-a is in the seed's 30 already: rebuild rather than add it again"
+    assert (lost.admitted, lost.seed_lost) == (False, True)
+    assert await redis.exists(key) == 0, "deleted, so the caller can seed it again"
+    assert await counter.seed(key, 30, counted=["call-a", "call-b"])
+    again = await counter.reserve(key, 10, 100, require_existing=True, member="call-a")
+    assert (again.admitted, again.total) == (True, 30)
+    plain = f"{key_prefix}:plain"
+    assert (await counter.reserve(plain, 5, 100)).total == 5
+    assert (await counter.reserve(plain, 5, 100)).total == 10, "a counter that needs no seed has no set"
+
+
+async def test_the_seeds_marker_cannot_name_a_member(redis: aioredis.Redis, key_prefix: str) -> None:
+    counter = CappedCounter(redis, ttl_s=60)
+    key = f"{key_prefix}:marker"
+    with pytest.raises(ValueError, match="marks a seed"):
+        await counter.seed(key, 10, counted=[SEEDED_MARKER])
+    await counter.seed(key, 10)
+    with pytest.raises(ValueError, match="marks a seed"):
+        await counter.reserve(key, 1, 100, require_existing=True, member=SEEDED_MARKER)
+    with pytest.raises(ValueError, match="marks a seed"):
+        await counter.withdraw(key, SEEDED_MARKER, 1)
+    assert await redis.get(key) == "10"

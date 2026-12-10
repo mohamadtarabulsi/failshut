@@ -90,7 +90,10 @@ flowchart TD
 
 failclosed is a library first; the demo services are thin wrappers around it. It needs
 Python 3.12+, Postgres and Redis (CI tests Postgres 16 and Redis 7). Both stores are on the
-admission path by design: when either cannot be read, calls are refused.
+admission path by design: when either cannot be read, calls are refused. Run Redis with
+`maxmemory-policy noeviction`, so that a full Redis refuses writes (and calls) rather than
+dropping keys: a dropped key is rebuilt or read from Postgres, and never reads as "go",
+but each rebuild is a burst of ledger reads.
 
 ### Install and create the tables
 
@@ -197,8 +200,15 @@ finally:
   no row `reserved`: cancelled before the provider was called, the attempt is released;
   while it runs, the worst case is kept as `estimated`; after it replied, the exact cost
   is recorded. This bookkeeping runs in its own task, so a cancel scope that cancels at
-  every await cannot cut it short. `service.aclose()` waits for any of it still running
-  (with `build_gateway`, call `await stack.gateway.drain()` before closing your pool).
+  every await cannot cut it short. A ledger update that fails (a database stall longer
+  than the statement timeout) is retried in the background until it lands.
+- **Shutting down:** `service.aclose()` drains the gateway before it closes the pool
+  (with `build_gateway`, call `await stack.gateway.drain()` before closing yours).
+  `drain()` stops new calls, which are refused with `gateway_closed`, then waits up to
+  its timeout (5 s by default, illustrative) for the calls in flight, including any your
+  server has just cancelled, and for all of their bookkeeping. It returns `False` if it
+  gave up; each row it could not write is then logged, see
+  [Rows left reserved](#rows-left-reserved).
 - **Every refusal** raises a `GatewayRefusedError` subclass with a stable `reason`:
   `spend_cap_engaged`, `spend_flag_unavailable`, `ledger_unavailable`,
   `daily_cap_unavailable`, `duplicate_request`, `no_model_available` and a few more.
@@ -238,15 +248,23 @@ finally:
   is idempotent (for text that stays under the 1 Mi-character scrub bound once
   scrubbed). Names, postal addresses, bank account numbers and secrets written as prose
   are not caught; the module docstring of `failclosed.llm.pii` has the full table. The
-  gateway scrubs in a worker thread, so the event loop keeps running; the cost is linear,
-  from about 0.1 to 1 s per MiB of ordinary text to about 6 s per MiB for the worst
-  inputs found (illustrative, one laptop core). `scrub()` keeps dict keys that scrub to
-  the same placeholder apart (`[redacted:email]#2`). It errs on the side of redacting,
-  and ordinary financial numbers are sometimes caught: on synthetic text, about 70% of
-  random ten-digit ids or volumes read as phone numbers, a line of six four-digit index
-  levels holds a Luhn-valid "card" 27% of the time, and dotted four-part numbers read as
-  IPv4 addresses (epoch timestamps, ISO dates, prices, signed P&L, option symbols,
-  certificates and public keys are left alone). Keep secrets out of prompts anyway.
+  cost is linear, from about 0.1 to 1 s per MiB of ordinary text to about 6 s per MiB
+  for the worst inputs found (illustrative, one laptop core). A request whose messages
+  hold more than 1,024 characters is scrubbed in a worker thread, one such request at a
+  time per event loop, so the default executor stays free for its other work (such as
+  the DNS lookup of each new connection); a shorter one is scrubbed on the event loop,
+  in a few milliseconds at most, so it never waits behind long ones. The regex engine
+  holds the GIL while it matches, so the thread does not make scrubbing free: while a
+  long message is scrubbed, the event loop runs in slices and stalls for up to tens of
+  milliseconds at a time, and a burst of long messages slows every call in the process.
+  Where long messages are common, run more worker processes. `scrub()` keeps dict keys
+  that scrub to the same placeholder apart (`[redacted:email]#2`). It errs on the side
+  of redacting, and ordinary financial numbers are sometimes caught: on synthetic text,
+  about 70% of random ten-digit ids or volumes read as phone numbers, a line of six
+  four-digit index levels holds a Luhn-valid "card" 27% of the time, and dotted four-part
+  numbers read as IPv4 addresses (epoch timestamps, ISO dates, prices, signed P&L, option
+  symbols, certificates and public keys are left alone). Keep secrets out of prompts
+  anyway.
 - **Static blocks are for static text.** Blocks declared for the prompt cache are refused
   when they look like live data in a layout the guard knows (dates, times, amounts with
   a currency, epoch timestamps, and market or account words with a value: `Spot: 101.5`,
@@ -415,13 +433,25 @@ failclosed-kill-switch clear --reason "loop fixed" --actor you \
 
 ### Rows left reserved
 
-A worker that stops mid-call (killed, out of memory, its host lost) leaves its attempt's
-ledger row `reserved` at the worst case, and nothing settles it later. It keeps counting
-against the monthly cap as spend in flight, so a month can refuse calls
+An attempt's ledger row is left `reserved` at the worst case, and nothing settles it
+later, when its worker stops mid-call (killed, out of memory, its host lost), or when the
+worker shuts down while it cannot write the row: the database was down or stalled, and
+`drain()` gave up retrying. In the second case the worker logs
+`gateway.ledger_update_failed` (critical) with the row (`call_id`, `model`) and what it
+should hold (`state`, `cost_usd`, `usage`); write that, as below. A row left `reserved`
+keeps counting against the monthly cap as spend in flight, so a month can refuse calls
 (`no_model_available`, with `monthly_cap_exceeded` in the trail) while `status` reads
-CLEAR; `status` shows the amount as `in_flight_usd`. Rows older than any call can last
-(the provider timeout plus the statement timeouts; one hour here, illustrative) are such
-rows:
+CLEAR; `status` shows the amount as `in_flight_usd`.
+
+```sql
+-- A row named by a gateway.ledger_update_failed line: write the state and cost it logged.
+UPDATE llm_cost_ledger SET state = '<state>', cost_usd = <cost_usd>, recorded_at = now()
+WHERE call_id = '<call_id>' AND model = '<model>' AND state = 'reserved';
+```
+
+For the rest, rows older than any call can last (the provider timeout plus the
+statement timeouts, or longer while a live worker still retries its write through a
+database outage; one hour here, illustrative) are such rows:
 
 ```sql
 SELECT request_id, provider, model, cost_usd, occurred_at
