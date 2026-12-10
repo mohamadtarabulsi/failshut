@@ -30,12 +30,13 @@ from starlette.responses import JSONResponse
 from starlette.routing import Route
 
 from demo.synthetic_market import SyntheticMarket
-from failclosed.core.db import SingleConnectionSource
+from failclosed.core.db import ConnectionSource, SingleConnectionSource
 from failclosed.core.settings import MissingSettingError, Settings
 from failclosed.mcp.app import create_mcp_app
 from failclosed.mcp.auth import JwksKeys, TokenVerifier
 from failclosed.mcp.guard import GuardMiddleware, ProtectedResource
 from failclosed.mcp.keys import KeyPair, generate_keypair
+from failclosed.mcp.repository import TenantRepository
 from failclosed.mcp.tenancy import current_tenant
 from failclosed.mcp.tools import TOOLS, ToolDeps, ToolOutput, ToolSpec
 from tests.conftest import REDIS_URL
@@ -337,6 +338,42 @@ async def test_create_mcp_app_serves_from_settings_alone(
             Settings(**{**settings.model_dump(), "mcp_jwks_url": "http://localhost:1/jwks"}),
             market=SyntheticMarket(),
         )
+
+
+async def test_create_mcp_app_reads_tenants_as_the_configured_app_role(
+    tmp_path: Path, scratch_database: str, key_prefix: str
+) -> None:
+    keys = generate_keypair()
+    path = tmp_path / "issuer.pub.pem"
+    path.write_bytes(keys.public_pem)
+    settings = Settings(
+        database_url=scratch_database,
+        redis_url=REDIS_URL,
+        redis_key_prefix=key_prefix,
+        mcp_public_key_file=str(path),
+        mcp_issuer=ISSUER,
+        mcp_audience=AUDIENCE,
+        db_app_role="failclosed_no_such_app_role",  # another deployment's name, never made here
+    )
+    service = await create_mcp_app(settings, market=SyntheticMarket())
+    try:
+        async with serving(service.app) as base:
+            token = sign(keys, {"sub": TENANT_A, "scope": "positions:read"})
+            async with (
+                httpx2.AsyncClient(headers={"Authorization": f"Bearer {token}"}, timeout=10) as http,
+                Client(streamable_http_client(base + "/mcp", http_client=http), mode="legacy") as client,
+            ):
+                result = await client.call_tool("list_positions", {})
+    finally:
+        await service.aclose()
+    assert result.is_error
+    assert structured(result)["reason"] == "storage_unavailable", "the role it was told to use does not exist"
+
+
+@pytest.mark.parametrize("role", ["", "Failclosed_App", 'app"; DROP TABLE tenant_accounts; --'])
+def test_the_repository_refuses_an_app_role_that_is_not_a_plain_identifier(role: str) -> None:
+    with pytest.raises(ValueError, match="not a lowercase SQL identifier"):
+        TenantRepository(cast(ConnectionSource, None), timeout_s=5, app_role=role)
 
 
 async def test_create_mcp_app_refuses_settings_that_do_not_name_both_stores(

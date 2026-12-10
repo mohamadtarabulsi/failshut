@@ -102,6 +102,43 @@ async def test_recording_the_same_version_again_is_a_no_op_and_a_rewrite_is_refu
     assert await store.record("demo.revenue", Observation(T0, T0 + 2 * DAY, Decimal("95"))) is True
 
 
+NAIVE_T0 = T0.replace(tzinfo=None)
+
+
+@pytest.mark.parametrize(
+    ("event_time", "knowledge_time"),
+    [(NAIVE_T0, NAIVE_T0), (T0, NAIVE_T0 + DAY), (NAIVE_T0, T0 + DAY)],
+    ids=["both-naive", "naive-knowledge", "naive-event"],
+)
+async def test_a_naive_time_is_refused_before_anything_is_written(
+    db: SingleConnectionSource, db_conn: asyncpg.Connection, event_time: datetime, knowledge_time: datetime
+) -> None:
+    # A loader's local wall-clock time, stored as if it were UTC, would be visible hours early.
+    store = PitStore(db, timeout_s=5)
+    with pytest.raises(PitAsofError, match="must be timezone-aware"):
+        await store.record("demo.naive", Observation(event_time, knowledge_time, Decimal("42")))
+    assert await db_conn.fetchval("SELECT count(*) FROM pit_observations WHERE series_id = 'demo.naive'") == 0
+
+
+async def test_history_refuses_a_naive_since(db: SingleConnectionSource) -> None:
+    store = PitStore(db, timeout_s=5)
+    with pytest.raises(PitAsofError, match="since must be timezone-aware"):
+        await store.history("demo.naive", asof=T0, since=NAIVE_T0 - DAY)
+
+
+@pytest.mark.parametrize(
+    "value", [Decimal("NaN"), Decimal("Infinity"), Decimal("-Infinity"), float("nan"), float("inf")]
+)
+async def test_a_value_that_is_not_finite_is_refused_before_anything_is_written(
+    db: SingleConnectionSource, db_conn: asyncpg.Connection, value: Decimal
+) -> None:
+    # NaN never equals itself, so a rerun of a load that holds one could not be told from a rewrite.
+    store = PitStore(db, timeout_s=5)
+    with pytest.raises(ValueError, match="must be a finite number"):
+        await store.record("demo.nan", Observation(T0, T0, value))
+    assert await db_conn.fetchval("SELECT count(*) FROM pit_observations WHERE series_id = 'demo.nan'") == 0
+
+
 def test_lookahead_check_flags_features_known_too_late() -> None:
     rows = [
         FeatureRow(T0, {"momentum": T0 - DAY, "earnings": T0 - DAY}),

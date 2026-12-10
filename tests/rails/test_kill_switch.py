@@ -130,13 +130,15 @@ async def test_wrong_phrase_is_refused_and_audited(
     ks = switch(db, redis, key_prefix, clock)
     before = await db_conn.fetchval("SELECT coalesce(max(id), 0) FROM kill_switch_events")
     await ks.engage(KillMode.HALT, reason="drill", actor="ops-oncall")
-    for phrase, actor, reason in ((PHRASE.upper(), "ops", "x"), (PHRASE, "", "x"), (PHRASE, "ops", " ")):
+    # "\udcff" is how undecodable input reads (surrogateescape): a wrong phrase, not a crash.
+    attempts = ((PHRASE.upper(), "ops", "x"), (PHRASE, "", "x"), (PHRASE, "ops", " "), ("\udcff", "ops", "x"))
+    for phrase, actor, reason in attempts:
         with pytest.raises(KillSwitchConfirmationError):
             await ks.clear(confirmation=phrase, actor=actor, reason=reason)
     assert await ks.mode() is KillMode.HALT
     rows = await db_conn.fetch("SELECT action FROM kill_switch_events WHERE id > $1 ORDER BY id", before)
     actions = [r["action"] for r in rows]
-    assert actions == ["engage", "clear_refused", "clear_refused", "clear_refused"]
+    assert actions == ["engage", "clear_refused", "clear_refused", "clear_refused", "clear_refused"]
 
 
 async def test_clear_that_cannot_be_recorded_leaves_the_switch_engaged(

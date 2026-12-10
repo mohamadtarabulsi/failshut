@@ -36,6 +36,8 @@ def test_defaults_are_illustrative_and_overridable() -> None:
     assert Settings.from_env({}).max_loss_limit_usd == Decimal("25000")
     assert Settings.from_env({}).redis_key_prefix == "failclosed"
     assert Settings.from_env({"FAILCLOSED_REDIS_KEY_PREFIX": "acme:prod"}).redis_key_prefix == "acme:prod"
+    assert Settings.from_env({}).db_app_role == "failclosed_app"
+    assert Settings.from_env({"FAILCLOSED_DB_APP_ROLE": "acme_staging_app"}).db_app_role == "acme_staging_app"
 
 
 @pytest.mark.parametrize(
@@ -50,6 +52,10 @@ def test_defaults_are_illustrative_and_overridable() -> None:
         ("FAILCLOSED_KILL_SWITCH_CONFIRMATION", "\t\n" * 4),
         ("FAILCLOSED_REDIS_KEY_PREFIX", ""),
         ("FAILCLOSED_REDIS_KEY_PREFIX", "two words"),
+        ("FAILCLOSED_DB_APP_ROLE", ""),
+        ("FAILCLOSED_DB_APP_ROLE", "Acme_App"),
+        ("FAILCLOSED_DB_APP_ROLE", 'app"; DROP ROLE x; --'),
+        ("FAILCLOSED_DB_APP_ROLE", "a" * 64),
     ],
 )
 def test_bad_values_are_refused(name: str, value: str) -> None:

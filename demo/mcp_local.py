@@ -19,6 +19,7 @@ from mcp.client.streamable_http import streamable_http_client
 from demo.synthetic_market import SyntheticMarket
 from failclosed.core.clock import Clock
 from failclosed.core.db import ConnectionSource
+from failclosed.core.settings import DEFAULT_APP_ROLE
 from failclosed.mcp.audit import ToolAudit
 from failclosed.mcp.auth import TokenVerifier
 from failclosed.mcp.keys import KeyPair, generate_keypair, issue_token
@@ -80,7 +81,13 @@ def _free_port() -> int:
 
 @asynccontextmanager
 async def local_server(
-    db: ConnectionSource, redis: aioredis.Redis, *, key_prefix: str, confirmation_phrase: str, clock: Clock
+    db: ConnectionSource,
+    redis: aioredis.Redis,
+    *,
+    key_prefix: str,
+    confirmation_phrase: str,
+    clock: Clock,
+    app_role: str = DEFAULT_APP_ROLE,
 ) -> AsyncIterator[LocalServer]:
     """Serve the MCP app on 127.0.0.1 until the block exits.
 
@@ -90,6 +97,7 @@ async def local_server(
         key_prefix: Redis namespace for the kill switch.
         confirmation_phrase: Phrase that clears the kill switch.
         clock: Time source.
+        app_role: The role tenant reads run as (``FAILCLOSED_DB_APP_ROLE``).
 
     Yields:
         The running server.
@@ -101,7 +109,9 @@ async def local_server(
     )
     deps = ServerDeps(
         tools=ToolDeps(
-            market=market, tenants=TenantRepository(db, timeout_s=5), max_loss_limit_usd=Decimal("25000")
+            market=market,
+            tenants=TenantRepository(db, timeout_s=5, app_role=app_role),
+            max_loss_limit_usd=Decimal("25000"),
         ),
         kill_switch=kill_switch,
         audit=ToolAudit(db, timeout_s=5),

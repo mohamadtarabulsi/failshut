@@ -6,8 +6,9 @@ shell history, and every attempt (refused ones included) is recorded.
 
 Settings come from the same ``FAILCLOSED_*`` variables as the services. Every command
 prints the Redis key it read or wrote, so an operator can compare it with the services'
-``FAILCLOSED_REDIS_KEY_PREFIX``. Log lines go to standard error; ``status`` prints one
-JSON object on standard output.
+``FAILCLOSED_REDIS_KEY_PREFIX``. Log lines go to standard error. ``status`` prints one
+JSON object on standard output (an unreadable Redis reads as HALT, as the services read
+it); when the durable row in Postgres cannot be read it prints nothing there and exits 1.
 """
 
 from __future__ import annotations
@@ -69,7 +70,10 @@ async def _engage(switch: KillSwitch, args: argparse.Namespace) -> int:
 
 async def _clear(switch: KillSwitch, args: argparse.Namespace) -> int:
     print("Type the confirmation phrase to clear the kill switch:", file=sys.stderr)
-    phrase = sys.stdin.readline().rstrip("\n")
+    # Bytes, so a CRLF line ending is stripped and input that is not UTF-8 is a wrong phrase
+    # (refused and recorded), not a crash. surrogateescape keeps every byte, as the
+    # environment the configured phrase comes from does.
+    phrase = sys.stdin.buffer.readline().rstrip(b"\r\n").decode("utf-8", "surrogateescape")
     await switch.clear(confirmation=phrase, actor=args.actor, reason=args.reason)
     print(f"kill switch cleared (scope {args.scope}, Redis key {switch.redis_key!r})")
     return 0
@@ -161,8 +165,9 @@ def main(argv: list[str] | None = None) -> int:
         argv: Command-line arguments (defaults to ``sys.argv[1:]``).
 
     Returns:
-        0 on success; 1 when a write failed or the clear was refused; 2 when the settings
-        are refused; 3 when ``status`` finds the switch engaged.
+        0 on success; 1 when a write failed, the clear was refused, or Postgres could not be
+        read (``status`` then prints nothing on standard output); 2 when the settings are
+        refused; 3 when ``status`` finds the switch engaged or Redis unreadable.
     """
     args = parse_args(argv)
     configure_cli_logging()

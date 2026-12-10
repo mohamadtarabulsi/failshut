@@ -250,7 +250,10 @@ class KillSwitch:
             KillSwitchConfirmationError: Wrong phrase, or blank operator or reason. Audited.
             KillSwitchWriteError: A write failed; the switch still reads as engaged.
         """
-        phrase_ok = hmac.compare_digest(confirmation.encode("utf-8"), self._phrase.encode("utf-8"))
+        # surrogatepass: a phrase holding undecodable input is a wrong phrase, audited, not a crash.
+        phrase_ok = hmac.compare_digest(
+            confirmation.encode("utf-8", "surrogatepass"), self._phrase.encode("utf-8", "surrogatepass")
+        )
         if not (phrase_ok and actor.strip() and reason.strip()):
             await self._audit_refused_clear(actor=actor, reason=reason)
             raise KillSwitchConfirmationError(

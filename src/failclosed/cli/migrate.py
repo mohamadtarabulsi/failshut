@@ -6,8 +6,12 @@ database and schema it used. ``--dir`` points at another folder of ``NNNN_name.s
 files. ``--print-sql`` prints the SQL instead of applying it, for projects that run every
 schema change through their own migration tool; each migration is followed by the row
 that records it in ``failclosed_schema_migrations``, so a later ``failclosed-migrate``
-skips what the printed SQL applied. ``--wait`` retries the first connection for a
-bounded time, for a container that starts alongside its database.
+skips what the printed SQL applied. The printed SQL must run as the login role in
+``FAILCLOSED_DATABASE_URL``, with the same ``search_path``: the tables belong to the role
+that runs it, and nothing in it grants another role access to them. Applying and
+printing both read ``FAILCLOSED_DB_APP_ROLE``, the role tenant reads run as. ``--wait``
+retries the first connection for a bounded time, for a container that starts alongside
+its database.
 """
 
 from __future__ import annotations
@@ -32,6 +36,7 @@ from failclosed.core.db import (
 from failclosed.core.settings import Settings
 
 RETRY_INTERVAL_S = 1.0
+_NOTE = "failclosed migration "  # how apply_migrations names the version that failed
 
 
 async def _connect(settings: Settings, *, wait_s: float) -> asyncpg.Connection:
@@ -54,7 +59,7 @@ async def _run(
     conn = await _connect(settings, wait_s=wait_s)
     try:
         timeout = settings.db_statement_timeout_s
-        applied = await apply_migrations(conn, directory, timeout_s=timeout)
+        applied = await apply_migrations(conn, directory, timeout_s=timeout, app_role=settings.db_app_role)
         database = await conn.fetchval("SELECT current_database()", timeout=timeout)
         schema = await conn.fetchval("SELECT current_schema()", timeout=timeout)
     finally:
@@ -66,9 +71,17 @@ def _literal(text: str) -> str:
     return "'" + text.replace("'", "''") + "'"
 
 
-def _print_sql(directory: Path | None) -> None:
+def _print_sql(directory: Path | None, *, app_role: str) -> None:
     migrations = load_migrations(directory)
-    print("-- failclosed migration bookkeeping: failclosed-migrate skips a version recorded here")
+    print(
+        "-- failclosed migrations, in order. Apply this file as the login role in\n"
+        "-- FAILCLOSED_DATABASE_URL, with the search_path that URL sets: the tables belong to\n"
+        "-- the role that runs it, and nothing here grants another role access to them. A DBA\n"
+        "-- can apply it for that role with, for example:\n"
+        "--   psql -v ON_ERROR_STOP=1 -c 'SET ROLE app' -c 'SET search_path = failclosed' -f failclosed.sql\n"
+        "-- Bookkeeping: failclosed-migrate skips a version recorded here."
+    )
+    print(f"SET failclosed.app_role = {_literal(app_role)};")
     print(f"{MIGRATIONS_TABLE_DDL};\n")
     for version, sql in migrations:
         print(f"-- failclosed migration {version}\n{sql.rstrip()}")
@@ -76,6 +89,18 @@ def _print_sql(directory: Path | None) -> None:
             f"INSERT INTO {MIGRATIONS_TABLE} (version) VALUES ({_literal(version)}) "  # noqa: S608 - printed, quoted
             "ON CONFLICT (version) DO NOTHING;\n"
         )
+
+
+def _report(exc: BaseException) -> None:
+    """Print a server error's message, the migration it came from, its detail and its hint."""
+    # The message alone, without the DETAIL and HINT lines str() appends: each follows once.
+    message = getattr(exc, "message", None) or str(exc)
+    notes = [note for note in getattr(exc, "__notes__", ()) if note.startswith(_NOTE)]
+    failed = f"migration {notes[0].removeprefix(_NOTE)} failed" if notes else "migration failed"
+    print(f"{failed}: {type(exc).__name__}: {message}", file=sys.stderr)
+    for label in ("detail", "hint"):
+        if text := getattr(exc, label, None):
+            print(f"{label}: {text}", file=sys.stderr)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -105,7 +130,11 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--wait must not be negative")
     try:
         if args.print_sql:
-            _print_sql(args.dir)
+            load_migrations(args.dir)  # a missing folder fails before the settings are read
+            printing = load_settings()
+            if printing is None:
+                return 2
+            _print_sql(args.dir, app_role=printing.db_app_role)
             return 0
         load_migrations(args.dir)  # a missing folder fails before anything connects
         configure_cli_logging()
@@ -117,11 +146,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"migration failed: {exc}", file=sys.stderr)
         return 1
     except DB_ERRORS as exc:
-        # A server error's own message, without the HINT line str() appends; the hint follows once.
-        message = getattr(exc, "message", None) or str(exc)
-        print(f"migration failed: {type(exc).__name__}: {message}", file=sys.stderr)
-        if hint := getattr(exc, "hint", None):
-            print(f"hint: {hint}", file=sys.stderr)
+        _report(exc)
         return 1
     print(
         f"applied {len(applied)} migration(s)"

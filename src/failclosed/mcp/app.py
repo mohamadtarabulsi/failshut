@@ -126,7 +126,7 @@ def _wire(
     deps = ServerDeps(
         tools=ToolDeps(
             market=market,
-            tenants=tenants or TenantRepository(db, timeout_s=timeout),
+            tenants=tenants or TenantRepository(db, timeout_s=timeout, app_role=settings.db_app_role),
             max_loss_limit_usd=settings.max_loss_limit_usd,
         ),
         kill_switch=KillSwitch.from_settings(settings, db, redis),

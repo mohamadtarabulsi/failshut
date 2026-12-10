@@ -33,7 +33,12 @@ async def run(ctx: DemoContext) -> None:
     async with ctx.db.acquire() as conn:
         await seed(conn, timeout_s=5)
     async with local_server(
-        ctx.db, ctx.redis, key_prefix=ctx.key_prefix, confirmation_phrase=CONFIRMATION, clock=ctx.clock
+        ctx.db,
+        ctx.redis,
+        key_prefix=ctx.key_prefix,
+        confirmation_phrase=CONFIRMATION,
+        clock=ctx.clock,
+        app_role=ctx.app_role,
     ) as server:
         market = server.market
         expiry = market.expiries()[0]

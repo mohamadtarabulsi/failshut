@@ -14,7 +14,7 @@ import redis.asyncio as aioredis
 from pydantic import BaseModel, ConfigDict
 
 from failclosed.core.db import SingleConnectionSource
-from failclosed.mcp import guard, repository
+from failclosed.mcp import guard
 from failclosed.mcp.tools import TOOLS, ToolDeps, ToolOutput, ToolSpec
 from failclosed.rails.kill_switch import KillMode
 from tests.mcp.harness import Harness, running_server, seed_tenants
@@ -206,15 +206,16 @@ async def test_a_switch_engaged_while_a_tool_runs_stops_its_result(
 
 
 async def test_reads_refuse_when_row_level_security_does_not_apply(
-    mcp: Harness, db_conn: asyncpg.Connection, monkeypatch: pytest.MonkeyPatch
+    db: SingleConnectionSource, db_conn: asyncpg.Connection, redis: aioredis.Redis, key_prefix: str
 ) -> None:
     # A stand-in role with BYPASSRLS, made inside the test's own transaction (rolled back),
     # plays a same-named role made elsewhere or altered after the migration.
     await db_conn.execute("CREATE ROLE fc_test_bypass NOLOGIN BYPASSRLS")
     await db_conn.execute("GRANT SELECT ON tenant_accounts, tenant_positions TO fc_test_bypass")
     await db_conn.execute("GRANT fc_test_bypass TO CURRENT_USER")
-    monkeypatch.setattr(repository, "APP_ROLE", "fc_test_bypass")
-    async with mcp.client() as client:
-        result = await client.call_tool("list_positions", {})
+    async with running_server(db, redis, key_prefix, app_role="fc_test_bypass") as harness:
+        await seed_tenants(db_conn, harness.market)
+        async with harness.client() as client:
+            result = await client.call_tool("list_positions", {})
     assert result.is_error
     assert structured(result)["reason"] == "storage_unavailable"

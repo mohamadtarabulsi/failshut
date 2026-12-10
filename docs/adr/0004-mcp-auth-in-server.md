@@ -38,8 +38,11 @@ another tenant's data.
   `BYPASSRLS`, and the queries carry no tenant filter: a missing `WHERE` cannot leak rows,
   because the database does the filtering. A test proves this from a separate login
   with neither privilege. Roles are cluster-wide, so the migration refuses to reuse an
-  existing app role that has `SUPERUSER`, `BYPASSRLS` or `LOGIN`, and every read checks
-  `row_security_active()` for both tables after switching role and refuses if it is off.
+  existing app role that has `SUPERUSER`, `BYPASSRLS` or `LOGIN`, every read checks
+  `row_security_active()` for both tables after switching role and refuses if it is off,
+  and the role is a setting (`FAILCLOSED_DB_APP_ROLE`): a member of one deployment's role
+  could read the tenant tables of every database that granted it, so deployments that
+  share a cluster name one each.
 - **Closed-set arguments.** Each tool has a pydantic model with `extra="forbid"`, strict
   numeric types, symbol checks against the known universe, and prices as bounded decimal
   strings. Refusal messages never echo caller values or unknown argument names; the only

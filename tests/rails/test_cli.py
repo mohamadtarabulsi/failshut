@@ -59,9 +59,17 @@ async def _redis_mode(scope: str) -> str | None:
 
 
 def _run(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], argv: list[str], stdin: str = ""
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    argv: list[str],
+    stdin: str | bytes = "",
 ) -> tuple[int, str]:
-    monkeypatch.setattr("sys.stdin", io.StringIO(stdin))
+    raw = stdin.encode("utf-8") if isinstance(stdin, str) else stdin
+    # As standard input reads on POSIX: no newline translation, and undecodable bytes kept.
+    monkeypatch.setattr(
+        "sys.stdin",
+        io.TextIOWrapper(io.BytesIO(raw), encoding="utf-8", errors="surrogateescape", newline="\n"),
+    )
     code = cli.main(argv)
     return code, capsys.readouterr().out
 
@@ -95,6 +103,30 @@ def test_kill_switch_cli_round_trip(
     finally:
         actions = asyncio.run(_cleanup(scope))
     assert actions == ["engage", "clear_refused", "clear"]
+
+
+@pytest.mark.usefixtures("env")
+@pytest.mark.parametrize(
+    ("stdin", "code", "recorded"),
+    [(b"\xff\n", 1, "clear_refused"), ((PHRASE + "\r\n").encode("utf-8"), 0, "clear")],
+    ids=["not-utf-8", "crlf"],
+)
+def test_clear_reads_the_phrase_as_bytes(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    stdin: bytes,
+    code: int,
+    recorded: str,
+) -> None:
+    scope = f"cli-{uuid.uuid4().hex[:8]}"
+    base = ["--scope", scope, "--custom-scope"]
+    try:
+        assert _run(monkeypatch, capsys, [*base, "engage", "--reason", "drill", "--actor", "ops"])[0] == 0
+        clear = [*base, "clear", "--reason", "drill over", "--actor", "ops"]
+        assert _run(monkeypatch, capsys, clear, stdin=stdin)[0] == code
+    finally:
+        actions = asyncio.run(_cleanup(scope))
+    assert actions == ["engage", recorded], "a wrong phrase is recorded; a CRLF line ending is no part of one"
 
 
 @pytest.mark.usefixtures("env")
@@ -143,8 +175,9 @@ def test_engage_still_stops_tools_while_postgres_is_down(
         code = cli.main(["--scope", scope, "--custom-scope", *engage])
         assert code == 1
         assert "partially set" in capsys.readouterr().err
-        code, _ = _run(monkeypatch, capsys, ["--scope", scope, "--custom-scope", "status"])
+        code, out = _run(monkeypatch, capsys, ["--scope", scope, "--custom-scope", "status"])
         assert code == 1, "status cannot read the durable row, so it reports failure"
+        assert out == "", "and prints nothing a status probe could parse as a state"
     finally:
         monkeypatch.setenv("FAILCLOSED_DATABASE_URL", DATABASE_URL)
         live = asyncio.run(_redis_mode(scope))
@@ -192,6 +225,20 @@ def test_migrate_cli_is_idempotent(capsys: pytest.CaptureFixture[str]) -> None:
     assert migrate.main([]) == 0, "the packaged migrations are the default"
     assert "applied 0 migration(s)" in capsys.readouterr().out
     assert migrate.main(["--dir", str(MIGRATIONS)]) == 0
+
+
+async def test_migrate_cli_names_the_failed_version_and_prints_the_detail(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], scratch_database: str, tmp_path: Path
+) -> None:
+    (tmp_path / "0001_fc_detail_table.sql").write_text(
+        "CREATE TABLE fc_detail (id integer PRIMARY KEY); INSERT INTO fc_detail VALUES (1);", encoding="utf-8"
+    )
+    (tmp_path / "0002_fc_detail_again.sql").write_text("INSERT INTO fc_detail VALUES (1);", encoding="utf-8")
+    monkeypatch.setenv("FAILCLOSED_DATABASE_URL", scratch_database)
+    assert await asyncio.to_thread(migrate.main, ["--dir", str(tmp_path)]) == 1
+    err = capsys.readouterr().err
+    assert "migration 0002_fc_detail_again failed: UniqueViolationError: duplicate key value" in err
+    assert "\ndetail: Key (id)=(1) already exists.\n" in err
 
 
 def test_migrate_cli_fails_when_it_finds_no_migrations(

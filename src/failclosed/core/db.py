@@ -18,6 +18,8 @@ from typing import Protocol, cast
 import asyncpg
 import structlog
 
+from failclosed.core.settings import DEFAULT_APP_ROLE
+
 logger = structlog.get_logger(__name__)
 
 DB_ERRORS: tuple[type[Exception], ...] = (
@@ -207,41 +209,56 @@ def load_migrations(directory: Path | None = None) -> list[tuple[str, str]]:
 
 
 async def apply_migrations(
-    conn: asyncpg.Connection, directory: Path | None = None, *, timeout_s: float
+    conn: asyncpg.Connection,
+    directory: Path | None = None,
+    *,
+    timeout_s: float,
+    app_role: str = DEFAULT_APP_ROLE,
 ) -> list[str]:
     """Apply every migration that has not been applied yet.
 
     Files run in name order, each in its own transaction, under an advisory lock so
-    two processes starting together do not race. Applied versions are recorded in
-    ``failclosed_schema_migrations``.
+    two processes starting together do not race; the bookkeeping table is created under
+    the same lock. Applied versions are recorded in ``failclosed_schema_migrations``. A
+    failing migration's error carries a note naming its version.
 
     Args:
         conn: A connection with DDL rights.
         directory: Folder holding ``NNNN_name.sql`` files; the packaged migrations by default.
         timeout_s: Timeout per statement batch.
+        app_role: The role tenant reads run as (``FAILCLOSED_DB_APP_ROLE``), passed to the
+            migrations in the session setting ``failclosed.app_role``.
 
     Returns:
         The versions applied by this call.
     """
     migrations = load_migrations(directory)
-    await conn.execute(MIGRATIONS_TABLE_DDL, timeout=timeout_s)
+    await conn.execute("SELECT set_config('failclosed.app_role', $1, false)", app_role, timeout=timeout_s)
+    async with conn.transaction():
+        # Two first runs at once would otherwise both try to create the table, and one fails.
+        await conn.execute("SELECT pg_advisory_xact_lock($1)", _MIGRATION_LOCK_KEY, timeout=timeout_s)
+        await conn.execute(MIGRATIONS_TABLE_DDL, timeout=timeout_s)
     applied: list[str] = []
     for version, sql in migrations:
-        async with conn.transaction():
-            await conn.execute("SELECT pg_advisory_xact_lock($1)", _MIGRATION_LOCK_KEY, timeout=timeout_s)
-            done = await conn.fetchval(
-                f"SELECT 1 FROM {MIGRATIONS_TABLE} WHERE version = $1",  # noqa: S608 - constant name
-                version,
-                timeout=timeout_s,
-            )
-            if done:
-                continue
-            await conn.execute(sql, timeout=timeout_s)
-            await conn.execute(
-                f"INSERT INTO {MIGRATIONS_TABLE} (version) VALUES ($1)",  # noqa: S608 - constant name
-                version,
-                timeout=timeout_s,
-            )
-            applied.append(version)
-            logger.info("db.migration_applied", version=version)
+        try:
+            async with conn.transaction():
+                await conn.execute("SELECT pg_advisory_xact_lock($1)", _MIGRATION_LOCK_KEY, timeout=timeout_s)
+                done = await conn.fetchval(
+                    f"SELECT 1 FROM {MIGRATIONS_TABLE} WHERE version = $1",  # noqa: S608 - constant name
+                    version,
+                    timeout=timeout_s,
+                )
+                if done:
+                    continue
+                await conn.execute(sql, timeout=timeout_s)
+                await conn.execute(
+                    f"INSERT INTO {MIGRATIONS_TABLE} (version) VALUES ($1)",  # noqa: S608 - constant name
+                    version,
+                    timeout=timeout_s,
+                )
+        except Exception as exc:
+            exc.add_note(f"failclosed migration {version}")  # failclosed-migrate prints it
+            raise
+        applied.append(version)
+        logger.info("db.migration_applied", version=version)
     return applied

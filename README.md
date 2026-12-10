@@ -113,22 +113,35 @@ at start-up instead of reaching a local database by accident. `failclosed-migrat
 prints the database and schema it applied the migrations to. Naming a schema in
 `search_path` (create it first) keeps the tables out of yours; the suite passes with every
 table in one. The printed SQL records each version in `failclosed_schema_migrations` as
-`failclosed-migrate` does, so running the command after a DBA has applied the file applies
-nothing twice.
+`failclosed-migrate` does, so running the command after the file was applied applies
+nothing twice. Apply the file as the login role in `FAILCLOSED_DATABASE_URL`, with the same
+`search_path`: the tables belong to whoever runs it, and nothing in it grants another role
+access to them. A DBA applying it for that role runs, for example,
+`psql -v ON_ERROR_STOP=1 -c 'SET ROLE app' -c 'SET search_path = failclosed' -f failclosed.sql`.
 
-The tenant-data migration creates `failclosed_app`, a `NOLOGIN` role without `BYPASSRLS`,
-and refuses to reuse an existing role of that name that can log in or bypass row-level
-security. The role that runs the migrations owns the tables, and the MCP server's login
-role switches to `failclosed_app` for every tenant read, so it must be a member of it; run
-the migrations as that login role. A role with `CREATEROLE` creates `failclosed_app` and
-grants it to itself. Where the login role may not create roles, a DBA runs this once, and
-then the login role runs `failclosed-migrate`:
+The tenant-data migration creates the app role named by `FAILCLOSED_DB_APP_ROLE`
+(`failclosed_app` by default), a `NOLOGIN` role without `BYPASSRLS`, and refuses to reuse
+an existing role of that name that can log in or bypass row-level security. The role that
+runs the migrations owns the tables, and the MCP server's login role switches to the app
+role for every tenant read, so it must be a member of it; run the migrations as that login
+role. Roles belong to the whole Postgres cluster, and every member of the app role can read
+the tenant tables of each database that ran the migrations with it, so deployments that
+share a cluster (staging and production on one instance, say) each set their own
+`FAILCLOSED_DB_APP_ROLE` before their first migration (the printed SQL carries it too), as
+they set their own Redis key prefix. A login role with `CREATEROLE` creates the app role
+and grants it to itself, but only while the role does not exist yet. Otherwise a DBA runs
+this once (with the app role's name), and then the login role runs `failclosed-migrate`;
+when a step is missing, the migration stops and its hint names the statement:
 
 ```sql
 CREATE ROLE failclosed_app NOLOGIN NOBYPASSRLS;
 GRANT failclosed_app TO app;                  -- the login role in FAILCLOSED_DATABASE_URL
 GRANT USAGE ON SCHEMA failclosed TO failclosed_app;   -- when app does not own the schema
 ```
+
+From Postgres 16 on, a membership granted `WITH SET FALSE` does not let the login role
+switch to the app role; a plain `GRANT` leaves that option as it is, so the hint says
+`GRANT failclosed_app TO app WITH SET TRUE`.
 
 Every setting is a `FAILCLOSED_*` environment variable read by `Settings.from_env()`;
 [`.env.example`](.env.example) lists them with their example values. An unknown
@@ -237,9 +250,11 @@ service = await create_mcp_app(Settings.from_env(), market=MyMarket(), tools=[*T
   tool's scope is refused that tool.
 - **Host names:** the server accepts only the `Host` headers in
   `FAILCLOSED_MCP_ALLOWED_HOSTS` (DNS-rebinding protection; `localhost` and `127.0.0.1`
-  on any port by default) and answers 421 to any other. Behind a hostname, list it as
-  clients send it: `mcp.example.com` on the scheme's default port, `mcp.example.com:*`
-  for any explicit port.
+  with an explicit port by default) and answers 421 to any other. List a host as clients
+  send it: `mcp.example.com` (or `localhost`) on the scheme's default port,
+  `mcp.example.com:*` for any explicit port. A request that carries an `Origin` header,
+  as a browser's does, is refused with 403 whatever its host, and no setting allows one:
+  connect from a server-side MCP client.
 - **Your tools** are `ToolSpec`s: a name, a scope, a pydantic model with
   `extra="forbid"` for the arguments, and an async handler. Each runs only for tokens
   with its scope, inside the caller's tenant (`current_tenant()`), with the timeout, the
@@ -247,7 +262,8 @@ service = await create_mcp_app(Settings.from_env(), market=MyMarket(), tools=[*T
   holds JSON values; a finite `Decimal` is sent as plain decimal text, and any other type
   (a datetime, a NaN) fails the call as `internal_error`, so convert it first.
 - **Tenant data** for the built-in tools is read from `tenant_accounts` and
-  `tenant_positions` under row-level security; pass `tenants=` to read it from elsewhere.
+  `tenant_positions` under row-level security, as the app role (`FAILCLOSED_DB_APP_ROLE`);
+  pass `tenants=` to read it from elsewhere.
   The policy is forced on the table owner too, so a role that writes these rows and does
   not bypass row-level security names the tenant in the same transaction first,
   `SELECT set_config('app.tenant_id', $1, true)`, once per tenant; a maintenance role
@@ -268,7 +284,10 @@ service = await create_mcp_app(Settings.from_env(), market=MyMarket(), tools=[*T
   k-fold splits with an embargo, for anything that learns from history.
   `PitStore.record` returns `False` for a version it already holds, so a load can be
   rerun; a different value for the same event and knowledge times raises
-  `PitConflictError` (record a restatement at a later knowledge time instead).
+  `PitConflictError` (record a restatement at a later knowledge time instead). Both times
+  must be timezone-aware (a naive one raises `PitAsofError`: stored as UTC, a local
+  wall-clock time would become visible hours early or late), and the value finite (NaN
+  and the infinities raise `ValueError`). Nothing is written when either is refused.
 
 ### Logs
 
@@ -309,7 +328,7 @@ of shell history), and record every attempt, refused ones included.
 
 | Command | What it does |
 |---|---|
-| `failclosed-kill-switch status` | Prints the effective and the durable mode. Exit 0 when CLEAR, 3 otherwise. |
+| `failclosed-kill-switch status` | Prints the effective and the durable mode. Exit 0 when CLEAR, 3 otherwise (an unreadable Redis reads as HALT), and 1, with nothing on standard output, when the durable record in Postgres cannot be read. |
 | `failclosed-kill-switch engage --mode HALT --reason R --actor A` | Every MCP tool refuses (`PAUSE` or `HALT`). |
 | `failclosed-kill-switch clear --reason R --actor A` | Resumes, given the phrase in `FAILCLOSED_KILL_SWITCH_CONFIRMATION`. |
 | `failclosed-spend-cap status` | Prints the flag, month-to-date spend and the cap. Exit 0 CLEAR, 3 ENGAGED, 1 when unreadable, and 4 when Redis reads CLEAR but the durable record reads ENGAGED: the gateway still refuses, at the ledger write after its first checks, until `engage` sets Redis too or `clear` resumes. |

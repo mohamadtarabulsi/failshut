@@ -9,6 +9,7 @@ import redis.asyncio as aioredis
 
 from failclosed.core.clock import ManualClock
 from failclosed.core.db import ConnectionSource
+from failclosed.core.settings import DEFAULT_APP_ROLE
 
 CONFIRMATION = "resume: the demo operator has checked the cause"
 
@@ -40,3 +41,4 @@ class DemoContext:
     key_prefix: str
     clock: ManualClock
     out: Callable[[str], None]
+    app_role: str = DEFAULT_APP_ROLE  # FAILCLOSED_DB_APP_ROLE: the role tenant reads run as

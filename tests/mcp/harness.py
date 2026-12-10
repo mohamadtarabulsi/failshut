@@ -24,7 +24,7 @@ from failclosed.mcp.audit import ToolAudit
 from failclosed.mcp.auth import TokenVerifier
 from failclosed.mcp.guard import ProtectedResource
 from failclosed.mcp.keys import KeyPair, generate_keypair, issue_token
-from failclosed.mcp.repository import TenantRepository
+from failclosed.mcp.repository import APP_ROLE, TenantRepository
 from failclosed.mcp.server import ServerDeps, build_app
 from failclosed.mcp.tools import BUILTIN_SCOPES, TOOLS, ToolDeps, ToolSpec
 from failclosed.rails.kill_switch import KillSwitch
@@ -100,13 +100,16 @@ async def running_server(
     resource: ProtectedResource | None = None,
     verifier: TokenVerifier | None = None,
     keys: KeyPair | None = None,
+    app_role: str = APP_ROLE,
 ) -> AsyncIterator[Harness]:
     keys = keys or generate_keypair()
     market = SyntheticMarket()
     kill_switch = KillSwitch(db, redis, confirmation_phrase=PHRASE, timeout_s=5, key_prefix=key_prefix)
     deps = ServerDeps(
         tools=ToolDeps(
-            market=market, tenants=TenantRepository(db, timeout_s=5), max_loss_limit_usd=Decimal("25000")
+            market=market,
+            tenants=TenantRepository(db, timeout_s=5, app_role=app_role),
+            max_loss_limit_usd=Decimal("25000"),
         ),
         kill_switch=kill_switch,
         audit=ToolAudit(audit_db or db, timeout_s=5),

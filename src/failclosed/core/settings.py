@@ -25,6 +25,8 @@ from pydantic import BaseModel, ConfigDict, Field
 from failclosed.core.decimal_money import MoneyError, to_non_negative_money
 
 ENV_PREFIX = "FAILCLOSED_"
+DEFAULT_APP_ROLE = "failclosed_app"
+"""The role tenant reads run as when ``FAILCLOSED_DB_APP_ROLE`` is not set."""
 # Upper bounds (illustrative) that keep a typo such as 1e308 from meaning "wait forever": a
 # hung call would hold its spend reservation and the breaker's half-open probe slot.
 MAX_TIMEOUT_S = 3600.0
@@ -86,6 +88,10 @@ class Settings(BaseModel):
     redis_url: str = ""
     # Namespace for every Redis key; all processes of one deployment must share it.
     redis_key_prefix: str = Field(default="failclosed", pattern=r"^[A-Za-z0-9][A-Za-z0-9:_.-]{0,63}$")
+    # The NOLOGIN role tenant reads run as, made by the migrations. Roles are cluster-wide
+    # and every member of this one can read the tenant tables of each database that granted
+    # it, so deployments that share a Postgres cluster must not share it.
+    db_app_role: str = Field(default=DEFAULT_APP_ROLE, pattern=r"^[a-z_][a-z0-9_]{0,62}$")
 
     # Timeouts (seconds) on every outbound call.
     db_connect_timeout_s: float = Field(default=5.0, gt=0, le=MAX_TIMEOUT_S)

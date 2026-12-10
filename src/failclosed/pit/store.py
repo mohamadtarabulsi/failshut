@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
@@ -21,11 +22,39 @@ _LATEST = asof_latest_sql(
 
 @dataclass(frozen=True)
 class Observation:
-    """One version of one observation."""
+    """One version of one observation.
+
+    Attributes:
+        event_time: When the thing happened. Timezone-aware: a naive time would be read
+            as UTC, which moves a local-time value earlier or later than it was.
+        knowledge_time: When it became knowable; timezone-aware, like ``event_time``.
+        value: The value, a finite ``Decimal``.
+    """
 
     event_time: datetime
     knowledge_time: datetime
     value: Decimal
+
+
+def _require_aware(instant: object, *, name: str, context: str) -> datetime:
+    """Return ``instant`` if it is a timezone-aware datetime; refuse anything else."""
+    if not isinstance(instant, datetime):
+        raise PitAsofError(f"{context}: {name} must be a datetime, got {type(instant).__name__}")
+    if instant.tzinfo is None or instant.utcoffset() is None:
+        raise PitAsofError(f"{context}: {name} must be timezone-aware (a naive time would be stored as UTC)")
+    return instant
+
+
+def _require_finite(value: object, *, context: str) -> None:
+    """Refuse NaN and the infinities: NaN never equals itself, so a rerun could not match it."""
+    if isinstance(value, Decimal):
+        finite = value.is_finite()
+    elif isinstance(value, float):
+        finite = math.isfinite(value)
+    else:
+        return  # anything else is converted, or refused, by the driver
+    if not finite:
+        raise ValueError(f"{context}: value must be a finite number, got {value}")
 
 
 class PitStore:
@@ -56,12 +85,18 @@ class PitStore:
             ``True`` if the version was new, ``False`` if it was already recorded.
 
         Raises:
-            PitAsofError: The value claims to be known before it happened.
+            PitAsofError: A time is naive or not a datetime, or the value claims to be
+                known before it happened. Nothing is written.
             PitConflictError: This version is already recorded with another value.
+            ValueError: The value is NaN or infinite. Nothing is written.
         """
-        if observation.knowledge_time < observation.event_time:
+        context = f"PitStore.record({series})"
+        event_time = _require_aware(observation.event_time, name="event_time", context=context)
+        knowledge_time = _require_aware(observation.knowledge_time, name="knowledge_time", context=context)
+        _require_finite(observation.value, context=context)
+        if knowledge_time < event_time:
             raise PitAsofError(f"{series}: knowledge_time precedes event_time")
-        key = (series, observation.event_time, observation.knowledge_time)
+        key = (series, event_time, knowledge_time)
         async with self._db.acquire() as conn:
             inserted = await conn.fetchval(
                 "INSERT INTO pit_observations (series_id, event_time, knowledge_time, value) "
@@ -108,12 +143,17 @@ class PitStore:
         Args:
             series: Series id.
             asof: The decision instant (required, timezone-aware).
-            since: Earliest event time.
+            since: Earliest event time (timezone-aware).
 
         Returns:
             Observations in event order.
+
+        Raises:
+            PitAsofError: ``asof`` or ``since`` is missing or naive.
         """
-        bound = require_asof(asof, context=f"PitStore.history({series})")
+        context = f"PitStore.history({series})"
+        bound = require_asof(asof, context=context)
+        since = _require_aware(since, name="since", context=context)
         async with self._db.acquire() as conn:
             rows = await conn.fetch(
                 """

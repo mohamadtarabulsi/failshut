@@ -48,14 +48,19 @@ async def run_all(settings: Settings) -> None:
     )
     run_prefix = f"failclosed-demo:{uuid.uuid4().hex[:8]}"
     try:
-        await apply_migrations(conn, timeout_s=30)
+        await apply_migrations(conn, timeout_s=30, app_role=settings.db_app_role)
         for number, (title, scenario) in enumerate(SCENARIOS, start=1):
             print(f"\n=== {number}. {title}")
             transaction = conn.transaction()
             await transaction.start()
             try:
                 context = DemoContext(
-                    SingleConnectionSource(conn), redis, f"{run_prefix}:{number}", ManualClock(), print
+                    SingleConnectionSource(conn),
+                    redis,
+                    f"{run_prefix}:{number}",
+                    ManualClock(),
+                    print,
+                    app_role=settings.db_app_role,
                 )
                 await scenario(context)
             finally:

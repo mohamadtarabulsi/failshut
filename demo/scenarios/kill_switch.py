@@ -39,7 +39,12 @@ async def run(ctx: DemoContext) -> None:
         first_event = await conn.fetchval("SELECT coalesce(max(id), 0) FROM kill_switch_events")
     async with (
         local_server(
-            ctx.db, ctx.redis, key_prefix=ctx.key_prefix, confirmation_phrase=CONFIRMATION, clock=ctx.clock
+            ctx.db,
+            ctx.redis,
+            key_prefix=ctx.key_prefix,
+            confirmation_phrase=CONFIRMATION,
+            clock=ctx.clock,
+            app_role=ctx.app_role,
         ) as server,
         server.client(TENANT_A) as client,
     ):
