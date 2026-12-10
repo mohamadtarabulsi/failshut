@@ -28,18 +28,23 @@ illustrative, not production.
 ```mermaid
 flowchart TD
     R[LLMRequest: tier, messages, declared static blocks] --> F1{spend flag set?}
-    F1 -- yes / unreadable --> X1[refuse: spend_cap_engaged]
+    F1 -- yes --> X1[refuse: spend_cap_engaged]
+    F1 -- unreadable --> X3[refuse: spend_flag_unavailable]
     F1 -- no --> P[scrub PII in every message]
     P --> C[build cache prefix from declared static blocks only]
     C --> M[next model in the tier]
     M --> B{breaker open?}
     B -- open --> M
     B -- closed / probe --> D{reserve worst-case cost<br/>under the provider's daily cap}
-    D -- over cap / unreadable --> M
+    D -- over cap --> M
+    D -- unreadable --> X4[refuse: daily_cap_unavailable]
     D -- reserved --> F2{spend flag set? re-checked}
     F2 -- yes --> X1
+    F2 -- unreadable --> X3
     F2 -- no --> CALL[provider call with explicit timeout]
     CALL -- retryable failure --> M
+    CALL -->|"billing unknown: timeout, cancelled, broken reply"| EST[("ledger row at the worst case, estimated")]
+    EST --> E
     CALL -- ok --> S[settle reservation to actual cost]
     S --> L[(Postgres ledger row)]
     L --> E{month total >= cap?}
@@ -82,10 +87,12 @@ Each decision has an ADR in [`docs/adr`](docs/adr).
   After the cooldown exactly one caller probes. Trade-off: state is per process, so each
   instance pays up to the threshold in failed calls before it opens.
 - **Durable spend cap** ([0002](docs/adr/0002-durable-spend-cap.md)). The worst-case cost
-  is reserved atomically before each call and settled after. Timeouts keep their
-  reservation, so the counter can over-count but never under-count. The monthly cap is
-  computed from a Postgres ledger, and its flag survives a Redis flush. Only an operator
-  clears it. Trade-off: two Redis round trips and a ledger write per call.
+  is reserved atomically before each call and settled after. A timeout, a cancelled call
+  or a broken provider response keeps its reservation and is written to the ledger at
+  that worst case, so both totals can over-count but never under-count. The monthly cap
+  is computed from the Postgres ledger, and its flag survives a Redis flush. Only an
+  operator clears it. Trade-off: per call, three or four Redis round trips, a ledger
+  insert and a month-to-date sum.
 - **Fail-closed kill switch** ([0003](docs/adr/0003-fail-closed-kill-switch.md)). An
   unknown, missing or unreadable state reads as HALT. Engage writes Redis first, so it
   takes effect immediately; clear writes Postgres first, so the decision is on record

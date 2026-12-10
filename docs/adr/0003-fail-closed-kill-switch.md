@@ -12,8 +12,7 @@ broken: the reason someone pulls it is often that something is broken.
 ## Decision
 
 - Three modes: `CLEAR`, `PAUSE`, `HALT`. Parsing is an exact match on those strings.
-  **Anything else reads as `HALT`**, including a missing row, a missing key, bytes, or a
-  typo.
+  **Anything else reads as `HALT`**, including a missing durable row, bytes, or a typo.
 - The live state is in Redis, read on every tool call. **Redis unreadable means
   engaged.** A missing key is rehydrated from the durable row in Postgres; if that cannot
   be read either, the result is `HALT`.

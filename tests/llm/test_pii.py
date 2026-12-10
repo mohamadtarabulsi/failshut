@@ -18,7 +18,7 @@ AWS_SHAPED = "AKIA" + "TESTONLY" + "0" * 8
     [
         ("ssn 123-45-6789 on file", "ssn [redacted:ssn] on file", "ssn"),
         ("call (555) 010-0199 today", "call [redacted:phone] today", "phone"),
-        ("intl +442071838750 ok", "intl [redacted:phone] ok", "phone"),
+        ("intl +442079460123 ok", "intl [redacted:phone] ok", "phone"),
         ("mail ops.team+alerts@example.com now", "mail [redacted:email] now", "email"),
         (
             f"card {VISA_TEST[:4]} {VISA_TEST[4:8]} {VISA_TEST[8:12]} {VISA_TEST[12:]}",

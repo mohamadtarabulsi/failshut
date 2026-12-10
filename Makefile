@@ -45,7 +45,6 @@ mutation-selftest: ## Show the gate going red on an unpinned guard
 
 licenses: ## Fail on any non-permissive dependency licence
 	$(PYTHON) -m piplicenses --partial-match --allow-only="MIT;BSD;Apache;PSF;ISC;MPL-2.0;Mozilla Public License 2.0"
-	@! $(PYTHON) -m pip show pglast >/dev/null 2>&1 || (echo "pglast (GPL) must not be installed" && exit 1)
 
 secrets: ## gitleaks over the working tree and the git history
 	gitleaks dir --redact .
@@ -54,4 +53,4 @@ secrets: ## gitleaks over the working tree and the git history
 demo: ## Run the four scenarios (needs Postgres and Redis: `make up`)
 	$(PYTHON) -m demo.run
 
-check: lint typecheck pit-check test licenses ## Everything CI runs except the mutation gate and gitleaks
+check: lint typecheck pit-check test licenses ## lint, types, point-in-time scan, tests, licences (CI also runs the demo, the mutation gate and its self-test, and gitleaks)

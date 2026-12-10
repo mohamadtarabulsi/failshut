@@ -1,9 +1,15 @@
-"""The durable cost ledger: one row per call, idempotent on request id.
+"""The durable cost ledger: one row per billable attempt, idempotent.
 
 The ledger is the source of truth for spend. Redis counters are fast estimates
-that can be lost; the ledger is what the global spend cap sums. ``record`` uses
-``ON CONFLICT DO NOTHING`` on the request id, so a retried write, a replayed queue
-message or a duplicate delivery is counted exactly once.
+that can be lost; the ledger is what the global spend cap sums. A row's key is the
+request id plus the provider and model tried, and ``record`` uses ``ON CONFLICT DO
+NOTHING`` on it, so a retried write, a replayed queue message or a duplicate delivery
+is counted exactly once, while a request that falls back across models records each
+attempt that may have been billed.
+
+An attempt whose billing is unknown (it timed out, was cancelled, or the provider broke
+its contract) is recorded at its reserved worst-case cost with ``estimated`` set, so the
+monthly total can over-count but never under-count.
 """
 
 from __future__ import annotations
@@ -19,7 +25,7 @@ from failclosed.llm.types import Usage
 
 @dataclass(frozen=True)
 class LedgerEntry:
-    """One priced call."""
+    """One priced attempt. ``estimated`` marks a worst-case cost for unknown billing."""
 
     request_id: str
     provider: str
@@ -28,6 +34,7 @@ class LedgerEntry:
     usage: Usage
     cost_usd: Decimal
     occurred_at: datetime
+    estimated: bool = False
 
 
 def month_bounds(at: datetime) -> tuple[datetime, datetime]:
@@ -59,10 +66,10 @@ class CostLedger:
         self._timeout = timeout_s
 
     async def record(self, entry: LedgerEntry) -> bool:
-        """Insert one row; a duplicate request id is ignored.
+        """Insert one row; a duplicate (request id, provider, model) is ignored.
 
         Args:
-            entry: The priced call.
+            entry: The priced attempt.
 
         Returns:
             ``True`` if a new row was written, ``False`` for a duplicate.
@@ -73,9 +80,9 @@ class CostLedger:
                 """
                 INSERT INTO llm_cost_ledger
                     (request_id, provider, model, tier, input_tokens, output_tokens,
-                     cache_read_tokens, cache_write_tokens, cost_usd, occurred_at)
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-                ON CONFLICT (request_id) DO NOTHING
+                     cache_read_tokens, cache_write_tokens, cost_usd, estimated, occurred_at)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+                ON CONFLICT (request_id, provider, model) DO NOTHING
                 RETURNING true
                 """,
                 entry.request_id,
@@ -87,6 +94,7 @@ class CostLedger:
                 entry.usage.cache_read_tokens,
                 entry.usage.cache_write_tokens,
                 cost,
+                entry.estimated,
                 entry.occurred_at,
                 timeout=self._timeout,
             )

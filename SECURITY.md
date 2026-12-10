@@ -32,6 +32,7 @@ test keys are generated per test. `.env*` (except `.env.example`), `*.pem`, `*.k
 `secrets/` and `.keys/` are git-ignored, and CI runs gitleaks over both the working tree
 and the full history.
 
-The passwords in `docker-compose.yml`, `.env.example` and the CI service containers are
-local-only defaults for throwaway containers bound to 127.0.0.1. Change them for anything
-else.
+The passwords in `docker-compose.yml` and `.env.example` are local-only defaults for
+throwaway containers bound to 127.0.0.1. The CI workflow uses the same defaults for its
+service containers, which live only for the length of a job on a disposable runner.
+Change them for anything else.

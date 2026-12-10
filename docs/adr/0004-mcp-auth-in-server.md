@@ -28,7 +28,8 @@ another tenant's data.
   with neither privilege.
 - **Closed-set arguments.** Each tool has a pydantic model with `extra="forbid"`, strict
   numeric types, symbol checks against the known universe, and prices as bounded decimal
-  strings. Refusal messages never echo caller input.
+  strings. Refusal messages never echo caller values or unknown argument names; the only
+  symbols they name are ones already found in the served universe.
 - **`tools/list` is filtered by the token's scopes**, and calling a tool outside them is
   refused, not just hidden.
 - **Transport limits.** Bodies over the cap get 413 (Content-Length and streamed);

@@ -171,5 +171,3 @@ jobs:
       - run: >-
           pip-licenses --partial-match
           --allow-only="MIT;BSD;Apache;PSF;ISC;MPL-2.0;Mozilla Public License 2.0"
-      - name: No GPL SQL parser
-        run: "! pip show pglast"

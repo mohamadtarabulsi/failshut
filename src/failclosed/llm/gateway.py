@@ -18,6 +18,11 @@ request was being prepared still stops it.
 
 If the ledger cannot be written, the spend flag is engaged: when spend can no longer be
 accounted for, spending stops.
+
+An attempt whose billing is unknown (a timeout, a cancellation while the call was in
+flight, or a provider that broke its contract) keeps its daily reservation and is written
+to the ledger at that worst-case cost, marked as estimated, before the error propagates.
+Both counters can over-count; neither can miss a call that may have been billed.
 """
 
 from __future__ import annotations
@@ -25,6 +30,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Mapping
 from dataclasses import dataclass
+from decimal import Decimal
 
 import structlog
 
@@ -48,7 +54,14 @@ from failclosed.llm.pricing import cost_usd, worst_case_cost_usd
 from failclosed.llm.providers.base import Provider
 from failclosed.llm.router import ModelSpec, TierRouter
 from failclosed.llm.spend_cap import SpendCapGuard
-from failclosed.llm.types import GatewayResponse, LLMRequest, Message, ProviderRequest, ProviderResponse
+from failclosed.llm.types import (
+    GatewayResponse,
+    LLMRequest,
+    Message,
+    ProviderRequest,
+    ProviderResponse,
+    Usage,
+)
 
 logger = structlog.get_logger(__name__)
 
@@ -121,6 +134,8 @@ class Gateway:
         self._timeout = provider_timeout_s
         self._budgets = budgets
         self._clock = clock or SystemClock()
+        # Estimate writes that outlive a cancelled caller; held so they are not collected.
+        self._background: set[asyncio.Task[None]] = set()
 
     async def complete(self, request: LLMRequest) -> GatewayResponse:
         """Run one call through the pipeline.
@@ -194,9 +209,58 @@ class Gateway:
             breaker.release(permit)
             await self._daily_cap.release(reservation)
             raise
-        response = await self._call_provider(provider, provider_request, breaker, permit, reservation)
+        try:
+            response = await self._call_provider(provider, provider_request, breaker, permit, reservation)
+        except ProviderError as exc:
+            if exc.billing_ambiguous:
+                await self._record(self._estimate(spec, prepared, provider_request, worst))
+            raise
+        except Exception:
+            await self._record(self._estimate(spec, prepared, provider_request, worst))
+            raise
+        except asyncio.CancelledError:
+            await self._record_while_cancelled(self._estimate(spec, prepared, provider_request, worst))
+            raise
         attempts.append((spec.name, "ok"))
         return await self._settle_and_record(spec, prepared, response, reservation, attempts)
+
+    def _estimate(
+        self, spec: ModelSpec, prepared: _Prepared, request: ProviderRequest, worst: Decimal
+    ) -> LedgerEntry:
+        """A ledger row at the reserved worst case, for an attempt whose billing is unknown."""
+        logger.warning(
+            "gateway.billing_unknown",
+            request_id=prepared.request.request_id,
+            model=spec.name,
+            recorded_usd=str(worst),
+        )
+        return LedgerEntry(
+            request_id=prepared.request.request_id,
+            provider=spec.provider,
+            model=spec.name,
+            tier=prepared.request.tier,
+            usage=Usage(input_tokens=input_token_bound(request), output_tokens=request.max_output_tokens),
+            cost_usd=worst,
+            occurred_at=self._clock.now(),
+            estimated=True,
+        )
+
+    async def _record_while_cancelled(self, entry: LedgerEntry) -> None:
+        """Write ``entry`` even though the calling task is being cancelled.
+
+        The write runs as its own task, so a second cancellation of the caller does not
+        abandon it; a failure is logged by the task's callback, because the caller is
+        already leaving with ``CancelledError``.
+        """
+        task = asyncio.ensure_future(self._record(entry))
+        self._background.add(task)
+        task.add_done_callback(self._estimate_written)
+        await asyncio.wait({task})
+
+    def _estimate_written(self, task: asyncio.Task[None]) -> None:
+        self._background.discard(task)
+        if not task.cancelled() and task.exception() is not None:
+            logger.critical("gateway.estimate_write_failed", error=repr(task.exception()))
 
     async def _call_provider(
         self,

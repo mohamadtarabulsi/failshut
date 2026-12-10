@@ -20,7 +20,7 @@ from failclosed.llm.types import Message, ProviderRequest
 
 REQUEST = ProviderRequest(
     request_id="req-00000001",
-    model="claude-opus-5-5",
+    model="test-model",
     system=({"type": "text", "text": "Be brief.", "cache_control": {"type": "ephemeral"}},),
     messages=(Message(role="user", content="Hello"),),
     max_output_tokens=64,
@@ -50,7 +50,7 @@ def message(stop_reason: str = "end_turn", text: str = "Hi.") -> dict[str, objec
         "id": "msg_test",
         "type": "message",
         "role": "assistant",
-        "model": "claude-opus-5-5",
+        "model": "test-model",
         "content": [{"type": "text", "text": text}],
         "stop_reason": stop_reason,
         "stop_sequence": None,

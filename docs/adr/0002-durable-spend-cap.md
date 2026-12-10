@@ -20,8 +20,12 @@ memory loses the count on restart and cannot see other workers. Checking a cap o
   reservation is settled to the actual cost. A failure the provider certainly did not
   bill is released. **A timeout keeps its reservation**, because the provider may have
   billed. The counter may over-state spend, never under-state it.
-- **A global monthly cap from the durable ledger.** Every call writes one row to
-  `llm_cost_ledger` (idempotent on request id). After each write the cap is re-evaluated
+- **A global monthly cap from the durable ledger.** Every attempt that may have been
+  billed writes one row to `llm_cost_ledger`, idempotent on request id, provider and
+  model. A completed call is priced from its usage. An attempt whose billing is unknown (a
+  timeout, a cancellation while in flight, a provider that broke its contract) is written
+  at its reserved worst case and marked `estimated`, so the ledger over-counts as the
+  daily counter does, rather than missing spend. After each write the cap is re-evaluated
   from the ledger. Reaching it engages a flag.
 - **The flag lives in Redis and Postgres.** Engaging writes Redis first (the refusal
   takes effect everywhere at once), then the durable row and an append-only event.
@@ -38,10 +42,14 @@ memory loses the count on restart and cannot see other workers. Checking a cap o
 
 ## Consequences
 
-- Two Redis round trips and one Postgres write per call. That is small next to an LLM
-  call.
-- Timeouts can make the daily counter over-count until the next UTC day. That direction
-  is deliberate.
+- Per call: three or four Redis round trips (the flag twice, the reservation and its
+  settlement), one ledger insert and one month-to-date `SUM` over the ledger's
+  time index. Admission uses only Redis; the Postgres work happens after the provider
+  answers. It is small next to an LLM call, but it is not free, and a busy deployment
+  would cache the month total or keep a running sum.
+- Timeouts make both totals over-count: the daily counter until the next UTC day, and
+  the month by the worst case of each attempt with unknown billing. That direction is
+  deliberate.
 - The request that crosses the cap is served (it was admitted while under the cap); the
   next is refused everywhere. `make demo` shows this.
 - Resuming after a cap is a human decision, recorded with who and why.
@@ -49,7 +57,9 @@ memory loses the count on restart and cannot see other workers. Checking a cap o
 ## Alternatives considered
 
 - **Cap only in Redis.** Fast, but a flush or failover resets the month.
-- **Cap only in Postgres.** Correct, but puts a row lock or aggregate on every call's hot
-  path.
+- **Cap only in Postgres.** Correct, but admission itself would need a row lock or a
+  serialised check-and-reserve before every call, so concurrent callers queue on the
+  database. Here admission is one atomic Redis script and Postgres is written after the
+  call.
 - **Provider-side budget alerts.** Useful as a backstop, but they arrive late and do not
   stop calls.

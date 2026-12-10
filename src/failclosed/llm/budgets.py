@@ -24,6 +24,7 @@ from failclosed.llm.ledger import CostLedger, month_bounds
 
 logger = structlog.get_logger(__name__)
 
+# Alert points as a percentage of a tier's monthly budget (illustrative, not production).
 ALERT_THRESHOLDS_PCT: tuple[int, ...] = (50, 75, 90, 100)
 
 

@@ -39,14 +39,18 @@ services:
       timeout: 3s
       retries: 30
 
-  # One-shot: migrate, seed the two demo tenants, make the token issuer's keypair.
+  # One-shot: migrate, seed the two demo tenants, make the token issuer's keypair. The
+  # private key stays in issuer-key; only the public key is copied to issuer-pub, which
+  # is the one volume the MCP server mounts.
   setup:
     <<: *app
     command:
       - sh
       - -c
-      - failclosed-migrate --dir /app/migrations && python -m demo.seed && python -m demo.keys init /keys
-    volumes: ["keys:/keys"]
+      - >-
+        failclosed-migrate --dir /app/migrations && python -m demo.seed
+        && python -m demo.keys init /keys && cp /keys/issuer.pub.pem /pub/issuer.pub.pem
+    volumes: ["issuer-key:/keys", "issuer-pub:/pub"]
     depends_on:
       postgres: { condition: service_healthy }
 
@@ -68,9 +72,9 @@ services:
     environment:
       <<: *app-env
       FAILCLOSED_MCP_HOST: 0.0.0.0
-      FAILCLOSED_MCP_PUBLIC_KEY_FILE: /keys/issuer.pub.pem
+      FAILCLOSED_MCP_PUBLIC_KEY_FILE: /pub/issuer.pub.pem
       FAILCLOSED_MCP_ALLOWED_HOSTS: "127.0.0.1:*,localhost:*,mcp-server:*"
-    volumes: ["keys:/keys:ro"]
+    volumes: ["issuer-pub:/pub:ro"]
     ports: ["127.0.0.1:8765:8765"]
     depends_on:
       setup: { condition: service_completed_successfully }
@@ -87,4 +91,5 @@ services:
 
 volumes:
   pgdata:
-  keys:
+  issuer-key:
+  issuer-pub:

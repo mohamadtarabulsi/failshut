@@ -1,5 +1,6 @@
 """The whole pipeline: PII -> cache guard -> breaker -> daily cap -> spend flag -> provider -> ledger."""
 
+import asyncio
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from decimal import Decimal
@@ -75,12 +76,69 @@ async def test_provider_outage_falls_back_and_the_breaker_stops_calling_it(infra
     )
 
 
-async def test_timeout_falls_back_but_keeps_the_reservation(infra: Fixtures) -> None:
+LEDGER_ROWS = "SELECT model, cost_usd, estimated FROM llm_cost_ledger WHERE request_id = $1 ORDER BY model"
+MICRO = Decimal("0.000001")
+
+
+async def test_timeout_falls_back_keeps_the_reservation_and_ledgers_the_worst_case(
+    infra: Fixtures, db_conn: asyncpg.Connection
+) -> None:
     stack = build_stack(*infra)
     stack.primary.script("model-a", FakeHang())
     response = await stack.gateway.complete(ask())
     assert response.attempts == (("model-a", "ProviderTimeoutError"), ("model-b", "ok"))
-    assert await stack.daily_cap.spent_usd("primary") > 0, "a timed-out call may have billed"
+    held = await stack.daily_cap.spent_usd("primary")
+    assert held > 0, "a timed-out call may have billed"
+    rows = await db_conn.fetch(LEDGER_ROWS, response.request_id)
+    assert [(r["model"], r["estimated"]) for r in rows] == [("model-a", True), ("model-b", False)]
+    assert held - MICRO < rows[0]["cost_usd"] <= held, "the ledger holds the same worst case as the counter"
+    assert rows[1]["cost_usd"] == response.cost_usd
+
+
+async def test_a_timeout_alone_counts_toward_the_monthly_cap(infra: Fixtures) -> None:
+    stack = build_stack(*infra, monthly_cap="0.001")
+    stack.primary.script("model-a", FakeHang())
+    with pytest.raises(NoModelAvailableError):
+        await stack.gateway.complete(ask(tier="solo"))
+    with pytest.raises(SpendCapEngagedError):
+        await stack.gateway.complete(ask(tier="solo"))
+    assert len(stack.primary.calls) == 1, "the unpriced timeout stopped further spend"
+
+
+async def test_a_call_cancelled_in_flight_is_ledgered_at_its_worst_case(
+    infra: Fixtures, db_conn: asyncpg.Connection
+) -> None:
+    stack = build_stack(*infra, provider_timeout_s=5)
+    stack.primary.script("model-a", FakeHang())
+    request = ask()
+    with pytest.raises(TimeoutError):
+        async with asyncio.timeout(0.05):
+            await stack.gateway.complete(request)
+    rows = await db_conn.fetch(LEDGER_ROWS, request.request_id)
+    assert [(r["model"], r["estimated"]) for r in rows] == [("model-a", True)]
+    assert await stack.daily_cap.spent_usd("primary") >= rows[0]["cost_usd"] > 0
+
+
+async def test_a_provider_that_breaks_its_contract_is_ledgered_at_its_worst_case(
+    infra: Fixtures, db_conn: asyncpg.Connection
+) -> None:
+    stack = build_stack(*infra)
+    stack.primary.script("model-a", FakeFailure(RuntimeError("malformed body")))  # type: ignore[arg-type]
+    request = ask()
+    with pytest.raises(RuntimeError):
+        await stack.gateway.complete(request)
+    rows = await db_conn.fetch(LEDGER_ROWS, request.request_id)
+    assert [(r["model"], r["estimated"]) for r in rows] == [("model-a", True)]
+
+
+async def test_a_failure_the_provider_did_not_bill_writes_no_ledger_row(
+    infra: Fixtures, db_conn: asyncpg.Connection
+) -> None:
+    stack = build_stack(*infra)
+    stack.primary.script("model-a", FakeFailure(ProviderUnavailableError("503")))
+    response = await stack.gateway.complete(ask())
+    rows = await db_conn.fetch(LEDGER_ROWS, response.request_id)
+    assert [(r["model"], r["estimated"]) for r in rows] == [("model-b", False)]
 
 
 async def test_validation_error_is_not_retried_and_does_not_trip_the_breaker(infra: Fixtures) -> None:

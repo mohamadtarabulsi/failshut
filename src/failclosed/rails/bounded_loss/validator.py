@@ -37,6 +37,7 @@ from failclosed.rails.bounded_loss.types import (
     Verdict,
 )
 
+# Order-shape limits (illustrative, not production).
 MAX_LEGS = 4
 MAX_QUANTITY = 10_000
 LABELS: frozenset[str] = frozenset(s.value for s in Structure)

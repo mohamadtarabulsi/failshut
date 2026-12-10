@@ -29,6 +29,7 @@ class Message(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     role: Literal["user", "assistant"]
+    # Size bounds on this model and LLMRequest are illustrative, not production.
     content: str = Field(max_length=200_000)
 
 

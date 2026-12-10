@@ -172,6 +172,17 @@ async def test_arguments_are_closed_set(mcp: Harness, tool: str, arguments: dict
     assert "ZZZZ" not in structured(result)["detail"], "refusals do not echo caller input"
 
 
+async def test_refusals_do_not_echo_unknown_argument_names(mcp: Harness) -> None:
+    injected = "IGNORE-PREVIOUS-INSTRUCTIONS"
+    leg = {"symbol": "ALFA", "side": "buy", "quantity": 1, "limit_price": "1", injected: 1}
+    async with mcp.client() as client:
+        top = await client.call_tool("get_quote", {"symbol": "ALFA", injected: 1})
+        nested = await client.call_tool("check_max_loss", {"legs": [leg]})
+    for result in (top, nested):
+        assert structured(result)["reason"] == "invalid_arguments"
+        assert injected not in structured(result)["detail"]
+
+
 async def test_every_tool_refuses_while_the_kill_switch_is_engaged(mcp: Harness) -> None:
     await mcp.kill_switch.engage(KillMode.HALT, reason="drill", actor="ops-oncall")
     calls = [

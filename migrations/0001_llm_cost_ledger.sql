@@ -1,6 +1,9 @@
--- Durable LLM spend: one row per call, idempotent on request_id.
+-- Durable LLM spend: one row per billable attempt, idempotent on (request, provider, model).
+-- An attempt whose billing is unknown (a timeout, a cancelled or broken call) is written
+-- at its reserved worst case with estimated = true: the ledger over-counts rather than
+-- miss spend.
 CREATE TABLE IF NOT EXISTS llm_cost_ledger (
-    request_id         text PRIMARY KEY,
+    request_id         text NOT NULL,
     provider           text NOT NULL,
     model              text NOT NULL,
     tier               text NOT NULL,
@@ -9,8 +12,10 @@ CREATE TABLE IF NOT EXISTS llm_cost_ledger (
     cache_read_tokens  integer NOT NULL DEFAULT 0 CHECK (cache_read_tokens >= 0),
     cache_write_tokens integer NOT NULL DEFAULT 0 CHECK (cache_write_tokens >= 0),
     cost_usd           numeric NOT NULL CHECK (cost_usd >= 0),  -- unconstrained numeric: exact
+    estimated          boolean NOT NULL DEFAULT false,
     occurred_at        timestamptz NOT NULL,
-    recorded_at        timestamptz NOT NULL DEFAULT now()
+    recorded_at        timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (request_id, provider, model)
 );
 CREATE INDEX IF NOT EXISTS llm_cost_ledger_occurred_at_idx ON llm_cost_ledger (occurred_at);
 CREATE INDEX IF NOT EXISTS llm_cost_ledger_tier_occurred_at_idx ON llm_cost_ledger (tier, occurred_at);
