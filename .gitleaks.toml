@@ -1,0 +1,14 @@
+# gitleaks: the default rules, minus generated or third-party files that are never
+# committed (a local virtualenv ships test keys of its own; caches copy test inputs).
+title = "failclosed"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "generated and third-party directories (all git-ignored)"
+paths = [
+    '''(^|/)\.venv/''',
+    '''(^|/)__pycache__/''',
+    '''(^|/)\.(pytest|mypy|ruff)_cache/''',
+]

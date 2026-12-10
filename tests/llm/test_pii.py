@@ -30,6 +30,8 @@ AWS_SHAPED = "AKIA" + "TESTONLY" + "0" * 8
         ("api_key=" + "q" * 6 + "Zr9", "api_key=[redacted:api_key]", "api_key"),
         ('{"token": "' + "t" * 5 + '42"}', '{"token": "[redacted:api_key]"}', "api_key"),
     ],
+    # Explicit ids: the default ids would copy the key-shaped samples into pytest's cache.
+    ids=["ssn", "phone-us", "phone-intl", "email", "card", "ipv4", "aws-key", "api-key", "api-key-json"],
 )
 def test_each_pattern_gets_a_typed_placeholder(text: str, expected: str, kind: str) -> None:
     out, report = scrub_text(text)
