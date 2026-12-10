@@ -112,11 +112,14 @@ required: there is no default, so a process that was not told where its stores a
 at start-up instead of reaching a local database by accident. `failclosed-migrate`
 prints the database and schema it applied the migrations to. Naming a schema in
 `search_path` (create it first) keeps the tables out of yours; the suite passes with every
-table in one. The printed SQL records each version in `failclosed_schema_migrations` as
-`failclosed-migrate` does, so running the command after the file was applied applies
-nothing twice. Apply the file as the login role in `FAILCLOSED_DATABASE_URL`, with the same
-`search_path`: the tables belong to whoever runs it, and nothing in it grants another role
-access to them. A DBA applying it for that role runs, for example,
+table in one. Only asyncpg, which failclosed uses, reads `?search_path=` in a URL; psql
+and psycopg refuse it. `?options=-csearch_path%3Dfailclosed` names the schema in a form
+all three accept, for a URL your own tools share. The printed SQL records each version
+in `failclosed_schema_migrations` as `failclosed-migrate` does, so running the command
+after the file was applied applies nothing twice. Apply the file as the login role in
+`FAILCLOSED_DATABASE_URL`, with the same `search_path`: the tables belong to whoever runs
+it, and nothing in it grants another role access to them. A DBA applying it for that role
+runs, for example,
 `psql -v ON_ERROR_STOP=1 -c 'SET ROLE app' -c 'SET search_path = failclosed' -f failclosed.sql`.
 
 The tenant-data migration creates the app role named by `FAILCLOSED_DB_APP_ROLE`
@@ -136,7 +139,9 @@ when a step is missing, the migration stops and its hint names the statement:
 ```sql
 CREATE ROLE failclosed_app NOLOGIN NOBYPASSRLS;
 GRANT failclosed_app TO app;                  -- the login role in FAILCLOSED_DATABASE_URL
-GRANT USAGE ON SCHEMA failclosed TO failclosed_app;   -- when app does not own the schema
+-- Unless app owns the schema (CREATE SCHEMA failclosed AUTHORIZATION app), also:
+GRANT USAGE, CREATE ON SCHEMA failclosed TO app;
+GRANT USAGE ON SCHEMA failclosed TO failclosed_app;
 ```
 
 From Postgres 16 on, a membership granted `WITH SET FALSE` does not let the login role
@@ -198,9 +203,24 @@ finally:
   `spend_cap_engaged`, `spend_flag_unavailable`, `ledger_unavailable`,
   `daily_cap_unavailable`, `duplicate_request`, `no_model_available` and a few more.
   Nothing was sent to a provider unless the response says so.
+- **Two caps limit spend; the tier budget only alerts.** Before a provider is called, the
+  call's worst case is reserved under `FAILCLOSED_DAILY_CAP_USD_PER_PROVIDER` (per
+  provider, per UTC day) and `FAILCLOSED_GLOBAL_MONTHLY_CAP_USD` (all spend, per UTC
+  month). A model that does not fit is skipped for the next one in its tier; when none
+  fits the call is refused (`no_model_available`, with `daily_cap_exceeded` or
+  `monthly_cap_exceeded` in the trail), and when settled spend leaves no model room under
+  the monthly cap the spend flag engages (`spend_cap_engaged`) until an operator clears
+  it. `FAILCLOSED_TIER_MONTHLY_BUDGET_USD` refuses nothing: once per tier and UTC month,
+  at 50, 75, 90 and 100 percent of it (illustrative thresholds,
+  `failclosed.llm.budgets.ALERT_THRESHOLDS_PCT`), it logs a `budget.threshold_crossed`
+  warning and writes an `llm_budget_alerts` row. The values in `.env.example` are
+  illustrative.
 - **A request id is billed once.** `LLMRequest.request_id` defaults to a fresh UUID. Pass
   your own idempotency key to make retries safe: a second request with the same id is
   refused (`DuplicateRequestError`) unless every earlier attempt was certainly not billed.
+  A key is 8 to 128 characters of letters, digits, `.`, `_`, `:` and `-`
+  (`invoice-2026-0001`, not `invoice/2026/0001`); any other fails pydantic validation when
+  the `LLMRequest` is built.
 - **Messages are bounded.** `Message.content` holds at most 200,000 characters (an
   illustrative bound); a longer message fails pydantic validation when you build the
   `Message`, before the gateway sees it. The text sent on may be longer than the bound
@@ -275,15 +295,31 @@ service = await create_mcp_app(Settings.from_env(), market=MyMarket(), tools=[*T
   `FAILCLOSED_MCP_ALLOWED_HOSTS` (DNS-rebinding protection; `localhost` and `127.0.0.1`
   with an explicit port by default) and answers 421 to any other. List a host as clients
   send it: `mcp.example.com` (or `localhost`) on the scheme's default port,
-  `mcp.example.com:*` for any explicit port. A request that carries an `Origin` header,
-  as a browser's does, is refused with 403 whatever its host, and no setting allows one:
-  connect from a server-side MCP client.
+  `mcp.example.com:*` for any explicit port. Names match exactly as written: list them in
+  lower case without a trailing dot, as HTTP clients send them. A request that carries an
+  `Origin` header, as a browser's does, is refused with 403 whatever its host, and no
+  setting allows one: connect from a server-side MCP client.
 - **Your tools** are `ToolSpec`s: a name, a scope, a pydantic model with
   `extra="forbid"` for the arguments, and an async handler. Each runs only for tokens
   with its scope, inside the caller's tenant (`current_tenant()`), with the timeout, the
   kill switch and the audit row around it. A handler returns a `ToolOutput` whose payload
   holds JSON values; a finite `Decimal` is sent as plain decimal text, and any other type
   (a datetime, a NaN) fails the call as `internal_error`, so convert it first.
+- **Your tools' own tables are not isolated for you.** `current_tenant()` is the verified
+  tenant, but a handler's own queries read whatever its connection may read. Filter each
+  one by `current_tenant()`, or read under row-level security as the built-in tools do:
+  give the table a policy like the one migration `0005_tenant_rls.sql` puts on
+  `tenant_accounts` (`USING (tenant_id = current_setting('app.tenant_id', true))`),
+  `ENABLE` and `FORCE ROW LEVEL SECURITY` on it, grant the app role `SELECT` on it and
+  `USAGE` on its schema, and read in one transaction, from any driver:
+
+  ```sql
+  SET LOCAL ROLE failclosed_app;                      -- FAILCLOSED_DB_APP_ROLE
+  SELECT set_config('app.tenant_id', $1, true);       -- $1: current_tenant()
+  SELECT row_security_active('customer_accounts');    -- refuse the call unless true
+  SELECT balance FROM customer_accounts WHERE account_id = $2;
+  ```
+
 - **Tenant data** for the built-in tools is read from `tenant_accounts` and
   `tenant_positions` under row-level security, as the app role (`FAILCLOSED_DB_APP_ROLE`);
   pass `tenants=` to read it from elsewhere.
@@ -310,7 +346,8 @@ service = await create_mcp_app(Settings.from_env(), market=MyMarket(), tools=[*T
   `PitConflictError` (record a restatement at a later knowledge time instead). Both times
   must be timezone-aware (a naive one raises `PitAsofError`: stored as UTC, a local
   wall-clock time would become visible hours early or late), and the value finite (NaN
-  and the infinities raise `ValueError`). Nothing is written when either is refused.
+  and the infinities raise `ValueError`). Nothing is written when either is refused, and
+  `pit_observations` refuses a non-finite value from any other writer too.
 
 ### Logs
 
@@ -357,6 +394,10 @@ of shell history), and record every attempt, refused ones included.
 | `failclosed-spend-cap status` | Prints the flag, month-to-date spend, spend in flight (attempts still reserved at their worst case) and the cap. Exit 0 CLEAR, 3 ENGAGED, 1 when unreadable, and 4 when Redis reads CLEAR but the durable record reads ENGAGED: the gateway still refuses, at the ledger write after its first checks, until `engage` sets Redis too or `clear` resumes. |
 | `failclosed-spend-cap engage --reason R --actor A` | The gateway refuses every call. |
 | `failclosed-spend-cap clear --reason R --actor A` | Resumes spending, given the phrase in `FAILCLOSED_SPEND_CAP_CONFIRMATION`. Refused while month-to-date spend is at or above the cap: raise `FAILCLOSED_GLOBAL_MONTHLY_CAP_USD` or wait for the UTC month to roll over. |
+
+Either command exits 2, having read and changed nothing, when its settings are refused
+(a missing URL, an unknown `FAILCLOSED_*` name), so a monitor that runs `status` should
+alert on every exit other than 0, not only on 3.
 
 Both act on scope `global`, the one the services read; another scope also needs
 `--custom-scope`, so a typo cannot engage a switch that nothing reads. Each command prints

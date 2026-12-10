@@ -103,6 +103,19 @@ def pytest_sessionstart(session: pytest.Session) -> None:
         )
 
 
+@pytest.fixture(autouse=True)
+def no_outside_settings(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Hide the ``FAILCLOSED_*`` settings of the shell the suite was started from.
+
+    A developer who sourced ``.env`` before ``make test`` would otherwise hand every test
+    their key prefix, app role and limits. Only ``FAILCLOSED_TEST_*`` (where the suite
+    connects) is kept; a test sets any other setting it needs itself.
+    """
+    for name in list(os.environ):
+        if name.startswith("FAILCLOSED_") and not name.startswith("FAILCLOSED_TEST_"):
+            monkeypatch.delenv(name)
+
+
 @pytest.fixture
 async def db_conn() -> AsyncIterator[asyncpg.Connection]:
     """One connection inside a transaction that is always rolled back."""

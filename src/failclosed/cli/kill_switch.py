@@ -98,7 +98,11 @@ def _parser() -> argparse.ArgumentParser:
         help=f"allow a scope other than {SERVED_SCOPE!r}, for a server you built to read it",
     )
     sub = parser.add_subparsers(dest="action", required=True)
-    sub.add_parser("status", help="print the effective and durable mode (exit 3 unless CLEAR)")
+    sub.add_parser(
+        "status",
+        help="print the effective and durable mode "
+        "(exit 3 if PAUSE or HALT or Redis is unreadable, 1 if Postgres is unreadable)",
+    )
     engage = sub.add_parser("engage", help="PAUSE or HALT every tool")
     engage.add_argument(
         "--mode",

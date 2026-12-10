@@ -174,6 +174,45 @@ MIGRATIONS_TABLE_DDL = f"""CREATE TABLE IF NOT EXISTS {MIGRATIONS_TABLE} (
 """Creates the table that records applied versions (``failclosed-migrate --print-sql`` prints it)."""
 _MIGRATION_LOCK_KEY = 0x6661696C  # arbitrary constant for pg_advisory_xact_lock
 
+# Every migration creates its tables in the first schema on the search_path, which needs
+# USAGE and CREATE there even when the tables exist. Without them Postgres says only
+# "permission denied for schema", so this names the role and the statement a DBA runs.
+# A schema the role may not use is not its current_schema(), so the search_path is read
+# for the first schema that exists.
+_SCHEMA_CHECK = """
+DO $check$
+DECLARE
+    target text := current_schema();
+    entry text;
+BEGIN
+    IF target IS NULL THEN
+        FOREACH entry IN ARRAY string_to_array(current_setting('search_path'), ',') LOOP
+            BEGIN
+                target := (parse_ident(btrim(entry)))[1];
+            EXCEPTION WHEN invalid_parameter_value THEN
+                target := NULL;
+            END;
+            IF target = '$user' THEN
+                target := current_user;
+            END IF;
+            EXIT WHEN EXISTS (SELECT FROM pg_namespace WHERE nspname = target);
+            target := NULL;
+        END LOOP;
+    END IF;
+    IF target IS NULL THEN
+        RAISE EXCEPTION 'no schema on the search_path (%) exists', current_setting('search_path')
+            USING ERRCODE = 'invalid_schema_name',
+                  HINT = 'Create the schema that FAILCLOSED_DATABASE_URL names, then migrate again.';
+    END IF;
+    IF NOT (has_schema_privilege(target, 'USAGE') AND has_schema_privilege(target, 'CREATE')) THEN
+        RAISE EXCEPTION 'role % may not create tables in schema %', current_user, target
+            USING ERRCODE = 'insufficient_privilege',
+                  HINT = format('A DBA runs: GRANT USAGE, CREATE ON SCHEMA %I TO %I; then migrate again.',
+                                target, current_user);
+    END IF;
+END
+$check$"""
+
 
 class MigrationsNotFoundError(FileNotFoundError):
     """The migrations directory is missing or holds no ``*.sql`` files."""
@@ -220,7 +259,9 @@ async def apply_migrations(
     Files run in name order, each in its own transaction, under an advisory lock so
     two processes starting together do not race; the bookkeeping table is created under
     the same lock. Applied versions are recorded in ``failclosed_schema_migrations``. A
-    failing migration's error carries a note naming its version.
+    failing migration's error carries a note naming its version. First, the schema the
+    tables go to (the first on the search_path) must exist and the role must hold USAGE
+    and CREATE on it; otherwise the error's hint names the ``GRANT`` a DBA runs.
 
     Args:
         conn: A connection with DDL rights.
@@ -231,8 +272,13 @@ async def apply_migrations(
 
     Returns:
         The versions applied by this call.
+
+    Raises:
+        asyncpg.InvalidSchemaNameError: No schema on the search_path exists.
+        asyncpg.InsufficientPrivilegeError: The role may not create tables in that schema.
     """
     migrations = load_migrations(directory)
+    await conn.execute(_SCHEMA_CHECK, timeout=timeout_s)
     await conn.execute("SELECT set_config('failclosed.app_role', $1, false)", app_role, timeout=timeout_s)
     async with conn.transaction():
         # Two first runs at once would otherwise both try to create the table, and one fails.

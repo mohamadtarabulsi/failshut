@@ -185,7 +185,8 @@ async def test_a_membership_without_the_set_option_gets_a_hint_that_fixes_it(
         finally:
             await admin.close(timeout=CONNECT_TIMEOUT_S)
         code, out, err = await _migrate(monkeypatch, capsys, login.url(f"?search_path={SCHEMA}"))
-    assert (code, "applied 2 migration(s): 0005_tenant_rls, 0006_pit_observations" in out) == (0, True), err
+    assert code == 0, err
+    assert "applied 3 migration(s): 0005_tenant_rls, 0006_pit_observations, 0007_" in out
 
 
 async def test_a_role_that_may_not_create_the_app_role_is_told_what_a_dba_must_run(
@@ -235,6 +236,49 @@ async def test_a_schema_the_app_role_cannot_reach_stops_the_migration_with_a_hin
                 assert await conn.fetchval("SELECT count(*) FROM tenant_accounts") == 0, "the app role reads"
         finally:
             await conn.close(timeout=CONNECT_TIMEOUT_S)
+
+
+async def test_a_schema_the_login_role_may_not_create_in_is_named_with_the_grant_that_fixes_it(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A DBA made the schema and granted the login role nothing on it, or only USAGE."""
+    async with _login(createrole=False, member=True) as login:
+        admin = await asyncpg.connect(_admin_url(login.database), timeout=CONNECT_TIMEOUT_S)
+        try:
+            await admin.execute("CREATE SCHEMA dba_owned")
+            await admin.execute(f"GRANT USAGE ON SCHEMA dba_owned TO {APP_ROLE}")
+            for granted in ("", f'GRANT USAGE ON SCHEMA dba_owned TO "{login.role}"'):
+                if granted:
+                    await admin.execute(granted)
+                code, _, err = await _migrate(monkeypatch, capsys, login.url("?search_path=dba_owned"))
+                assert code == 1
+                assert (
+                    "migration failed: InsufficientPrivilegeError: "
+                    f"role {login.role} may not create tables in schema dba_owned"
+                ) in err
+                assert _hinted(err) == f"GRANT USAGE, CREATE ON SCHEMA dba_owned TO {login.role}"
+            await admin.execute(_hinted(err))  # the DBA runs what the hint says, literally
+            code, out, err = await _migrate(monkeypatch, capsys, login.url("?search_path=dba_owned"))
+            assert code == 0, err
+            assert f"applied {len(load_migrations(MIGRATIONS))} migration(s)" in out
+        finally:
+            await admin.close(timeout=CONNECT_TIMEOUT_S)
+
+
+async def test_a_search_path_that_names_no_existing_schema_is_refused_before_anything_is_created(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    async with _login(createrole=False, member=True) as login:
+        code, _, err = await _migrate(monkeypatch, capsys, login.url("?search_path=not_created_yet"))
+        assert code == 1
+        assert "InvalidSchemaNameError: no schema on the search_path (not_created_yet) exists" in err
+        assert "hint: Create the schema that FAILCLOSED_DATABASE_URL names, then migrate again." in err
+        conn = await asyncpg.connect(login.url(), timeout=CONNECT_TIMEOUT_S)
+        try:
+            made = await conn.fetchval("SELECT count(*) FROM pg_tables WHERE tableowner = $1", login.role)
+        finally:
+            await conn.close(timeout=CONNECT_TIMEOUT_S)
+        assert made == 0
 
 
 async def test_deployments_that_share_a_cluster_cannot_read_each_others_tenants(

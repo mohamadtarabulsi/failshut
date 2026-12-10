@@ -24,6 +24,16 @@ def test_a_custom_scope_needs_saying_so() -> None:
     assert args.scope == "desk-2"
 
 
+def test_the_status_help_names_the_exit_when_postgres_cannot_be_read(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """An unreadable durable row exits 1, not 3: a monitor told only "3 unless CLEAR" misses it."""
+    with pytest.raises(SystemExit):
+        parse_args(["--help"])
+    listed = " ".join(capsys.readouterr().out.split())
+    assert "exit 3 if PAUSE or HALT or Redis is unreadable, 1 if Postgres is unreadable" in listed
+
+
 COMMANDS = [("kill_switch", ["status"]), ("spend_cap", ["status"]), ("migrate", [])]
 BAD = [
     ("FAILCLOSED_MAX_LOS_LIMIT_USD", "1"),

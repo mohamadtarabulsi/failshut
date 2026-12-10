@@ -139,6 +139,22 @@ async def test_a_value_that_is_not_finite_is_refused_before_anything_is_written(
     assert await db_conn.fetchval("SELECT count(*) FROM pit_observations WHERE series_id = 'demo.nan'") == 0
 
 
+@pytest.mark.parametrize("value", ["NaN", "Infinity", "-Infinity"])
+async def test_the_table_refuses_a_value_that_is_not_finite_from_any_writer(
+    db_conn: asyncpg.Connection, value: str
+) -> None:
+    # A bulk load that bypasses PitStore.record must not hand a decision a NaN either.
+    with pytest.raises(asyncpg.CheckViolationError, match="pit_observations_value_finite"):
+        async with db_conn.transaction():  # a savepoint inside the test's transaction
+            await db_conn.execute(
+                "INSERT INTO pit_observations (series_id, event_time, knowledge_time, value)"
+                " VALUES ('demo.bulk', $1, $1, $2::numeric)",
+                T0,
+                value,
+            )
+    assert await PitStore(SingleConnectionSource(db_conn), timeout_s=5).latest("demo.bulk", asof=T0) is None
+
+
 def test_lookahead_check_flags_features_known_too_late() -> None:
     rows = [
         FeatureRow(T0, {"momentum": T0 - DAY, "earnings": T0 - DAY}),
