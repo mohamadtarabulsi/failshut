@@ -35,7 +35,7 @@ jobs:
       - run: ruff check src tests tools demo
       - run: ruff format --check src tests tools demo
       - run: mypy
-      - run: python tools/check_pit_knowledge_time.py
+      - run: failclosed-pit-check
 
   test:
     name: pytest on Postgres 16 and Redis 7, then the demo
@@ -99,7 +99,7 @@ jobs:
           python-version: ${{ env.PYTHON_VERSION }}
           cache: pip
       - run: pip install -e '.[dev,anthropic]'
-      - run: python tools/check_diff_mutation.py --base "origin/${{ github.base_ref }}"
+      - run: failclosed-mutation-gate --base "origin/${{ github.base_ref }}"
 
   mutation-gate-self-test:
     name: the gate goes red on an unpinned guard

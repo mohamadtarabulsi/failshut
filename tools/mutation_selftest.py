@@ -59,7 +59,8 @@ def main() -> int:
             return 2
         gate = [
             sys.executable,
-            str(REPO / "tools" / "check_diff_mutation.py"),
+            "-m",
+            "failclosed.tools.mutation_gate",
             "--repo",
             str(clone),
             "--base",

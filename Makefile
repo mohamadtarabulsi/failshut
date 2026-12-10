@@ -35,10 +35,10 @@ typecheck: ## mypy --strict
 	$(PYTHON) -m mypy
 
 pit-check: ## Every read of a point-in-time table bounds both time axes
-	$(PYTHON) tools/check_pit_knowledge_time.py
+	$(PYTHON) -m failclosed.tools.pit_scan
 
 mutation: ## Mutation gate on lines changed since BASE (default origin/main)
-	$(PYTHON) tools/check_diff_mutation.py --base $(BASE)
+	$(PYTHON) -m failclosed.tools.mutation_gate --base $(BASE)
 
 mutation-selftest: ## Show the gate going red on an unpinned guard
 	$(PYTHON) tools/mutation_selftest.py

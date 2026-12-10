@@ -7,6 +7,7 @@ import io
 import json
 import uuid
 from collections.abc import Iterator
+from pathlib import Path
 
 import asyncpg
 import pytest
@@ -118,5 +119,20 @@ def test_engage_still_stops_tools_while_postgres_is_down(
 
 @pytest.mark.usefixtures("env")
 def test_migrate_cli_is_idempotent(capsys: pytest.CaptureFixture[str]) -> None:
-    assert migrate.main(["--dir", str(MIGRATIONS)]) == 0
+    assert migrate.main([]) == 0, "the packaged migrations are the default"
     assert "applied 0 migration(s)" in capsys.readouterr().out
+    assert migrate.main(["--dir", str(MIGRATIONS)]) == 0
+
+
+def test_migrate_cli_fails_when_it_finds_no_migrations(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    assert migrate.main(["--dir", str(tmp_path / "nowhere")]) == 1
+    assert "no *.sql migrations" in capsys.readouterr().err
+
+
+def test_migrate_cli_prints_the_sql_for_other_migration_tools(capsys: pytest.CaptureFixture[str]) -> None:
+    assert migrate.main(["--print-sql"]) == 0
+    out = capsys.readouterr().out
+    assert "-- failclosed migration 0001_llm_cost_ledger" in out
+    assert "CREATE TABLE IF NOT EXISTS llm_cost_ledger" in out

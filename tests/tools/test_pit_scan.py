@@ -7,8 +7,8 @@ from pathlib import Path
 
 import pytest
 
+from failclosed.tools import pit_scan as pit
 from tests.conftest import ROOT
-from tools import check_pit_knowledge_time as pit
 
 CONFIG = '[tool.failclosed.pit]\ntables = ["pit_observations"]\npaths = ["src"]\n'
 

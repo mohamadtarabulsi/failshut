@@ -1,7 +1,7 @@
 # 0005. Tests run against real Postgres and Redis, and fail if they are missing
 
 - Status: accepted
-- Code: `tests/conftest.py`, `tests/tools/test_real_infrastructure.py`, `tests/infra/test_rls.py`, `tools/check_diff_mutation.py`
+- Code: `tests/conftest.py`, `tests/tools/test_real_infrastructure.py`, `tests/infra/test_rls.py`, `src/failclosed/tools/mutation_gate.py`
 
 ## Context
 

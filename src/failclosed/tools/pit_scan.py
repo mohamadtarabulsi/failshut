@@ -9,7 +9,7 @@ statement that really must read every version carries ``-- pit: exempt <reason>`
 This is a lexical check, not a SQL parser: it is meant to catch the common mistake
 (forgetting the knowledge-time bound), not to prove a query correct.
 
-Usage: ``python tools/check_pit_knowledge_time.py [--repo .] [PATH ...]``.
+Usage: ``failclosed-pit-check [--repo .] [PATH ...]``.
 Exit codes: 0 clean, 1 violations, 2 configuration error.
 """
 
@@ -200,7 +200,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     Returns:
         0 clean, 1 violations, 2 configuration error.
     """
-    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser = argparse.ArgumentParser(prog="failclosed-pit-check", description=__doc__.split("\n\n")[0])
     parser.add_argument("--repo", type=Path, default=Path())
     parser.add_argument("paths", nargs="*", help="override the configured paths")
     args = parser.parse_args(argv)

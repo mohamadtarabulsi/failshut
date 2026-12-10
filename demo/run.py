@@ -12,7 +12,6 @@ import logging
 import sys
 import uuid
 from collections.abc import Awaitable, Callable
-from pathlib import Path
 
 import asyncpg
 from redis.exceptions import RedisError
@@ -25,7 +24,6 @@ from failclosed.core.redis_client import make_redis
 from failclosed.core.settings import Settings
 
 _UNREACHABLE: tuple[type[Exception], ...] = (*DB_ERRORS, RedisError)
-MIGRATIONS = Path(__file__).resolve().parents[1] / "migrations"
 Scenario = tuple[str, Callable[[DemoContext], Awaitable[None]]]
 SCENARIOS: tuple[Scenario, ...] = (
     (outage.TITLE, outage.run),
@@ -49,7 +47,7 @@ async def run_all(settings: Settings) -> None:
     )
     run_prefix = f"failclosed-demo:{uuid.uuid4().hex[:8]}"
     try:
-        await apply_migrations(conn, MIGRATIONS, timeout_s=30)
+        await apply_migrations(conn, timeout_s=30)
         for number, (title, scenario) in enumerate(SCENARIOS, start=1):
             print(f"\n=== {number}. {title}")
             transaction = conn.transaction()

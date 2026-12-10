@@ -22,11 +22,12 @@ import redis.asyncio as aioredis
 from redis.exceptions import RedisError
 
 from failclosed.core.clock import ManualClock
-from failclosed.core.db import DB_ERRORS, SingleConnectionSource, apply_migrations
+from failclosed.core.db import DB_ERRORS, SingleConnectionSource, apply_migrations, packaged_migrations
 from failclosed.core.redis_client import make_redis
 
 ROOT = Path(__file__).resolve().parents[1]
-MIGRATIONS = ROOT / "migrations"
+# The migrations the installed package ships: the suite tests what a user gets.
+MIGRATIONS = packaged_migrations()
 
 DATABASE_URL = os.environ.get(
     "FAILCLOSED_TEST_DATABASE_URL", "postgresql://failclosed:failclosed@localhost:5432/failclosed_test"

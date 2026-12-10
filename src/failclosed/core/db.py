@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncIterator
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from importlib.resources import files
 from pathlib import Path
 from typing import Protocol, cast
 
@@ -149,8 +150,10 @@ async def create_pool(
     return pool
 
 
-_MIGRATIONS_TABLE = """
-CREATE TABLE IF NOT EXISTS schema_migrations (
+# Named for this package so it cannot collide with a host project's own migration table.
+MIGRATIONS_TABLE = "failclosed_schema_migrations"
+_MIGRATIONS_DDL = f"""
+CREATE TABLE IF NOT EXISTS {MIGRATIONS_TABLE} (
     version    text PRIMARY KEY,
     applied_at timestamptz NOT NULL DEFAULT now()
 )
@@ -158,45 +161,74 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 _MIGRATION_LOCK_KEY = 0x6661696C  # arbitrary constant for pg_advisory_xact_lock
 
 
-def load_migrations(directory: Path) -> list[tuple[str, str]]:
-    """Read ``*.sql`` files from ``directory`` in name order.
+class MigrationsNotFoundError(FileNotFoundError):
+    """The migrations directory is missing or holds no ``*.sql`` files."""
+
+
+def packaged_migrations() -> Path:
+    """Return the directory of SQL migrations shipped inside the package.
+
+    Returns:
+        The ``failclosed/migrations`` directory of the installed package.
+    """
+    return Path(str(files("failclosed") / "migrations"))
+
+
+def load_migrations(directory: Path | None = None) -> list[tuple[str, str]]:
+    """Read ``*.sql`` files in name order.
 
     Args:
-        directory: Folder holding ``NNNN_name.sql`` files.
+        directory: Folder holding ``NNNN_name.sql`` files; the packaged migrations by default.
 
     Returns:
         ``(version, sql)`` pairs.
+
+    Raises:
+        MigrationsNotFoundError: The folder is missing or empty. An empty migration run
+            must not look like success.
     """
-    return [(path.stem, path.read_text(encoding="utf-8")) for path in sorted(directory.glob("*.sql"))]
+    folder = packaged_migrations() if directory is None else directory
+    paths = sorted(folder.glob("*.sql")) if folder.is_dir() else []
+    if not paths:
+        raise MigrationsNotFoundError(f"no *.sql migrations in {folder}")
+    return [(path.stem, path.read_text(encoding="utf-8")) for path in paths]
 
 
-async def apply_migrations(conn: asyncpg.Connection, directory: Path, *, timeout_s: float) -> list[str]:
-    """Apply every ``*.sql`` file in ``directory`` that has not been applied yet.
+async def apply_migrations(
+    conn: asyncpg.Connection, directory: Path | None = None, *, timeout_s: float
+) -> list[str]:
+    """Apply every migration that has not been applied yet.
 
     Files run in name order, each in its own transaction, under an advisory lock so
-    two processes starting together do not race.
+    two processes starting together do not race. Applied versions are recorded in
+    ``failclosed_schema_migrations``.
 
     Args:
         conn: A connection with DDL rights.
-        directory: Folder holding ``NNNN_name.sql`` files.
+        directory: Folder holding ``NNNN_name.sql`` files; the packaged migrations by default.
         timeout_s: Timeout per statement batch.
 
     Returns:
         The versions applied by this call.
     """
-    await conn.execute(_MIGRATIONS_TABLE, timeout=timeout_s)
+    migrations = load_migrations(directory)
+    await conn.execute(_MIGRATIONS_DDL, timeout=timeout_s)
     applied: list[str] = []
-    for version, sql in load_migrations(directory):
+    for version, sql in migrations:
         async with conn.transaction():
             await conn.execute("SELECT pg_advisory_xact_lock($1)", _MIGRATION_LOCK_KEY, timeout=timeout_s)
             done = await conn.fetchval(
-                "SELECT 1 FROM schema_migrations WHERE version = $1", version, timeout=timeout_s
+                f"SELECT 1 FROM {MIGRATIONS_TABLE} WHERE version = $1",  # noqa: S608 - constant name
+                version,
+                timeout=timeout_s,
             )
             if done:
                 continue
             await conn.execute(sql, timeout=timeout_s)
             await conn.execute(
-                "INSERT INTO schema_migrations (version) VALUES ($1)", version, timeout=timeout_s
+                f"INSERT INTO {MIGRATIONS_TABLE} (version) VALUES ($1)",  # noqa: S608 - constant name
+                version,
+                timeout=timeout_s,
             )
             applied.append(version)
             logger.info("db.migration_applied", version=version)

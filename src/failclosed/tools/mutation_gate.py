@@ -23,7 +23,8 @@ Settings live in ``[tool.failclosed.mutation]`` in the repository's pyproject.to
 and ``runner_image`` (empty to run on the host; an image name to run each command in
 ``docker run``).
 
-Usage: ``python tools/check_diff_mutation.py [--repo .] [--base origin/main] [--head HEAD]``.
+Usage: ``failclosed-mutation-gate [--repo .] [--base origin/main] [--head HEAD]`` (needs the
+``gate`` extra, which adds ``coverage``).
 Exit codes: 0 every mutant killed, 1 survivor or untested guard, 2 undecidable.
 """
 
@@ -507,7 +508,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     Returns:
         0, 1 or 2 (see the module docstring).
     """
-    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser = argparse.ArgumentParser(prog="failclosed-mutation-gate", description=__doc__.split("\n\n")[0])
     parser.add_argument("--repo", type=Path, default=Path())
     parser.add_argument("--base", default=os.environ.get("MUTATION_BASE", "origin/main"))
     parser.add_argument("--head", default="HEAD")

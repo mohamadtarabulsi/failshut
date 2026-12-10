@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1.7
 # Multi-stage build: dependencies are installed in a throwaway stage and only the
-# virtualenv, migrations and demo code reach the runtime image, which runs as a
-# fixed non-root user with no shell login.
+# virtualenv (the package ships its own migrations) and the demo code reach the
+# runtime image, which runs as a fixed non-root user with no shell login.
 
 ARG PYTHON_IMAGE=python:3.12-slim-bookworm
 
@@ -32,7 +32,6 @@ RUN groupadd --system --gid 10001 app \
  && chown app:app /keys /pub
 WORKDIR /app
 COPY --from=build /opt/venv /opt/venv
-COPY migrations ./migrations
 COPY demo ./demo
 USER 10001:10001
 EXPOSE 8080 8765

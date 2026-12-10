@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from tools import check_diff_mutation as gate
+from failclosed.tools import mutation_gate as gate
 
 PYPROJECT = """
 [tool.pytest.ini_options]

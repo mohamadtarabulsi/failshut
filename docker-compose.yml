@@ -48,7 +48,7 @@ services:
       - sh
       - -c
       - >-
-        failclosed-migrate --dir /app/migrations && python -m demo.seed
+        failclosed-migrate && python -m demo.seed
         && python -m demo.keys init /keys && cp /keys/issuer.pub.pem /pub/issuer.pub.pem
     volumes: ["issuer-key:/keys", "issuer-pub:/pub"]
     depends_on:
