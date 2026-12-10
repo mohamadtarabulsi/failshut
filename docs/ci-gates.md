@@ -176,7 +176,7 @@ If the tests need services such as Postgres or Redis, add them to the job as `se
 
 ## Point-in-time scan
 
-`agentfuse-pit-check` is a lint that fails the build when code reads a point-in-time (bitemporal) table without bounding both of its time axes. It reads SQL in Python strings and in `.sql` files, needs no database, and uses only the standard library.
+`agentfuse-pit-check` is a lint that fails the build when code reads a point-in-time (bitemporal) table without bounding both of its time axes. It reads SQL in Python strings and in `.sql` files, needs no database, and uses only the standard library. It is for projects that train models or run backtests on history; it has nothing to check in an agent's own code.
 
 ### Install and run
 

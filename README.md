@@ -9,13 +9,14 @@ say whose account it is, or a test suite that skips its database tests and repor
 This repository is a small, complete system built around one rule: **when the state needed
 to make a safe decision cannot be read, the answer is no.**
 
-It has three parts:
+It has four parts. The first three make up the agent path; the fourth stands apart from it:
 
 | Part | What it does |
 |---|---|
 | **LLM gateway** (`src/agentfuse/llm`) | Routes each request through PII scrubbing, a prompt-cache guard, a per-model circuit breaker, a per-provider daily cap, a global spend cap and a durable cost ledger, with fallback across models: your own provider adapters, or any text model OpenRouter serves. |
 | **Locked-down MCP server** (`src/agentfuse/mcp`, `src/agentfuse/rails`) | Three read-only tools over synthetic market data. It verifies its own JWTs, takes the tenant from the token, validates closed-set arguments, audits every call, refuses everything while a kill switch is engaged, and refuses option orders with unbounded loss. |
-| **Verification kit** (`tests`, `tools`, `.github/workflows/ci.yml`) | Tests on real Postgres and Redis that fail rather than skip when those are missing, row-level security proven from a non-privileged login, point-in-time guards, and a mutation gate that fails a change whose guards the tests do not pin. |
+| **Verification kit** (`tests`, `tools`, `.github/workflows/ci.yml`) | Tests on real Postgres and Redis that fail rather than skip when those are missing, row-level security proven from a non-privileged login, and a mutation gate that fails a change whose guards the tests do not pin. |
+| **Point-in-time data guards** (`src/agentfuse/pit`) | For machine-learning training data and backtests, not for the agent: nothing in the gateway or the MCP server uses them. They keep a model trained, or a strategy tested, on history from seeing a value before it was known: as-of reads, a bitemporal store, a CI check for reads not bounded in time, and purged k-fold splits with an embargo. |
 
 The tests and the demo run on synthetic data and scriptable fake providers, so they need
 no API keys; to call real models, give the gateway an OpenRouter key (see [Any model
@@ -410,8 +411,10 @@ service = await create_mcp_app(Settings.from_env(), market=MyMarket(), tools=[*T
   such as `PoolSource` and `redis` comes from `make_redis`: it reads the same Redis key
   (`AGENTFUSE_REDIS_KEY_PREFIX`) and confirmation phrase as the CLI and the MCP server,
   so one `engage` from the CLI stops your services and the MCP server alike.
-- `agentfuse.pit`: an as-of contract, a bitemporal store, a lookahead check and purged
-  k-fold splits with an embargo, for anything that learns from history.
+- `agentfuse.pit` is for machine-learning training data and backtests, not for the agent
+  path: nothing in the gateway or the MCP server uses it. It holds an as-of contract, a
+  bitemporal store, a lookahead check and purged k-fold splits with an embargo, so that a
+  model trained, or a strategy tested, on history never sees a value before it was known.
   `PitStore.record` returns `False` for a version it already holds, so a load can be
   rerun; a different value for the same event and knowledge times raises
   `PitConflictError` (record a restatement at a later knowledge time instead). Both times
@@ -671,7 +674,7 @@ src/agentfuse/
   llm/         gateway, breaker, daily cap, spend cap, ledger, PII scrub, cache guard, providers
   mcp/         HTTP guard, JWT verification, tenancy, closed-set params, tools, audit, server
   rails/       kill switch, bounded-loss check (OSI parser, payoff-based max loss)
-  pit/         asof contract, bitemporal store, lookahead check, purged k-fold with embargo
+  pit/         for ML data and backtests: as-of reads, bitemporal store, lookahead check, purged k-fold
   cli/         agentfuse-migrate, agentfuse-kill-switch, agentfuse-spend-cap
   tools/       agentfuse-mutation-gate, agentfuse-pit-check
   migrations/  ledger, breaker transitions, kill switch, tool audit, tenants + RLS, PIT table
