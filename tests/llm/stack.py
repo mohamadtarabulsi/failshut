@@ -79,13 +79,14 @@ def build_stack(
         clock=clock,
     )
     caps = daily_caps or {"primary": "10", "backup": "10"}
+    ledger = CostLedger(ledger_db or db, timeout_s=5)
     daily_cap = DailyCap(
-        CappedCounter(redis, ttl_s=3600),
+        CappedCounter(redis, ttl_s=2 * 86_400),
         caps_usd={name: Decimal(value) for name, value in caps.items()},
         key_prefix=key_prefix,
         clock=clock,
+        ledger=ledger,
     )
-    ledger = CostLedger(ledger_db or db, timeout_s=5)
     spend_cap = SpendCapGuard(
         db,
         redis,

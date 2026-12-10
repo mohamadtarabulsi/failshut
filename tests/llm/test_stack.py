@@ -84,8 +84,14 @@ async def test_build_gateway_serves_and_falls_back_with_your_provider(
     response = await stack.gateway.complete(request())
     assert response.text == "echo: hello"
     assert [model for model, _ in response.attempts] == ["primary", "backup"]
-    rows = await db_conn.fetch("SELECT provider, model, estimated FROM llm_cost_ledger ORDER BY provider")
-    assert [(r["provider"], r["model"], r["estimated"]) for r in rows] == [("p2", "backup", False)]
+    rows = await db_conn.fetch(
+        "SELECT provider, model, state, cost_usd FROM llm_cost_ledger ORDER BY provider"
+    )
+    assert [(r["provider"], r["model"], r["state"]) for r in rows] == [
+        ("p1", "primary", "released"),
+        ("p2", "backup", "billed"),
+    ], "the failed primary was reserved before the call, then released at zero"
+    assert [r["cost_usd"] for r in rows] == [Decimal(0), response.cost_usd]
     assert await stack.gateway.drain(timeout_s=1)
 
 
@@ -98,7 +104,9 @@ async def test_create_gateway_wires_limits_telemetry_and_budgets_from_settings(
         redis_key_prefix=key_prefix,
         breaker_failure_threshold=1,
         tier_monthly_budget_usd=Decimal("0.00001"),
-        global_monthly_cap_usd=Decimal("0.00004"),
+        # Each call costs $0.00002 and reserves a worst case of about $0.000127 first:
+        # two calls fit under the cap, the third's worst case does not.
+        global_monthly_cap_usd=Decimal("0.00015"),
     )
     p1, p2 = EchoProvider("p1", down=True), EchoProvider("p2")
     service = await create_gateway(settings, providers=[p1, p2], models=MODELS, tiers=TIERS)
@@ -108,8 +116,10 @@ async def test_create_gateway_wires_limits_telemetry_and_budgets_from_settings(
         second = await service.gateway.complete(request())
         assert second.attempts[0] == ("primary", "breaker_open"), "one failure opened the breaker"
         assert p1.calls == 1
-        with pytest.raises(SpendCapEngagedError):
+        with pytest.raises(SpendCapEngagedError, match="monthly cap reached"):
             await service.gateway.complete(request())
+        with pytest.raises(SpendCapEngagedError):
+            await service.gateway.complete(request("a call that would fit still waits for an operator"))
     finally:
         await service.aclose()
     conn = await asyncpg.connect(scratch_database)

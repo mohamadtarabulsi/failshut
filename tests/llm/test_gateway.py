@@ -1,4 +1,4 @@
-"""The whole pipeline: PII -> cache guard -> breaker -> daily cap -> spend flag -> provider -> ledger."""
+"""The whole pipeline: PII -> cache guard -> breaker -> ledger row -> daily cap -> spend flag -> provider."""
 
 import asyncio
 from collections.abc import AsyncIterator
@@ -8,13 +8,18 @@ from decimal import Decimal
 import asyncpg
 import pytest
 import redis.asyncio as aioredis
+from pydantic import ValidationError
 
 from failclosed.core.clock import ManualClock
 from failclosed.core.db import SingleConnectionSource
+from failclosed.llm.budgets import BudgetAlert
 from failclosed.llm.circuit_breaker import BreakerState
 from failclosed.llm.errors import (
     CacheGuardError,
+    DuplicateRequestError,
+    LedgerUnavailableError,
     NoModelAvailableError,
+    ProviderRefusalError,
     ProviderUnavailableError,
     ProviderValidationError,
     SpendCapEngagedError,
@@ -22,7 +27,7 @@ from failclosed.llm.errors import (
 )
 from failclosed.llm.pricing import cost_usd
 from failclosed.llm.providers.fake import FakeFailure, FakeHang, FakeReply
-from failclosed.llm.types import LLMRequest
+from failclosed.llm.types import LLMRequest, Usage
 from tests.llm.stack import PRICE, ask, build_stack
 
 Fixtures = tuple[SingleConnectionSource, aioredis.Redis, str, ManualClock]
@@ -76,7 +81,7 @@ async def test_provider_outage_falls_back_and_the_breaker_stops_calling_it(infra
     )
 
 
-LEDGER_ROWS = "SELECT model, cost_usd, estimated FROM llm_cost_ledger WHERE request_id = $1 ORDER BY model"
+LEDGER_ROWS = "SELECT model, cost_usd, state FROM llm_cost_ledger WHERE request_id = $1 ORDER BY model"
 MICRO = Decimal("0.000001")
 
 
@@ -90,17 +95,18 @@ async def test_timeout_falls_back_keeps_the_reservation_and_ledgers_the_worst_ca
     held = await stack.daily_cap.spent_usd("primary")
     assert held > 0, "a timed-out call may have billed"
     rows = await db_conn.fetch(LEDGER_ROWS, response.request_id)
-    assert [(r["model"], r["estimated"]) for r in rows] == [("model-a", True), ("model-b", False)]
+    assert [(r["model"], r["state"]) for r in rows] == [("model-a", "estimated"), ("model-b", "billed")]
     assert held - MICRO < rows[0]["cost_usd"] <= held, "the ledger holds the same worst case as the counter"
     assert rows[1]["cost_usd"] == response.cost_usd
 
 
 async def test_a_timeout_alone_counts_toward_the_monthly_cap(infra: Fixtures) -> None:
-    stack = build_stack(*infra, monthly_cap="0.001")
+    # One call's worst case is about $0.0034: a timed-out call leaves too little for a second.
+    stack = build_stack(*infra, monthly_cap="0.005")
     stack.primary.script("model-a", FakeHang())
     with pytest.raises(NoModelAvailableError):
         await stack.gateway.complete(ask(tier="solo"))
-    with pytest.raises(SpendCapEngagedError):
+    with pytest.raises(SpendCapEngagedError, match="monthly cap reached"):
         await stack.gateway.complete(ask(tier="solo"))
     assert len(stack.primary.calls) == 1, "the unpriced timeout stopped further spend"
 
@@ -115,7 +121,7 @@ async def test_a_call_cancelled_in_flight_is_ledgered_at_its_worst_case(
         async with asyncio.timeout(0.05):
             await stack.gateway.complete(request)
     rows = await db_conn.fetch(LEDGER_ROWS, request.request_id)
-    assert [(r["model"], r["estimated"]) for r in rows] == [("model-a", True)]
+    assert [(r["model"], r["state"]) for r in rows] == [("model-a", "estimated")]
     assert await stack.daily_cap.spent_usd("primary") >= rows[0]["cost_usd"] > 0
 
 
@@ -128,17 +134,20 @@ async def test_a_provider_that_breaks_its_contract_is_ledgered_at_its_worst_case
     with pytest.raises(RuntimeError):
         await stack.gateway.complete(request)
     rows = await db_conn.fetch(LEDGER_ROWS, request.request_id)
-    assert [(r["model"], r["estimated"]) for r in rows] == [("model-a", True)]
+    assert [(r["model"], r["state"]) for r in rows] == [("model-a", "estimated")]
 
 
-async def test_a_failure_the_provider_did_not_bill_writes_no_ledger_row(
+async def test_a_failure_the_provider_did_not_bill_is_released_at_zero(
     infra: Fixtures, db_conn: asyncpg.Connection
 ) -> None:
     stack = build_stack(*infra)
     stack.primary.script("model-a", FakeFailure(ProviderUnavailableError("503")))
     response = await stack.gateway.complete(ask())
     rows = await db_conn.fetch(LEDGER_ROWS, response.request_id)
-    assert [(r["model"], r["estimated"]) for r in rows] == [("model-b", False)]
+    assert [(r["model"], r["state"], r["cost_usd"]) for r in rows] == [
+        ("model-a", "released", Decimal(0)),
+        ("model-b", "billed", response.cost_usd),
+    ]
 
 
 async def test_validation_error_is_not_retried_and_does_not_trip_the_breaker(infra: Fixtures) -> None:
@@ -181,21 +190,24 @@ async def test_engaged_spend_flag_refuses_before_any_work(infra: Fixtures) -> No
 
 
 async def test_flag_set_mid_pipeline_stops_the_call_and_releases_the_reservation(
-    infra: Fixtures, monkeypatch: pytest.MonkeyPatch
+    infra: Fixtures, monkeypatch: pytest.MonkeyPatch, db_conn: asyncpg.Connection
 ) -> None:
     stack = build_stack(*infra)
     original = stack.daily_cap.reserve
 
-    async def reserve_then_another_worker_engages(provider: str, worst: Decimal):  # type: ignore[no-untyped-def]
-        held = await original(provider, worst)
+    async def reserve_then_another_worker_engages(provider: str, worst: Decimal, **kwargs: bool):  # type: ignore[no-untyped-def]
+        held = await original(provider, worst, **kwargs)
         await stack.spend_cap.engage(reason="another worker tripped the cap", actor="worker-2")
         return held
 
     monkeypatch.setattr(stack.daily_cap, "reserve", reserve_then_another_worker_engages)
+    request = ask()
     with pytest.raises(SpendCapEngagedError):
-        await stack.gateway.complete(ask())
+        await stack.gateway.complete(request)
     assert stack.primary.calls == []
     assert await stack.daily_cap.spent_usd("primary") == Decimal(0)
+    rows = await db_conn.fetch(LEDGER_ROWS, request.request_id)
+    assert [(r["model"], r["state"]) for r in rows] == [("model-a", "released")]
 
 
 class BrokenSource:
@@ -205,31 +217,166 @@ class BrokenSource:
         yield  # pragma: no cover
 
 
-async def test_ledger_write_failure_engages_the_spend_flag(infra: Fixtures) -> None:
+async def test_an_unwritable_ledger_refuses_before_any_provider_is_called(infra: Fixtures) -> None:
     stack = build_stack(*infra, ledger_db=BrokenSource())  # type: ignore[arg-type]
-    await stack.gateway.complete(ask())
-    with pytest.raises(SpendCapEngagedError):
+    with pytest.raises(LedgerUnavailableError):
         await stack.gateway.complete(ask())
+    assert stack.primary.calls == []
+    assert stack.backup.calls == []
+    assert await stack.daily_cap.spent_usd("primary") == Decimal(0)
 
 
-async def test_burst_trips_the_spend_cap_and_every_client_refuses(infra: Fixtures) -> None:
+async def test_the_monthly_cap_is_never_passed_and_then_every_client_refuses(
+    infra: Fixtures, db_conn: asyncpg.Connection
+) -> None:
     client_a = build_stack(*infra, monthly_cap="0.01")
     client_b = build_stack(*infra, monthly_cap="0.01")
     client_a.primary.script("model-a", *[FakeReply(output_tokens=200)] * 20)
-    served = 0
-    refused = False
-    for _ in range(20):
+    client_a.backup.script("model-b", *[FakeReply(output_tokens=200)] * 100)
+    served: list[str] = []
+    refusal: SpendCapEngagedError | None = None
+    for _ in range(100):
         try:
-            await client_a.gateway.complete(ask())
-        except SpendCapEngagedError:
-            refused = True
+            served.append((await client_a.gateway.complete(ask())).model)
+        except SpendCapEngagedError as exc:
+            refusal = exc
             break
-        served += 1
-    assert refused
-    assert served == 4  # 4 x $0.003069 crosses $0.01; the 5th is refused
+    assert refusal is not None
+    assert "monthly cap reached" in str(refusal)
+    assert served[:2] == ["model-a", "model-a"]
+    assert "model-b" in served, "once the dear model no longer fits, the cheap one still does"
+    spent = await db_conn.fetchval("SELECT sum(cost_usd) FROM llm_cost_ledger")
+    assert spent <= Decimal("0.01"), "reservations never let spend pass the cap"
     with pytest.raises(SpendCapEngagedError):
         await client_b.gateway.complete(ask())
     assert client_b.primary.calls == []
+
+
+async def test_a_concurrent_burst_cannot_pass_the_monthly_cap(
+    infra: Fixtures, db_conn: asyncpg.Connection
+) -> None:
+    stack = build_stack(*infra, monthly_cap="0.01")
+    stack.primary.script("model-a", *[FakeReply(output_tokens=200, latency_s=0.05)] * 50)
+    outcomes = await asyncio.gather(
+        *(stack.gateway.complete(ask(tier="solo")) for _ in range(50)), return_exceptions=True
+    )
+    served = [o for o in outcomes if not isinstance(o, BaseException)]
+    refused = [o for o in outcomes if isinstance(o, BaseException)]
+    assert 0 < len(served) < 50
+    assert all(isinstance(o, NoModelAvailableError) for o in refused), "crowded out, not stopped"
+    assert not await stack.spend_cap.is_engaged(), "calls in flight do not trip the operator's flag"
+    spent = await db_conn.fetchval("SELECT sum(cost_usd) FROM llm_cost_ledger")
+    assert spent <= Decimal("0.01"), f"50 concurrent calls spent ${spent} against a $0.01 cap"
+    assert len(stack.primary.calls) == len(served), "no refused call reached the provider"
+
+
+async def test_a_reused_request_id_is_refused_before_it_can_bill_twice(
+    infra: Fixtures, db_conn: asyncpg.Connection
+) -> None:
+    stack = build_stack(*infra)
+    first = ask()
+    await stack.gateway.complete(first)
+    replay = first.model_copy()
+    with pytest.raises(DuplicateRequestError):
+        await stack.gateway.complete(replay)
+    stack.primary.set_outage("model-a", ProviderUnavailableError("503"))
+    with pytest.raises(DuplicateRequestError):
+        await stack.gateway.complete(replay)  # nor through another model
+    assert len(stack.primary.calls) == 1
+    assert stack.backup.calls == []
+    assert await db_conn.fetchval("SELECT count(*) FROM llm_cost_ledger") == 1
+
+
+async def test_a_request_id_can_be_retried_after_failures_that_certainly_did_not_bill(
+    infra: Fixtures, db_conn: asyncpg.Connection
+) -> None:
+    stack = build_stack(*infra)
+    request = ask()
+    stack.primary.script("model-a", FakeFailure(ProviderUnavailableError("503")))
+    stack.backup.script("model-b", FakeFailure(ProviderUnavailableError("503")))
+    with pytest.raises(NoModelAvailableError):
+        await stack.gateway.complete(request)
+    response = await stack.gateway.complete(request)
+    assert response.model == "model-a"
+    rows = await db_conn.fetch(LEDGER_ROWS, request.request_id)
+    assert [(r["model"], r["state"]) for r in rows] == [("model-a", "billed"), ("model-b", "released")]
+
+
+async def test_a_billed_refusal_is_recorded_at_its_exact_cost(
+    infra: Fixtures, db_conn: asyncpg.Connection
+) -> None:
+    stack = build_stack(*infra)
+    usage = Usage(input_tokens=5_000, output_tokens=800)
+    stack.primary.script("model-a", FakeFailure(ProviderRefusalError("declined", usage=usage)))
+    request = ask()
+    with pytest.raises(ProviderRefusalError):
+        await stack.gateway.complete(request)
+    rows = await db_conn.fetch(LEDGER_ROWS, request.request_id)
+    assert [(r["model"], r["state"], r["cost_usd"]) for r in rows] == [
+        ("model-a", "billed", cost_usd(PRICE, usage))
+    ]
+    assert await stack.daily_cap.spent_usd("primary") == cost_usd(PRICE, usage)
+    assert stack.backup.calls == [], "a refusal is not retried on another model"
+
+
+async def test_a_refusal_without_usage_is_kept_at_its_worst_case(
+    infra: Fixtures, db_conn: asyncpg.Connection
+) -> None:
+    stack = build_stack(*infra)
+    stack.primary.script("model-a", FakeFailure(ProviderRefusalError("declined")))
+    request = ask()
+    with pytest.raises(ProviderRefusalError):
+        await stack.gateway.complete(request)
+    rows = await db_conn.fetch(LEDGER_ROWS, request.request_id)
+    assert [(r["model"], r["state"]) for r in rows] == [("model-a", "estimated")]
+    assert rows[0]["cost_usd"] > 0
+
+
+async def test_a_daily_counter_lost_mid_day_is_rebuilt_from_the_ledger(
+    infra: Fixtures, redis: aioredis.Redis, key_prefix: str
+) -> None:
+    stack = build_stack(*infra, daily_caps={"primary": "0.01", "backup": "10"})
+    stack.primary.script("model-a", *[FakeReply(output_tokens=200)] * 20)
+    served_by_a = 0
+    while (await stack.gateway.complete(ask())).model == "model-a":
+        served_by_a += 1
+    spent = await stack.daily_cap.spent_usd("primary")
+    await redis.delete(*[key async for key in redis.scan_iter(match=f"{key_prefix}:dailycap:primary:*")])
+    response = await stack.gateway.complete(ask())
+    assert response.attempts[0] == ("model-a", "daily_cap_exceeded"), "losing Redis did not re-arm the cap"
+    assert len(stack.primary.calls) == served_by_a
+    assert await stack.daily_cap.spent_usd("primary") == spent
+
+
+async def test_a_raising_alert_sink_never_skips_the_spend_evaluation(
+    infra: Fixtures, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stack = build_stack(*infra)
+    evaluated: list[bool] = []
+    original = stack.spend_cap.evaluate
+
+    async def spy() -> Decimal:
+        evaluated.append(True)
+        return await original()
+
+    def failing_sink(alert: BudgetAlert) -> None:
+        raise RuntimeError("alert webhook returned 500")
+
+    monkeypatch.setattr(stack.spend_cap, "evaluate", spy)
+    monkeypatch.setattr(stack.gateway._budgets, "_sink", failing_sink)
+    response = await stack.gateway.complete(ask(max_output_tokens=60_000, text="x" * 150_000))
+    assert response.model == "model-a", "a broken alert does not fail a billed call"
+    assert evaluated == [True]
+
+
+def test_a_request_id_is_a_plain_token() -> None:
+    with pytest.raises(ValidationError):
+        LLMRequest(
+            request_id="req-\x00-00000001", tier="standard", messages=ask().messages, max_output_tokens=10
+        )
+    assert LLMRequest(
+        request_id="agent-step:0001.retry_2", tier="t", messages=ask().messages, max_output_tokens=1
+    )
 
 
 async def test_bad_tier_or_undeclared_block_refuses_before_any_provider_call(infra: Fixtures) -> None:

@@ -22,6 +22,8 @@ def test_defaults_are_illustrative_and_overridable() -> None:
     assert settings.mcp_port == 9000
     assert settings.breaker_window_s == 15.0
     assert Settings.from_env({}).max_loss_limit_usd == Decimal("25000")
+    assert Settings.from_env({}).redis_key_prefix == "failclosed"
+    assert Settings.from_env({"FAILCLOSED_REDIS_KEY_PREFIX": "acme:prod"}).redis_key_prefix == "acme:prod"
 
 
 @pytest.mark.parametrize(
@@ -30,6 +32,10 @@ def test_defaults_are_illustrative_and_overridable() -> None:
         ("FAILCLOSED_MCP_PORT", "0"),
         ("FAILCLOSED_DB_STATEMENT_TIMEOUT_S", "-1"),
         ("FAILCLOSED_KILL_SWITCH_CONFIRMATION", "short"),
+        ("FAILCLOSED_SPEND_CAP_CONFIRMATION", "short"),
+        ("FAILCLOSED_SPEND_CAP_CONFIRMATION", " " * 8),
+        ("FAILCLOSED_REDIS_KEY_PREFIX", ""),
+        ("FAILCLOSED_REDIS_KEY_PREFIX", "two words"),
     ],
 )
 def test_bad_values_are_refused(name: str, value: str) -> None:

@@ -8,6 +8,7 @@ import httpx2
 import pytest
 
 from failclosed.llm.errors import (
+    ProviderConnectionLostError,
     ProviderError,
     ProviderRateLimitedError,
     ProviderRefusalError,
@@ -16,7 +17,7 @@ from failclosed.llm.errors import (
     ProviderValidationError,
 )
 from failclosed.llm.providers.anthropic import AnthropicProvider, anthropic_enabled
-from failclosed.llm.types import Message, ProviderRequest
+from failclosed.llm.types import Message, ProviderRequest, Usage
 
 REQUEST = ProviderRequest(
     request_id="req-00000001",
@@ -81,10 +82,11 @@ async def test_success_maps_text_and_cache_usage_and_sends_the_cache_marker() ->
     assert len(seen) == 1, "the gateway owns retries; the SDK must not retry"
 
 
-async def test_refusal_is_its_own_error() -> None:
+async def test_refusal_is_its_own_error_and_carries_the_billed_usage() -> None:
     adapter, _ = provider(lambda _: httpx2.Response(200, json=message(stop_reason="refusal", text="")))
-    with pytest.raises(ProviderRefusalError):
+    with pytest.raises(ProviderRefusalError) as info:
         await adapter.complete(REQUEST)
+    assert info.value.usage == Usage(input_tokens=12, output_tokens=3, cache_read_tokens=100)
 
 
 @pytest.mark.parametrize(
@@ -114,7 +116,14 @@ async def test_transport_timeout_and_connection_failure_map() -> None:
     def refused(request: httpx2.Request) -> httpx2.Response:
         raise httpx2.ConnectError("refused", request=request)
 
+    def dropped(request: httpx2.Request) -> httpx2.Response:
+        raise httpx2.RemoteProtocolError("peer closed the connection mid-response", request=request)
+
     with pytest.raises(ProviderTimeoutError):
         await provider(timeout)[0].complete(REQUEST)
-    with pytest.raises(ProviderUnavailableError):
+    with pytest.raises(ProviderUnavailableError) as never_sent:
         await provider(refused)[0].complete(REQUEST)
+    assert not never_sent.value.billing_ambiguous, "no connection was made: nothing was billed"
+    with pytest.raises(ProviderConnectionLostError) as lost:
+        await provider(dropped)[0].complete(REQUEST)
+    assert lost.value.billing_ambiguous, "the request may have been sent: it may have billed"

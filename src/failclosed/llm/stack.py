@@ -185,6 +185,7 @@ def build_gateway(
             caps_usd=dict.fromkeys(by_name, limits.daily_cap_usd_per_provider),
             key_prefix=key_prefix,
             clock=clock,
+            ledger=ledger,
         ),
         spend_cap=spend_cap,
         ledger=ledger,
@@ -211,7 +212,7 @@ class GatewayService:
         return self.stack.gateway
 
     async def aclose(self) -> None:
-        """Finish pending ledger estimates and telemetry, then close Redis and Postgres."""
+        """Finish ledger updates that outlived their callers and telemetry, then close Redis and Postgres."""
         try:
             await self.stack.gateway.drain()
             await self.telemetry.aclose()

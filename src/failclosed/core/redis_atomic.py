@@ -16,12 +16,16 @@ from typing import cast
 import redis.asyncio as aioredis
 from redis.exceptions import RedisError
 
-# KEYS[1]=counter  ARGV[1]=amount  ARGV[2]=cap  ARGV[3]=ttl seconds
-# Returns {1, new_total} when admitted, {0, current_total} when it would exceed the cap.
+# KEYS[1]=counter  ARGV[1]=amount  ARGV[2]=cap  ARGV[3]=ttl seconds  ARGV[4]='1' to require the key
+# Returns {1, new_total} when admitted, {0, current_total} when it would exceed the cap, and
+# {-1, 0} when the key is missing and ARGV[4] asks for it to exist (the caller seeds it first).
 # A non-integer value makes tonumber() return nil and the script raise: unreadable, not zero.
 _RESERVE_LUA = """
 local raw = redis.call('GET', KEYS[1])
 local current = 0
+if not raw and ARGV[4] == '1' then
+  return {-1, 0}
+end
 if raw then
   current = tonumber(raw)
   if current == nil or current ~= math.floor(current) then
@@ -69,6 +73,26 @@ return total
 """
 
 
+# KEYS[1]=counter  ARGV[1]=signed delta. Applies only to an existing key, floored at zero,
+# keeping its TTL. Returns the new total, or -1 when the key is missing (nothing is created).
+_ADJUST_LUA = """
+local raw = redis.call('GET', KEYS[1])
+if not raw then
+  return -1
+end
+local current = tonumber(raw)
+if current == nil or current ~= math.floor(current) then
+  return redis.error_reply('FAILCLOSED_COUNTER_CORRUPT')
+end
+local total = current + tonumber(ARGV[1])
+if total < 0 then
+  total = 0
+end
+redis.call('SET', KEYS[1], total, 'KEEPTTL')
+return total
+"""
+
+
 class CounterUnavailableError(RuntimeError):
     """The counter could not be read or written. Callers must refuse, not assume zero."""
 
@@ -79,6 +103,8 @@ class ReserveResult:
 
     admitted: bool
     total: int
+    missing: bool = False
+    """The key did not exist and the caller required it to (nothing was added)."""
 
 
 class CappedCounter:
@@ -98,14 +124,24 @@ class CappedCounter:
         self._reserve = redis.register_script(_RESERVE_LUA)
         self._release = redis.register_script(_RELEASE_LUA)
         self._add = redis.register_script(_ADD_LUA)
+        self._adjust = redis.register_script(_ADJUST_LUA)
 
-    async def reserve(self, key: str, amount: int, cap: int) -> ReserveResult:
+    @property
+    def ttl_s(self) -> int:
+        """Expiry applied to a counter key the first time it is written."""
+        return self._ttl_s
+
+    async def reserve(
+        self, key: str, amount: int, cap: int, *, require_existing: bool = False
+    ) -> ReserveResult:
         """Add ``amount`` to ``key`` only if the total stays at or below ``cap``.
 
         Args:
             key: Counter key.
             amount: Units to add; must be >= 0.
             cap: Inclusive ceiling; must be >= 0.
+            require_existing: Report a missing key (``missing=True``) instead of treating it as
+                zero, so the caller can rebuild it from a durable record with :meth:`seed`.
 
         Returns:
             Whether the reservation was admitted, and the resulting (or current) total.
@@ -115,11 +151,59 @@ class CappedCounter:
         """
         _check_units(amount, cap)
         try:
-            raw = await self._reserve(keys=[key], args=[amount, cap, self._ttl_s])
+            raw = await self._reserve(
+                keys=[key], args=[amount, cap, self._ttl_s, "1" if require_existing else "0"]
+            )
         except RedisError as exc:
             raise CounterUnavailableError(f"reserve on {key!r} failed: {exc}") from exc
-        admitted, total = cast(list[int], raw)
-        return ReserveResult(admitted=bool(admitted), total=int(total))
+        admitted, total = (int(v) for v in cast(list[int], raw))
+        if admitted < 0:
+            return ReserveResult(admitted=False, total=0, missing=True)
+        return ReserveResult(admitted=bool(admitted), total=total)
+
+    async def seed(self, key: str, amount: int) -> bool:
+        """Create ``key`` at ``amount`` with the TTL, unless it already exists.
+
+        Args:
+            key: Counter key.
+            amount: Starting units; must be >= 0.
+
+        Returns:
+            ``True`` if this call created the key; ``False`` if another writer got there first.
+
+        Raises:
+            CounterUnavailableError: On any Redis failure.
+        """
+        _check_units(amount, 0)
+        try:
+            return bool(await self._redis.set(key, amount, nx=True, ex=self._ttl_s))
+        except RedisError as exc:
+            raise CounterUnavailableError(f"seed of {key!r} failed: {exc}") from exc
+
+    async def adjust(self, key: str, delta: int) -> int | None:
+        """Add a signed ``delta`` to an existing key, flooring at zero; never create the key.
+
+        A missing key is left missing, so the next :meth:`reserve` with
+        ``require_existing`` rebuilds it from the durable record instead of starting
+        from a partial figure.
+
+        Args:
+            key: Counter key.
+            delta: Units to add (negative to subtract).
+
+        Returns:
+            The new total, or ``None`` if the key does not exist.
+
+        Raises:
+            CounterUnavailableError: On any Redis failure or a corrupt counter value.
+        """
+        if isinstance(delta, bool):
+            raise TypeError("counter units must be int, not bool")
+        try:
+            total = int(cast(int, await self._adjust(keys=[key], args=[delta])))
+        except RedisError as exc:
+            raise CounterUnavailableError(f"adjust on {key!r} failed: {exc}") from exc
+        return None if total < 0 else total
 
     async def release(self, key: str, amount: int) -> int:
         """Subtract ``amount`` from ``key``, flooring at zero.

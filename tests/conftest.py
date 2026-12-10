@@ -47,6 +47,7 @@ DEAD_REDIS_URL = "redis://localhost:1/0"
 # Tables whose committed rows would change what the tests count.
 STATE_TABLES = (
     "llm_cost_ledger",
+    "llm_spend_months",
     "tool_audit",
     "kill_switch_events",
     "tenant_accounts",
@@ -55,6 +56,9 @@ STATE_TABLES = (
     "spend_cap_flags",
     "llm_budget_alerts",
 )
+
+# A month's totals row stays behind, at zero, once the rows it counted are deleted.
+COMMITTED = {"llm_spend_months": "spent_usd <> 0 OR reserved_usd <> 0"}
 
 
 class SharedDatabaseError(RuntimeError):
@@ -65,7 +69,11 @@ async def _prepare_infra() -> None:
     conn = await asyncpg.connect(DATABASE_URL, timeout=CONNECT_TIMEOUT_S)
     try:
         await apply_migrations(conn, MIGRATIONS, timeout_s=30.0)
-        used = [t for t in STATE_TABLES if await conn.fetchval(f"SELECT EXISTS (SELECT 1 FROM {t})")]  # noqa: S608 - constant names
+        used = [
+            t
+            for t in STATE_TABLES
+            if await conn.fetchval(f"SELECT EXISTS (SELECT 1 FROM {t} WHERE {COMMITTED.get(t, 'true')})")  # noqa: S608 - constants
+        ]
         if used:
             raise SharedDatabaseError(f"committed rows in {', '.join(used)}")
     finally:

@@ -38,7 +38,8 @@ class LLMRequest(BaseModel):
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    request_id: str = Field(default_factory=lambda: str(uuid.uuid4()), min_length=8, max_length=128)
+    request_id: str = Field(default_factory=lambda: str(uuid.uuid4()), pattern=r"^[A-Za-z0-9._:-]{8,128}$")
+    """One billable request: a later call with the same id is refused (see the ledger)."""
     tier: str = Field(min_length=1, max_length=64)
     static_blocks: tuple[str, ...] = ()
     """Names of declared static blocks that form the cached prefix, in order."""

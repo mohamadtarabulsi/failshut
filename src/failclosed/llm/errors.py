@@ -8,7 +8,10 @@ the provider may have billed for it.
 
 from __future__ import annotations
 
-from typing import ClassVar
+from typing import TYPE_CHECKING, ClassVar
+
+if TYPE_CHECKING:
+    from failclosed.llm.types import Usage
 
 
 class GatewayRefusedError(Exception):
@@ -36,6 +39,50 @@ class DailyCapReachedError(GatewayRefusedError):
     """The provider's daily cap would be exceeded by this call's worst-case cost."""
 
     reason = "daily_cap_exceeded"
+
+
+class MonthlyCapReachedError(GatewayRefusedError):
+    """The month cannot pay for this attempt's worst case without passing the monthly cap."""
+
+    reason = "monthly_cap_exceeded"
+
+    def __init__(self, message: str, *, cap_reached: bool) -> None:
+        """Create the error.
+
+        Args:
+            message: What was refused.
+            cap_reached: The month's settled spend alone leaves no room for this attempt,
+                which could otherwise fit under the cap. ``False`` when it was only crowded
+                out by attempts still in flight (they may settle lower), or when its worst
+                case is larger than the whole cap (it could never run).
+        """
+        super().__init__(message)
+        self.cap_reached = cap_reached
+
+
+class DuplicateRequestError(GatewayRefusedError):
+    """The request id belongs to an earlier call that billed or may have billed.
+
+    One request id is one billable request: a retry, a replayed message or a duplicate
+    delivery is refused before any provider is called. Use a new request id to ask again.
+    """
+
+    reason = "duplicate_request"
+
+    def __init__(self, request_id: str) -> None:
+        """Create the error.
+
+        Args:
+            request_id: The reused id.
+        """
+        super().__init__(f"request id {request_id!r} was already used by a call that may have billed")
+        self.request_id = request_id
+
+
+class LedgerUnavailableError(GatewayRefusedError):
+    """The ledger row could not be written before the call, so the call is not made."""
+
+    reason = "ledger_unavailable"
 
 
 class DailyCapUnavailableError(GatewayRefusedError):
@@ -87,12 +134,26 @@ class NoModelAvailableError(GatewayRefusedError):
 
 
 class ProviderError(Exception):
-    """An upstream provider failed."""
+    """An upstream provider failed.
+
+    ``usage`` is set when the provider reported what it billed for the failed call (a
+    refusal that consumed tokens, for example): the gateway then records that exact cost.
+    """
 
     retryable: ClassVar[bool] = False
     """Whether another model may be tried for the same request."""
     billing_ambiguous: ClassVar[bool] = False
     """Whether the provider may have billed even though the call failed."""
+
+    def __init__(self, *args: object, usage: Usage | None = None) -> None:
+        """Create the error.
+
+        Args:
+            *args: The message, as for any exception.
+            usage: What the provider reported billing for this call, if anything.
+        """
+        super().__init__(*args)
+        self.usage = usage
 
 
 class ProviderTimeoutError(ProviderError):
@@ -109,9 +170,15 @@ class ProviderRateLimitedError(ProviderError):
 
 
 class ProviderUnavailableError(ProviderError):
-    """The provider is down or overloaded (5xx, connection refused)."""
+    """The provider is down or overloaded (5xx, connection refused) and did not run the call."""
 
     retryable = True
+
+
+class ProviderConnectionLostError(ProviderUnavailableError):
+    """The connection failed after the request may have been sent. It may have billed."""
+
+    billing_ambiguous = True
 
 
 class ProviderValidationError(ProviderError):
@@ -119,7 +186,13 @@ class ProviderValidationError(ProviderError):
 
 
 class ProviderRefusalError(ProviderError):
-    """The model declined to answer. Says nothing about provider health."""
+    """The model declined to answer. Says nothing about provider health.
+
+    A refusal can still be billed: an adapter that knows the usage passes it as ``usage``.
+    Without it the gateway cannot know, so the attempt is recorded at its worst case.
+    """
+
+    billing_ambiguous = True
 
 
 HEALTH_NEUTRAL_ERRORS: tuple[type[ProviderError], ...] = (ProviderValidationError, ProviderRefusalError)

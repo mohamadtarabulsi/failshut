@@ -8,18 +8,27 @@ The flag lives in two places:
   record. If Redis loses the key (flush, restart, failover), the next read falls back to
   the durable row, so losing Redis cannot silently clear the flag.
 
-Only an operator clears it. :meth:`evaluate` can engage the flag but never clears it,
-even when spend falls back under the cap (for example after a month rollover). Clearing
-writes the durable row first and Redis last, so the system resumes only after the
-operator's action is on record.
+Only an operator clears it (``failclosed-spend-cap clear``). :meth:`evaluate` can engage
+the flag but never clears it, even when spend falls back under the cap (for example after
+a month rollover). Clearing writes the durable row first and Redis last, so the system
+resumes only after the operator's action is on record. A refused clear is recorded too.
+
+If the durable write fails when the flag is engaged (Postgres down), this process keeps
+refusing on its own and retries the write on every check until it lands, so a Redis
+restart in the meantime cannot quietly resume it. Spend itself cannot go unrecorded: the
+gateway writes each attempt's ledger row before calling a provider, and the monthly cap is
+checked in that same transaction, so the flag is the operator's stop, not the cap's only guard.
 
 Unreadable state refuses: a Redis error, a durable-read error, or an unknown flag value.
 """
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+from datetime import datetime
 from decimal import Decimal
 
+import asyncpg
 import redis.asyncio as aioredis
 import structlog
 from redis.exceptions import RedisError
@@ -34,10 +43,21 @@ logger = structlog.get_logger(__name__)
 
 ENGAGED = "engaged"
 CLEAR = "clear"
+CLEAR_REFUSED = "clear_refused"
 
 
 class OperatorRequiredError(PermissionError):
     """Clearing the spend flag needs a named operator and a reason."""
+
+
+@dataclass(frozen=True)
+class SpendFlagRecord:
+    """The durable row: the flag's last change and who made it."""
+
+    engaged: bool
+    reason: str
+    changed_by: str
+    changed_at: datetime
 
 
 class SpendCapGuard:
@@ -75,6 +95,8 @@ class SpendCapGuard:
         self._scope = scope
         self._key = f"{key_prefix}:spendcap:{scope}"
         self._clock = clock or SystemClock()
+        # (reason, actor) of an engage whose durable write has not landed yet.
+        self._durable_pending: tuple[str, str] | None = None
 
     @property
     def cap_usd(self) -> Decimal:
@@ -88,6 +110,8 @@ class SpendCapGuard:
             SpendCapEngagedError: The flag is set.
             SpendFlagUnavailableError: The flag could not be read.
         """
+        if not await self._durable_recorded():
+            raise SpendCapEngagedError(f"spend cap engaged for scope {self._scope!r} (not yet recorded)")
         state = await self._read_state()
         if state == ENGAGED:
             raise SpendCapEngagedError(f"global spend cap engaged for scope {self._scope!r}")
@@ -98,10 +122,26 @@ class SpendCapGuard:
         Returns:
             ``True`` unless the flag is readable and clear.
         """
+        if self._durable_pending is not None:
+            return True
         try:
             return await self._read_state() == ENGAGED
         except SpendFlagUnavailableError:
             return True
+
+    async def _durable_recorded(self) -> bool:
+        """Retry a pending durable engage; ``False`` while it still has not landed."""
+        if self._durable_pending is None:
+            return True
+        reason, actor = self._durable_pending
+        try:
+            await self._write_durable(engaged=True, reason=reason, actor=actor)
+        except DB_ERRORS as exc:
+            logger.critical("spend_cap.durable_engage_still_pending", scope=self._scope, error=str(exc))
+            return False
+        self._durable_pending = None
+        logger.warning("spend_cap.durable_engage_recorded", scope=self._scope, reason=reason, actor=actor)
+        return True
 
     async def evaluate(self) -> Decimal:
         """Sum this month's ledger and engage the flag if spend has reached the cap.
@@ -111,30 +151,42 @@ class SpendCapGuard:
         Returns:
             The month's total spend.
         """
-        total = await self._ledger.month_total(self._clock.now())
+        total = await self.month_to_date()
         if total >= self._cap and not await self.is_engaged():
             await self.engage(reason=f"month spend ${total} >= cap ${self._cap}", actor="spend-cap-evaluator")
         return total
 
-    async def engage(self, *, reason: str, actor: str) -> None:
+    async def engage(self, *, reason: str, actor: str) -> tuple[str, ...]:
         """Set the flag: Redis first, then the durable row and event.
 
-        A durable-write failure is logged, not raised: Redis already refuses calls.
+        A failed write is logged and reported, not raised (the gateway engages mid-call):
+        the other write is still attempted.
 
         Args:
             reason: Why the flag was set.
             actor: Who or what set it.
+
+        Returns:
+            The writes that failed, such as ``"redis (ReadOnlyError)"`` or
+            ``"postgres (TimeoutError)"``; empty when both landed.
         """
+        failures: list[str] = []
         try:
             await self._redis.set(self._key, ENGAGED)
         except RedisError as exc:
             # Readers that cannot reach Redis refuse anyway; the durable row still records it.
             logger.critical("spend_cap.redis_engage_failed", scope=self._scope, error=str(exc))
+            failures.append(f"redis ({type(exc).__name__})")
         try:
             await self._write_durable(engaged=True, reason=reason, actor=actor)
         except DB_ERRORS as exc:
             logger.critical("spend_cap.durable_engage_failed", scope=self._scope, error=str(exc))
+            failures.append(f"postgres ({type(exc).__name__})")
+            self._durable_pending = (reason, actor)
+        else:
+            self._durable_pending = None
         logger.critical("spend_cap.engaged", scope=self._scope, reason=reason, actor=actor)
+        return tuple(failures)
 
     async def clear(self, *, operator: str, reason: str) -> None:
         """Clear the flag: durable row first, Redis last. Operator only.
@@ -149,8 +201,65 @@ class SpendCapGuard:
         if not operator.strip() or not reason.strip():
             raise OperatorRequiredError("clearing the spend cap needs a named operator and a reason")
         await self._write_durable(engaged=False, reason=reason, actor=operator)
+        self._durable_pending = None
         await self._redis.set(self._key, CLEAR)
         logger.warning("spend_cap.cleared", scope=self._scope, operator=operator, reason=reason)
+
+    async def state(self) -> str:
+        """Read the flag callers obey, without refusing: the read :meth:`check` makes.
+
+        Returns:
+            :data:`ENGAGED` or :data:`CLEAR`. An unknown stored value reads as engaged.
+
+        Raises:
+            SpendFlagUnavailableError: The flag could not be read.
+        """
+        return await self._read_state()
+
+    async def durable_state(self) -> SpendFlagRecord | None:
+        """Read the durable row.
+
+        Returns:
+            The row, or ``None`` if the flag has never been set for this scope.
+        """
+        async with self._db.acquire() as conn:
+            row = await conn.fetchrow(
+                "SELECT engaged, reason, changed_by, changed_at FROM spend_cap_flags WHERE scope = $1",
+                self._scope,
+                timeout=self._timeout,
+            )
+        if row is None:
+            return None
+        return SpendFlagRecord(row["engaged"], row["reason"], row["changed_by"], row["changed_at"])
+
+    async def month_to_date(self) -> Decimal:
+        """Sum this month's ledger. Unlike :meth:`evaluate`, never engages the flag.
+
+        Returns:
+            The month's total spend.
+        """
+        return await self._ledger.month_total(self._clock.now())
+
+    async def record_refused_clear(self, *, operator: str, reason: str, cause: str) -> bool:
+        """Append a ``clear_refused`` event. Best effort: the refusal stands either way.
+
+        Args:
+            operator: Who tried (a blank name is recorded as ``-``).
+            reason: The reason they gave (a blank one is recorded as ``-``).
+            cause: Why the clear was refused.
+
+        Returns:
+            ``True`` if the event was written, ``False`` if the event log was unreachable.
+        """
+        recorded_reason = f"{cause} (stated reason: {reason.strip() or '-'})"
+        try:
+            async with self._db.acquire() as conn:
+                await self._event(conn, CLEAR_REFUSED, actor=operator.strip() or "-", reason=recorded_reason)
+        except DB_ERRORS as exc:
+            logger.critical("spend_cap.refused_clear_unaudited", scope=self._scope, error=str(exc))
+            return False
+        logger.warning("spend_cap.clear_refused", scope=self._scope, operator=operator, cause=cause)
+        return True
 
     async def _read_state(self) -> str:
         try:
@@ -198,15 +307,18 @@ class SpendCapGuard:
                 self._clock.now(),
                 timeout=self._timeout,
             )
-            await conn.execute(
-                """
-                INSERT INTO spend_cap_events (scope, action, actor, reason, at)
-                VALUES ($1, $2, $3, $4, $5)
-                """,
-                self._scope,
-                "engage" if engaged else "clear",
-                actor,
-                reason,
-                self._clock.now(),
-                timeout=self._timeout,
-            )
+            await self._event(conn, "engage" if engaged else "clear", actor=actor, reason=reason)
+
+    async def _event(self, conn: asyncpg.Connection, action: str, *, actor: str, reason: str) -> None:
+        await conn.execute(
+            """
+            INSERT INTO spend_cap_events (scope, action, actor, reason, at)
+            VALUES ($1, $2, $3, $4, $5)
+            """,
+            self._scope,
+            action,
+            actor,
+            reason,
+            self._clock.now(),
+            timeout=self._timeout,
+        )

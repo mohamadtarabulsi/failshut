@@ -1,5 +1,7 @@
 """Global spend cap: durable ledger trips a flag that every client honours until an operator clears it."""
 
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from decimal import Decimal
 
@@ -93,10 +95,20 @@ async def test_lost_redis_key_rehydrates_from_the_durable_row(
     db: SingleConnectionSource, redis: aioredis.Redis, key_prefix: str, clock: ManualClock
 ) -> None:
     cap = guard(db, redis, key_prefix, clock)
-    await cap.engage(reason="test", actor="tester")
+    assert await cap.engage(reason="test", actor="tester") == (), "both writes landed"
     await redis.delete(f"{key_prefix}:spendcap:global")
     with pytest.raises(SpendCapEngagedError):
         await cap.check()
+
+
+async def test_engage_reports_a_failed_write_and_still_makes_the_other(
+    db: SingleConnectionSource, db_conn: asyncpg.Connection, dead_redis: aioredis.Redis, clock: ManualClock
+) -> None:
+    cap = guard(db, dead_redis, "x", clock)
+    assert await cap.engage(reason="drill", actor="ops-oncall") == ("redis (ConnectionError)",)
+    row = await db_conn.fetchrow("SELECT engaged, changed_by FROM spend_cap_flags WHERE scope = 'global'")
+    assert row is not None
+    assert (row["engaged"], row["changed_by"]) == (True, "ops-oncall")
 
 
 async def test_unknown_flag_value_refuses(
@@ -114,3 +126,46 @@ async def test_unreadable_redis_refuses(
     with pytest.raises(SpendFlagUnavailableError):
         await cap.check()
     assert await cap.is_engaged()
+
+
+class FlakySource:
+    """A connection source that fails while ``down`` is set (Postgres unreachable)."""
+
+    def __init__(self, inner: SingleConnectionSource) -> None:
+        self.inner = inner
+        self.down = False
+
+    @asynccontextmanager
+    async def acquire(self) -> AsyncIterator[asyncpg.Connection]:
+        if self.down:
+            raise OSError("postgres unreachable")
+        async with self.inner.acquire() as conn:
+            yield conn
+
+
+async def test_an_engage_postgres_missed_keeps_refusing_until_it_is_recorded(
+    db: SingleConnectionSource,
+    db_conn: asyncpg.Connection,
+    redis: aioredis.Redis,
+    key_prefix: str,
+    clock: ManualClock,
+) -> None:
+    source = FlakySource(db)
+    cap = SpendCapGuard(
+        source,  # type: ignore[arg-type]
+        redis,
+        CostLedger(db, timeout_s=5),
+        monthly_cap_usd=Decimal(5),
+        timeout_s=5,
+        key_prefix=key_prefix,
+        clock=clock,
+    )
+    source.down = True
+    assert await cap.engage(reason="month reached", actor="gateway") == ("postgres (OSError)",)
+    await redis.delete(f"{key_prefix}:spendcap:global")  # Redis restarts without persistence
+    with pytest.raises(SpendCapEngagedError, match="not yet recorded"):
+        await cap.check()
+    source.down = False
+    with pytest.raises(SpendCapEngagedError):
+        await cap.check()  # the retried write lands, and the durable row now refuses
+    assert await db_conn.fetchval("SELECT engaged FROM spend_cap_flags WHERE scope = 'global'") is True

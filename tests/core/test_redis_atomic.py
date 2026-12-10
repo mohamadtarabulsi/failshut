@@ -46,3 +46,29 @@ async def test_corrupt_value_refuses(redis: aioredis.Redis, key_prefix: str) -> 
 async def test_unreachable_redis_refuses(dead_redis: aioredis.Redis) -> None:
     with pytest.raises(CounterUnavailableError):
         await CappedCounter(dead_redis, ttl_s=60).reserve("x", 1, 100)
+
+
+async def test_a_required_key_is_reported_missing_then_seeded_once(
+    redis: aioredis.Redis, key_prefix: str
+) -> None:
+    counter = CappedCounter(redis, ttl_s=60)
+    key = f"{key_prefix}:seeded"
+    missing = await counter.reserve(key, 5, 100, require_existing=True)
+    assert missing.missing
+    assert not missing.admitted
+    assert await redis.get(key) is None, "nothing is written for a missing key"
+    assert await counter.seed(key, 90)
+    assert not await counter.seed(key, 0), "a second writer does not overwrite the seed"
+    assert (await counter.reserve(key, 5, 100, require_existing=True)).total == 95
+    assert 0 < await redis.ttl(key) <= 60
+
+
+async def test_adjust_never_creates_a_missing_key(redis: aioredis.Redis, key_prefix: str) -> None:
+    counter = CappedCounter(redis, ttl_s=60)
+    key = f"{key_prefix}:adjusted"
+    assert await counter.adjust(key, 7) is None
+    assert await redis.get(key) is None, "a partial figure would re-arm the cap"
+    await counter.seed(key, 10)
+    assert await counter.adjust(key, -3) == 7
+    assert await counter.adjust(key, -30) == 0, "floored at zero"
+    assert 0 < await redis.ttl(key) <= 60, "the TTL is kept"

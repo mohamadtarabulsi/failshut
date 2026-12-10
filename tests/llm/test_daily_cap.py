@@ -14,7 +14,10 @@ from failclosed.llm.errors import DailyCapReachedError, DailyCapUnavailableError
 
 def make(client: aioredis.Redis, prefix: str, clock: ManualClock, cap: str = "1.00") -> DailyCap:
     return DailyCap(
-        CappedCounter(client, ttl_s=3600), caps_usd={"fake": Decimal(cap)}, key_prefix=prefix, clock=clock
+        CappedCounter(client, ttl_s=2 * 86_400),
+        caps_usd={"fake": Decimal(cap)},
+        key_prefix=prefix,
+        clock=clock,
     )
 
 
@@ -64,3 +67,8 @@ async def test_no_overshoot_under_concurrency(
     results = await asyncio.gather(*(attempt() for _ in range(500)))
     assert sum(results) == 333
     assert await cap.spent_usd("fake") == Decimal("9.99")
+
+
+def test_a_daily_counter_must_outlive_its_day(redis: aioredis.Redis, clock: ManualClock) -> None:
+    with pytest.raises(ValueError, match="shorter than"):
+        DailyCap(CappedCounter(redis, ttl_s=3600), caps_usd={"fake": Decimal(1)}, clock=clock)

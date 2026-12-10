@@ -9,26 +9,44 @@ After the call, the reservation is settled down to the actual cost. On a failure
 provider certainly did not bill for, it is released. On a timeout (the provider may
 have billed), it is kept: the counter may over-state spend, never under-state it.
 
-If Redis cannot be read the call is refused. An unknown provider has no budget and is
-refused too.
+Redis can lose a counter (a restart without persistence, a failover, a flush). Given the
+ledger, a missing counter is rebuilt from the day's ledger rows before anything is
+reserved against it, so losing Redis does not hand out a second day's budget. Settling
+never creates a missing counter; the next reservation rebuilds it. Without a ledger a
+lost counter restarts at zero, which the constructor's docstring states.
+
+If Redis or the ledger cannot be read the call is refused. An unknown provider has no
+budget and is refused too.
 """
 
 from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import datetime
 from decimal import Decimal
+from typing import Protocol
 
 import structlog
 
 from failclosed.core.clock import Clock, SystemClock
+from failclosed.core.db import DB_ERRORS
 from failclosed.core.decimal_money import micros_to_usd, to_non_negative_money, usd_to_micros
 from failclosed.core.redis_atomic import CappedCounter, CounterUnavailableError
 from failclosed.llm.errors import DailyCapReachedError, DailyCapUnavailableError
 
 logger = structlog.get_logger(__name__)
 
-_KEY_TTL_S = 2 * 24 * 3600
+MIN_COUNTER_TTL_S = 25 * 3600
+"""A daily counter must outlive its day: a shorter TTL would hand out the budget again."""
+
+
+class DayTotals(Protocol):
+    """The durable record a lost counter is rebuilt from (the cost ledger)."""
+
+    async def day_total(self, provider: str, at: datetime) -> Decimal:
+        """Committed spend for ``provider`` on the UTC day containing ``at``."""
+        ...
 
 
 @dataclass(frozen=True)
@@ -50,15 +68,24 @@ class DailyCap:
         caps_usd: Mapping[str, Decimal],
         key_prefix: str = "failclosed",
         clock: Clock | None = None,
+        ledger: DayTotals | None = None,
     ) -> None:
         """Create the cap.
 
         Args:
-            counter: Atomic counter helper.
+            counter: Atomic counter helper; its TTL must be at least 25 hours.
             caps_usd: Daily cap per provider (illustrative, not production).
             key_prefix: Redis key namespace.
             clock: Time source (selects the UTC day).
+            ledger: Rebuilds a lost counter from the day's ledger rows. Without one, a
+                counter Redis loses restarts at zero for the rest of the day.
+
+        Raises:
+            ValueError: The counter's TTL is shorter than a day.
         """
+        if counter.ttl_s < MIN_COUNTER_TTL_S:
+            raise ValueError(f"daily counter TTL {counter.ttl_s}s is shorter than {MIN_COUNTER_TTL_S}s")
+        self._ledger = ledger
         self._counter = counter
         self._caps = {name: usd_to_micros(to_non_negative_money(cap)) for name, cap in caps_usd.items()}
         self._prefix = key_prefix
@@ -68,36 +95,60 @@ class DailyCap:
         day = self._clock.now().date().isoformat()
         return f"{self._prefix}:dailycap:{provider}:{day}"
 
-    async def reserve(self, provider: str, worst_case_usd: Decimal) -> Reservation:
+    async def reserve(
+        self, provider: str, worst_case_usd: Decimal, *, already_in_ledger: bool = False
+    ) -> Reservation:
         """Hold ``worst_case_usd`` against today's counter, or refuse.
 
         Args:
             provider: Provider name.
             worst_case_usd: Upper bound on the call's cost.
+            already_in_ledger: The call's own ledger row (at this worst case) is already
+                written, so a rebuild from the ledger must not count it twice.
 
         Returns:
             The reservation to settle or release later.
 
         Raises:
             DailyCapReachedError: The reservation would exceed the cap, or the provider has none.
-            DailyCapUnavailableError: The counter could not be read.
+            DailyCapUnavailableError: The counter (or the ledger it is rebuilt from) could not be read.
         """
         cap = self._caps.get(provider)
         if cap is None:
             raise DailyCapReachedError(f"no daily cap configured for provider {provider!r}")
         key = self._key(provider)
         micros = usd_to_micros(worst_case_usd)
+        rebuild = self._ledger is not None
         try:
-            result = await self._counter.reserve(key, micros, cap)
+            result = await self._counter.reserve(key, micros, cap, require_existing=rebuild)
+            if result.missing:
+                await self._rebuild(provider, key, micros if already_in_ledger else 0)
+                result = await self._counter.reserve(key, micros, cap, require_existing=True)
         except CounterUnavailableError as exc:
             logger.critical("daily_cap.unavailable_refusing", provider=provider, error=str(exc))
             raise DailyCapUnavailableError(f"daily cap counter for {provider!r} unreadable") from exc
+        if result.missing:
+            raise DailyCapUnavailableError(f"daily cap counter for {provider!r} vanished while being rebuilt")
         if not result.admitted:
             raise DailyCapReachedError(
                 f"{provider} daily cap: spent ${micros_to_usd(result.total)} + "
                 f"worst case ${micros_to_usd(micros)} > cap ${micros_to_usd(cap)}"
             )
         return Reservation(provider=provider, key=key, micros=micros)
+
+    async def _rebuild(self, provider: str, key: str, own_micros: int) -> None:
+        if self._ledger is None:
+            raise CounterUnavailableError(f"{key!r} is missing and there is no ledger to rebuild it from")
+        try:
+            total = await self._ledger.day_total(provider, self._clock.now())
+        except DB_ERRORS as exc:
+            logger.critical("daily_cap.rebuild_unreadable_refusing", provider=provider, error=str(exc))
+            raise CounterUnavailableError(f"ledger unreadable while rebuilding {key!r}") from exc
+        seed = max(0, usd_to_micros(total) - own_micros)
+        if await self._counter.seed(key, seed):
+            logger.warning(
+                "daily_cap.rebuilt_from_ledger", provider=provider, spent_usd=str(micros_to_usd(seed))
+            )
 
     async def settle(self, reservation: Reservation, actual_usd: Decimal) -> None:
         """Adjust a reservation to the call's actual cost.
@@ -109,15 +160,8 @@ class DailyCap:
             reservation: From :meth:`reserve`.
             actual_usd: What the call actually cost.
         """
-        actual = usd_to_micros(actual_usd)
-        delta = actual - reservation.micros
-        try:
-            if delta < 0:
-                await self._counter.release(reservation.key, -delta)
-            elif delta > 0:
-                await self._counter.add(reservation.key, delta)
-        except CounterUnavailableError as exc:
-            logger.error("daily_cap.settle_failed", provider=reservation.provider, error=str(exc))
+        delta = usd_to_micros(actual_usd) - reservation.micros
+        await self._adjust(reservation, delta, "daily_cap.settle_failed")
 
     async def release(self, reservation: Reservation) -> None:
         """Return a whole reservation (the provider did not bill).
@@ -125,10 +169,16 @@ class DailyCap:
         Args:
             reservation: From :meth:`reserve`.
         """
+        await self._adjust(reservation, -reservation.micros, "daily_cap.release_failed")
+
+    async def _adjust(self, reservation: Reservation, delta: int, event: str) -> None:
+        if delta == 0:
+            return
         try:
-            await self._counter.release(reservation.key, reservation.micros)
+            # A counter lost mid-call stays lost; the next reservation rebuilds it from the ledger.
+            await self._counter.adjust(reservation.key, delta)
         except CounterUnavailableError as exc:
-            logger.error("daily_cap.release_failed", provider=reservation.provider, error=str(exc))
+            logger.error(event, provider=reservation.provider, error=str(exc))
 
     async def spent_usd(self, provider: str) -> Decimal:
         """Today's counted spend for ``provider``.

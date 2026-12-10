@@ -12,7 +12,10 @@ Choices that keep the gateway's accounting honest:
 * No server-side model fallback: the ledger prices the model it asked for, and the
   daily-cap reservation is sized for that model's prices.
 * ``stop_reason == "refusal"`` maps to :class:`ProviderRefusalError`, which the breaker
-  ignores (a refusal says nothing about provider health).
+  ignores (a refusal says nothing about provider health). It carries the usage the
+  response reported, so a billed refusal is recorded at its exact cost.
+* A connection error is "unavailable, not billed" only when the connection was never
+  made; once the request may have been sent, it may have billed.
 """
 
 from __future__ import annotations
@@ -21,6 +24,7 @@ import os
 from typing import Any
 
 from failclosed.llm.errors import (
+    ProviderConnectionLostError,
     ProviderError,
     ProviderRateLimitedError,
     ProviderRefusalError,
@@ -103,23 +107,33 @@ class AnthropicProvider:
         except anthropic.APIStatusError as exc:
             raise _map_status(exc.status_code, str(exc)) from exc
         except anthropic.APIConnectionError as exc:
-            raise ProviderUnavailableError(str(exc)) from exc
+            if _never_connected(exc):
+                raise ProviderUnavailableError(str(exc)) from exc
+            raise ProviderConnectionLostError(str(exc)) from exc
+        usage = Usage(
+            input_tokens=message.usage.input_tokens,
+            output_tokens=message.usage.output_tokens,
+            cache_read_tokens=message.usage.cache_read_input_tokens or 0,
+            cache_write_tokens=message.usage.cache_creation_input_tokens or 0,
+        )
         if message.stop_reason == "refusal":
-            raise ProviderRefusalError(f"{request.model} declined the request")
+            raise ProviderRefusalError(f"{request.model} declined the request", usage=usage)
         text = "".join(
             block.text for block in message.content if isinstance(block, anthropic.types.TextBlock)
         )
-        usage = message.usage
-        return ProviderResponse(
-            text=text,
-            model=request.model,
-            usage=Usage(
-                input_tokens=usage.input_tokens,
-                output_tokens=usage.output_tokens,
-                cache_read_tokens=usage.cache_read_input_tokens or 0,
-                cache_write_tokens=usage.cache_creation_input_tokens or 0,
-            ),
-        )
+        return ProviderResponse(text=text, model=request.model, usage=usage)
+
+
+def _never_connected(exc: BaseException) -> bool:
+    """Whether the request certainly never reached the provider (no connection was made)."""
+    import httpx2  # noqa: PLC0415 - installed with the optional anthropic extra
+
+    cause = exc.__cause__
+    while cause is not None:
+        if isinstance(cause, (httpx2.ConnectError, httpx2.ProxyError)):
+            return True
+        cause = cause.__cause__
+    return False
 
 
 def _map_status(status: int, detail: str) -> ProviderError:

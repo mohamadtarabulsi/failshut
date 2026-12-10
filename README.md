@@ -27,30 +27,33 @@ illustrative, not production.
 
 ```mermaid
 flowchart TD
-    R[LLMRequest: tier, messages, declared static blocks] --> F1{spend flag set?}
+    R[LLMRequest: request id, tier, messages, declared static blocks] --> F1{spend flag set?}
     F1 -- yes --> X1[refuse: spend_cap_engaged]
     F1 -- unreadable --> X3[refuse: spend_flag_unavailable]
-    F1 -- no --> P[scrub PII in every message]
+    F1 -- no --> P[scrub PII and secrets in every message]
     P --> C[build cache prefix from declared static blocks only]
     C --> M[next model in the tier]
     M --> B{breaker open?}
     B -- open --> M
-    B -- closed / probe --> D{reserve worst-case cost<br/>under the provider's daily cap}
+    B -- closed / probe --> LR{"write ledger row, reserved at the worst case<br/>(locks the month: spent + in flight + worst &lt;= cap?)"}
+    LR -- request id already used --> X5[refuse: duplicate_request]
+    LR -- ledger unreachable --> X6[refuse: ledger_unavailable]
+    LR -- month has no room --> M
+    LR -- written --> D{reserve the worst case<br/>under the provider's daily cap}
     D -- over cap --> M
     D -- unreadable --> X4[refuse: daily_cap_unavailable]
     D -- reserved --> F2{spend flag set? re-checked}
     F2 -- yes --> X1
     F2 -- unreadable --> X3
     F2 -- no --> CALL[provider call with explicit timeout]
-    CALL -- retryable failure --> M
-    CALL -->|"billing unknown: timeout, cancelled, broken reply"| EST[("ledger row at the worst case, estimated")]
-    EST --> E
-    CALL -- ok --> S[settle reservation to actual cost]
-    S --> L[(Postgres ledger row)]
-    L --> E{month total >= cap?}
+    CALL -- certainly not billed --> REL[row released at zero] --> M
+    CALL -->|"billing unknown: timeout, dropped connection, broken reply, cancelled"| EST[(row kept at the worst case: estimated)]
+    CALL -->|"ok, or a refusal with usage"| S[(row and daily counter settled to the exact cost)]
+    S --> E{settled spend >= cap?}
     E -- yes --> FLAG[engage flag: Redis first, then Postgres]
-    L -- write failed --> FLAG
-    M -- no models left --> X2[refuse: no_model_available, with the trail]
+    M -- no models left --> NM{did the month's settled spend<br/>leave no room for it?}
+    NM -- yes --> FLAG2[engage flag, refuse: spend_cap_engaged]
+    NM -- no --> X2[refuse: no_model_available, with the trail]
 ```
 
 ### MCP request path

@@ -79,6 +79,12 @@ class Settings(BaseModel):
     kill_switch_confirmation: str = Field(
         default="I confirm the cause is fixed and it is safe to resume", min_length=8
     )
+    # Global spend cap: the exact phrase an operator types to clear it. A separate phrase,
+    # so the kill switch's cannot resume spending by habit; it must not be blank. Default
+    # and minimum length are illustrative, not production: set your own.
+    spend_cap_confirmation: str = Field(
+        default="I confirm the budget is reviewed and it is safe to spend again", min_length=8, pattern=r"\S"
+    )
 
     @classmethod
     def from_env(cls, environ: Mapping[str, str] | None = None) -> Settings:

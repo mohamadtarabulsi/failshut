@@ -18,6 +18,7 @@ from failclosed.llm.gateway import Gateway
 from failclosed.llm.pricing import ModelPrice
 from failclosed.llm.providers.fake import FakeProvider
 from failclosed.llm.router import ModelSpec
+from failclosed.llm.spend_cap import SpendCapGuard
 from failclosed.llm.stack import GatewayLimits
 from failclosed.llm.stack import build_gateway as build_library_gateway
 from failclosed.llm.types import LLMRequest, Message
@@ -52,6 +53,7 @@ class DemoGateway:
     provider_a: FakeProvider
     provider_b: FakeProvider
     breakers: BreakerRegistry
+    spend_cap: SpendCapGuard
 
 
 def demo_blocks() -> StaticBlockRegistry:
@@ -100,7 +102,7 @@ def build_gateway(
         clock=clock,
         transitions=transitions,
     )
-    return DemoGateway(stack.gateway, provider_a, provider_b, stack.breakers)
+    return DemoGateway(stack.gateway, provider_a, provider_b, stack.breakers, stack.spend_cap)
 
 
 def with_cap(monthly_cap_usd: Decimal) -> GatewayLimits:
