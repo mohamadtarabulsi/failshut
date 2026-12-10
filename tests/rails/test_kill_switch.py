@@ -153,3 +153,32 @@ async def test_engage_reports_a_partial_write_but_still_refuses(
     with pytest.raises(KillSwitchWriteError, match="postgres"):
         await ks.engage(KillMode.HALT, reason="drill", actor="ops-oncall")
     assert await ks.mode() is KillMode.HALT
+
+
+async def test_engage_whose_redis_write_failed_still_refuses_readers_that_see_clear(
+    db: SingleConnectionSource,
+    redis: aioredis.Redis,
+    dead_redis: aioredis.Redis,
+    key_prefix: str,
+    clock: ManualClock,
+) -> None:
+    server = switch(db, redis, key_prefix, clock)
+    await redis.set(f"{key_prefix}:killswitch:global", "CLEAR")
+    assert await server.mode() is KillMode.CLEAR
+    # The operator cannot reach Redis; servers still can, and Redis still says CLEAR.
+    operator = switch(db, dead_redis, key_prefix, clock)
+    with pytest.raises(KillSwitchWriteError, match="redis"):
+        await operator.engage(KillMode.HALT, reason="partitioned operator", actor="ops-oncall")
+    assert await redis.get(f"{key_prefix}:killswitch:global") == "CLEAR"
+    assert await server.mode() is KillMode.HALT, "the durable HALT wins over a stale CLEAR"
+    with pytest.raises(KillSwitchEngagedError):
+        await server.refuse_while_engaged()
+    await switch(db, redis, key_prefix, clock).clear(confirmation=PHRASE, actor="ops-oncall", reason="healed")
+    assert await server.mode() is KillMode.CLEAR
+
+
+async def test_a_clear_in_redis_needs_a_readable_durable_row(
+    redis: aioredis.Redis, key_prefix: str, clock: ManualClock
+) -> None:
+    await redis.set(f"{key_prefix}:killswitch:global", "CLEAR")
+    assert await switch(BrokenSource(), redis, key_prefix, clock).mode() is KillMode.HALT

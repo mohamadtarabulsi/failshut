@@ -96,8 +96,10 @@ Each decision has an ADR in [`docs/adr`](docs/adr).
 - **Fail-closed kill switch** ([0003](docs/adr/0003-fail-closed-kill-switch.md)). An
   unknown, missing or unreadable state reads as HALT. Engage writes Redis first, so it
   takes effect immediately; clear writes Postgres first, so the decision is on record
-  before tools resume. Clearing needs a confirmation phrase, and the switch is not an MCP
-  tool. Trade-off: a Redis outage stops every tool.
+  before tools resume. A CLEAR in Redis is confirmed against the durable row on every
+  read, so an engage whose Redis write failed still refuses. Clearing needs a
+  confirmation phrase, and the switch is not an MCP tool. Trade-off: a Redis or
+  Postgres outage stops every tool.
 - **MCP auth inside the server** ([0004](docs/adr/0004-mcp-auth-in-server.md)). There is
   no identity passthrough and no tenant argument. Row-level security is enforced
   underneath, as a role that cannot bypass it. A call that cannot be audited is refused.

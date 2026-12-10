@@ -5,6 +5,9 @@ Rules, each one a refusal by default:
 * Any value other than exactly ``CLEAR``, ``PAUSE`` or ``HALT`` reads as HALT.
 * Redis unreadable reads as HALT. A missing Redis key falls back to the durable row; a
   missing or unreadable durable row reads as HALT.
+* A CLEAR in Redis is confirmed against the durable row on every read, and the durable
+  mode wins: an engage whose Redis write failed still refuses everywhere. PAUSE or HALT
+  in Redis refuses at once, without touching Postgres.
 * Engaging writes Redis FIRST (every reader refuses at once), then the durable row and
   an event.
 * Clearing writes the durable row FIRST and Redis LAST, so callers resume only after the
@@ -137,7 +140,20 @@ class KillSwitch:
             return KillMode.HALT
         if raw is None:
             return await self._rehydrate()
-        return parse_mode(raw)
+        live = parse_mode(raw)
+        if live is not KillMode.CLEAR:
+            return live
+        try:
+            state = await self.durable_state()
+        except DB_ERRORS as exc:
+            logger.critical("kill_switch.durable_unreadable", scope=self._scope, error=str(exc))
+            return KillMode.HALT
+        durable = KillMode.HALT if state is None else state.mode
+        if durable is not KillMode.CLEAR:
+            # Not repaired from here: a reader rewriting Redis could race an operator's clear
+            # and leave the switch stuck. The operator's next engage or clear rewrites it.
+            logger.critical("kill_switch.redis_stale", scope=self._scope, durable=durable.value)
+        return durable
 
     async def refuse_while_engaged(self) -> None:
         """Raise unless the switch is readable and CLEAR.
@@ -167,7 +183,8 @@ class KillSwitch:
         try:
             await self._redis.set(self._key, mode.value)
         except RedisError as exc:
-            # Readers that cannot reach Redis already read HALT.
+            # Readers that cannot reach Redis read HALT; readers that still see CLEAR
+            # there confirm it against the durable row written next, and refuse.
             failures.append(f"redis: {exc}")
         try:
             await self._write_durable(mode, action="engage", reason=reason, actor=actor)

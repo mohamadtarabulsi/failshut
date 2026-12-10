@@ -272,7 +272,17 @@ async def test_a_call_that_cannot_be_audited_is_refused(
     db: SingleConnectionSource, db_conn: asyncpg.Connection, redis: aioredis.Redis, key_prefix: str
 ) -> None:
     broken = BrokenSource()
-    async with running_server(db, redis, key_prefix, audit_db=broken) as harness, harness.client() as client:  # type: ignore[arg-type]
-        result = await client.call_tool("get_quote", {"symbol": "ALFA"})
+    with capture_logs() as logs:
+        async with (
+            running_server(db, redis, key_prefix, audit_db=broken) as harness,
+            harness.client() as client,
+        ):  # type: ignore[arg-type]
+            result = await client.call_tool("get_quote", {"symbol": "ALFA"})
     assert result.is_error
     assert structured(result)["reason"] == "audit_unavailable"
+    [line] = [entry for entry in logs if entry["event"] == "mcp.tool_call"]
+    assert (line["outcome"], line["reason"], line["tool_outcome"]) == (
+        "refused",
+        "audit_unavailable",
+        "ok",
+    ), "the log line says what the caller got"
