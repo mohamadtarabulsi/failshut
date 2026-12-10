@@ -14,8 +14,10 @@ from decimal import Decimal
 from failclosed.rails.bounded_loss.types import Instrument, OptionContract, Right
 
 _ROOT = r"[A-Z][A-Z0-9.]{0,5}"
-_OSI_RE = re.compile(rf"^(?P<root>{_ROOT})(?P<pad> *)(?P<ymd>\d{{6}})(?P<right>[CP])(?P<strike>\d{{8}})$")
-_TICKER_RE = re.compile(rf"^{_ROOT}$")
+# Matched with fullmatch, never match: "$" also matches before a final newline, which would
+# read "ALFA\n" as a ticker of its own and judge it apart from the ALFA position.
+_OSI_RE = re.compile(rf"(?P<root>{_ROOT})(?P<pad> *)(?P<ymd>\d{{6}})(?P<right>[CP])(?P<strike>\d{{8}})")
+_TICKER_RE = re.compile(_ROOT)
 _OSI_PADDED_LEN = 21
 
 
@@ -35,7 +37,7 @@ def parse_osi(symbol: str) -> OptionContract:
     Raises:
         SymbolError: Malformed symbol, impossible date or zero strike.
     """
-    match = _OSI_RE.match(symbol)
+    match = _OSI_RE.fullmatch(symbol)
     if match is None:
         raise SymbolError(f"not an OSI option symbol: {symbol!r}")
     if match["pad"] and len(symbol) != _OSI_PADDED_LEN:
@@ -76,7 +78,7 @@ def parse_instrument(symbol: str) -> Instrument:
     Raises:
         SymbolError: Neither form matches.
     """
-    if _TICKER_RE.match(symbol):
+    if _TICKER_RE.fullmatch(symbol):
         return symbol
     return parse_osi(symbol)
 

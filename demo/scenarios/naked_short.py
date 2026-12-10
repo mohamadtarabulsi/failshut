@@ -61,4 +61,5 @@ async def run(ctx: DemoContext) -> None:
         covered = await _check(server, TENANT_A, [sell], "covered_call")
         ctx.out(_line(f"{TENANT_A} (holds 100 ALFA)", covered))
         expect(covered["allowed"] and covered["structure"] == "covered_call", "own shares cover the call")
-        ctx.out(f"  limit per order: ${covered['max_loss_limit_usd']} (illustrative, not production)")
+        limit = covered["max_loss_limit_usd"]
+        ctx.out(f"  limit on the position an order leaves: ${limit} (illustrative, not production)")

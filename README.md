@@ -116,10 +116,18 @@ Each decision has an ADR in [`docs/adr`](docs/adr).
 - **Money is `Decimal` end to end.** Integer micro-dollars (rounded up) are used where
   Redis needs integers. Losses are shown in cents, rounded up.
 - **Bounded loss is judged by what fills, not by what the caller says.** The check
-  computes the expiry payoff of the resulting position (the order plus current holdings),
-  using an OCC/OSI symbol parser. A short call covered by the caller's own shares is a
-  covered call. The same order from an account without shares is a naked short, whatever
-  its label says.
+  computes the expiry payoff of the position the order would leave on its underlying
+  (current holdings at their marks plus the order's fills at their limit prices), using an
+  OCC/OSI symbol parser, and reports that position's worst-case loss in cents, rounded up.
+  An unbounded result (a naked short call, short stock) is refused. A bounded one is
+  allowed when it is within the limit, or when the order does not increase the worst-case
+  loss of the position before it, so an account over its limit can still sell shares or
+  write covered calls. If the position before could lose without limit, the order must
+  also fit the limit on its own, so one stray short share cannot switch the limit off. A
+  short call covered by the caller's own shares is a covered call; the same order from an
+  account without shares is a naked short, whatever its label says. Trade-off: a position
+  is valued at one expiry, so calendars are refused and options held long on another
+  expiry count as worthless; the limit applies per underlying, not across the account.
 - **A diff-scoped mutation gate instead of a coverage target.** It flips comparisons,
   shifts boundaries and constants, and deletes guard branches on changed lines only. Each
   mutant runs against the test files that execute its line. Trade-off: the covering set

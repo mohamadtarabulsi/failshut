@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from decimal import ROUND_CEILING, Decimal
+from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
 from typing import Protocol
 
 from mcp import types
@@ -208,7 +208,7 @@ async def check_max_loss(args: BaseModel, deps: ToolDeps) -> ToolOutput:
         "structure": verdict.structure.value if verdict.structure else None,
         "refusal": verdict.refusal.value if verdict.refusal else None,
         "max_loss_usd": "unbounded" if verdict.max_loss_usd is None else _cents_up(verdict.max_loss_usd),
-        "max_loss_limit_usd": _cents_up(deps.max_loss_limit_usd),
+        "max_loss_limit_usd": str(deps.max_loss_limit_usd.quantize(CENT, rounding=ROUND_FLOOR)),
         "detail": verdict.detail,
         "label_matches": verdict.label_matches,
     }
@@ -234,8 +234,12 @@ TOOLS: tuple[ToolSpec, ...] = (
     ToolSpec(
         name="check_max_loss",
         description=(
-            "Check whether an order keeps the caller's worst-case loss bounded and under the limit. "
-            "Judged by fill side against the caller's current position; the label is never trusted. "
+            "Check the position an order would leave on its underlying: the caller's current "
+            "holdings plus the order's fills. Refused if that position can lose without limit; "
+            "allowed if its worst-case loss at expiry is within the limit, or if the order does "
+            "not increase the worst-case loss of the position before it (if that position could "
+            "lose without limit, the order must also fit the limit on its own). Judged by fill side "
+            "against the caller's current position; the label is never trusted. "
             "Send a butterfly body as one leg of quantity 2."
         ),
         scope="risk:check",
