@@ -19,7 +19,7 @@ import structlog
 
 logger = structlog.get_logger(__name__)
 
-DB_ERRORS: tuple[type[BaseException], ...] = (
+DB_ERRORS: tuple[type[Exception], ...] = (
     asyncpg.PostgresError,
     asyncpg.InterfaceError,
     OSError,
@@ -86,6 +86,41 @@ class SingleConnectionSource:
         """
         async with self._lock:
             yield self._conn
+
+
+class DirectSource:
+    """Opens a fresh connection per borrow: for short-lived commands, not servers.
+
+    Nothing connects until a statement is needed, so a command that writes Redis first
+    can still do so while Postgres is down.
+    """
+
+    def __init__(self, dsn: str, *, connect_timeout_s: float, statement_timeout_s: float) -> None:
+        """Remember how to connect.
+
+        Args:
+            dsn: Postgres connection string.
+            connect_timeout_s: Timeout for establishing the connection.
+            statement_timeout_s: Default timeout for each statement.
+        """
+        self._dsn = dsn
+        self._connect_timeout = connect_timeout_s
+        self._statement_timeout = statement_timeout_s
+
+    @asynccontextmanager
+    async def acquire(self) -> AsyncIterator[asyncpg.Connection]:
+        """Connect, lend, close.
+
+        Yields:
+            A new connection.
+        """
+        conn = await asyncpg.connect(
+            self._dsn, timeout=self._connect_timeout, command_timeout=self._statement_timeout
+        )
+        try:
+            yield conn
+        finally:
+            await conn.close(timeout=self._connect_timeout)
 
 
 async def create_pool(

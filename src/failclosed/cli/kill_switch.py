@@ -1,0 +1,132 @@
+"""Operate the kill switch: ``failclosed-kill-switch status|engage|clear``.
+
+The switch is deliberately not an MCP tool: an agent can be stopped by it but can never
+clear it. Clearing reads the confirmation phrase from stdin, so it does not end up in
+shell history, and every attempt (refused ones included) is recorded.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import sys
+from collections.abc import Awaitable, Callable
+
+from redis.exceptions import RedisError
+
+from failclosed.core.db import DB_ERRORS, DirectSource
+from failclosed.core.redis_client import make_redis
+from failclosed.core.settings import Settings
+from failclosed.rails.kill_switch import (
+    KillMode,
+    KillSwitch,
+    KillSwitchConfirmationError,
+    KillSwitchWriteError,
+)
+
+Action = Callable[[KillSwitch, argparse.Namespace], Awaitable[int]]
+
+
+async def _status(switch: KillSwitch, _: argparse.Namespace) -> int:
+    live = await switch.mode()
+    durable = await switch.durable_state()
+    print(
+        json.dumps(
+            {
+                "effective_mode": live.value,
+                "durable_mode": durable.mode.value if durable else None,
+                "reason": durable.reason if durable else None,
+                "changed_by": durable.changed_by if durable else None,
+            }
+        )
+    )
+    return 0 if live is KillMode.CLEAR else 3
+
+
+async def _engage(switch: KillSwitch, args: argparse.Namespace) -> int:
+    await switch.engage(KillMode(args.mode), reason=args.reason, actor=args.actor)
+    print(f"kill switch engaged: {args.mode}")
+    return 0
+
+
+async def _clear(switch: KillSwitch, args: argparse.Namespace) -> int:
+    print("Type the confirmation phrase to clear the kill switch:", file=sys.stderr)
+    phrase = sys.stdin.readline().rstrip("\n")
+    await switch.clear(confirmation=phrase, actor=args.actor, reason=args.reason)
+    print("kill switch cleared")
+    return 0
+
+
+_UNREACHABLE: tuple[type[Exception], ...] = (*DB_ERRORS, RedisError)
+
+ACTIONS: dict[str, Action] = {"status": _status, "engage": _engage, "clear": _clear}
+
+
+def _parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="failclosed-kill-switch", description=__doc__)
+    parser.add_argument("--scope", default="global", help="switch scope (default: global)")
+    sub = parser.add_subparsers(dest="action", required=True)
+    sub.add_parser("status", help="print the effective and durable mode (exit 3 unless CLEAR)")
+    engage = sub.add_parser("engage", help="PAUSE or HALT every tool")
+    engage.add_argument("--mode", choices=[KillMode.PAUSE.value, KillMode.HALT.value], default="HALT")
+    clear = sub.add_parser("clear", help="resume (reads the confirmation phrase from stdin)")
+    for command in (engage, clear):
+        command.add_argument("--reason", required=True)
+        command.add_argument("--actor", required=True)
+    return parser
+
+
+async def _run(settings: Settings, args: argparse.Namespace) -> int:
+    db = DirectSource(
+        settings.database_url,
+        connect_timeout_s=settings.db_connect_timeout_s,
+        statement_timeout_s=settings.db_statement_timeout_s,
+    )
+    redis = make_redis(
+        settings.redis_url,
+        socket_timeout_s=settings.redis_socket_timeout_s,
+        connect_timeout_s=settings.redis_connect_timeout_s,
+    )
+    try:
+        switch = KillSwitch(
+            db,
+            redis,
+            confirmation_phrase=settings.kill_switch_confirmation,
+            timeout_s=settings.db_statement_timeout_s,
+            scope=args.scope,
+        )
+        return await ACTIONS[args.action](switch, args)
+    finally:
+        await redis.aclose()
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Run one kill switch action.
+
+    Args:
+        argv: Command-line arguments (defaults to ``sys.argv[1:]``).
+
+    Returns:
+        0 on success; 1 when a write failed or the clear was refused; 3 when ``status``
+        finds the switch engaged.
+    """
+    args = _parser().parse_args(argv)
+    try:
+        return asyncio.run(_run(Settings.from_env(), args))
+    except KillSwitchConfirmationError:
+        print(
+            "refused: confirmation phrase, actor or reason missing or wrong (attempt recorded)",
+            file=sys.stderr,
+        )
+        return 1
+    except KillSwitchWriteError as exc:
+        print(f"write failed, switch may be partially set: {exc}", file=sys.stderr)
+        return 1
+    except _UNREACHABLE as exc:
+        print(f"state unreachable ({type(exc).__name__}): nothing was changed", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":  # pragma: no cover
+    raise SystemExit(main())

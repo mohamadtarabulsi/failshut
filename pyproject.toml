@@ -23,12 +23,16 @@ dependencies = [
     "asyncpg>=0.29",
     "redis>=5.0",
     "httpx>=0.27",
-    # The 1.x line speaks MCP 2025-06-18 over streamable HTTP natively.
+    # 2.x negotiates several MCP revisions; the server pins 2025-06-18 (see mcp/guard.py).
     "mcp>=2.3,<3",
     "PyJWT[crypto]>=2.8",
     "starlette>=0.40",
     "uvicorn>=0.30",
 ]
+
+[project.scripts]
+failclosed-migrate = "failclosed.cli.migrate:main"
+failclosed-kill-switch = "failclosed.cli.kill_switch:main"
 
 [project.optional-dependencies]
 # Real provider. Everything else runs on FakeProvider with no API keys.

@@ -46,6 +46,25 @@ class Settings(BaseModel):
     # Optional real provider.
     anthropic_enabled: bool = False
 
+    # MCP server (illustrative, not production).
+    mcp_host: str = "127.0.0.1"
+    mcp_port: int = Field(default=8765, gt=0, lt=65536)
+    mcp_issuer: str = "failclosed-demo-issuer"
+    mcp_audience: str = "failclosed-mcp"
+    mcp_max_body_bytes: int = Field(default=65_536, gt=0)
+    mcp_tool_timeout_s: float = Field(default=5.0, gt=0)
+    mcp_token_max_lifetime_s: int = Field(default=3600, gt=0)
+    max_loss_limit_usd: Decimal = Decimal("25000")
+    # PEM file holding the token issuer's PUBLIC key. The private key never reaches the server.
+    mcp_public_key_file: str = ""
+    # Accepted ``Host`` headers, comma separated (DNS-rebinding protection).
+    mcp_allowed_hosts: str = "127.0.0.1:*,localhost:*"
+
+    # Kill switch: the exact phrase an operator types to clear it.
+    kill_switch_confirmation: str = Field(
+        default="I confirm the cause is fixed and it is safe to resume", min_length=8
+    )
+
     @classmethod
     def from_env(cls, environ: Mapping[str, str] | None = None) -> Settings:
         """Build settings from ``FAILCLOSED_*`` environment variables.

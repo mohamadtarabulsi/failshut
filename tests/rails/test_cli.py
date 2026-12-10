@@ -1,0 +1,122 @@
+"""Operator commands against the real database and Redis."""
+
+from __future__ import annotations
+
+import asyncio
+import io
+import json
+import uuid
+from collections.abc import Iterator
+
+import asyncpg
+import pytest
+import redis.asyncio as aioredis
+import structlog
+
+from failclosed.cli import kill_switch as cli
+from failclosed.cli import migrate
+from tests.conftest import CONNECT_TIMEOUT_S, DATABASE_URL, MIGRATIONS, REDIS_URL
+
+PHRASE = "resume: the drill is over and checked"
+
+
+@pytest.fixture(autouse=True)
+def default_logging() -> Iterator[None]:
+    yield
+    structlog.reset_defaults()
+
+
+@pytest.fixture
+def env(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("FAILCLOSED_DATABASE_URL", DATABASE_URL)
+    monkeypatch.setenv("FAILCLOSED_REDIS_URL", REDIS_URL)
+    monkeypatch.setenv("FAILCLOSED_KILL_SWITCH_CONFIRMATION", PHRASE)
+
+
+async def _cleanup(scope: str) -> list[str]:
+    conn = await asyncpg.connect(DATABASE_URL, timeout=CONNECT_TIMEOUT_S)
+    redis = aioredis.Redis.from_url(REDIS_URL, socket_timeout=1)
+    try:
+        events = await conn.fetch("SELECT action FROM kill_switch_events WHERE scope = $1 ORDER BY id", scope)
+        await conn.execute("DELETE FROM kill_switch_events WHERE scope = $1", scope)
+        await conn.execute("DELETE FROM kill_switch_state WHERE scope = $1", scope)
+        await redis.delete(f"failclosed:killswitch:{scope}")
+        return [row["action"] for row in events]
+    finally:
+        await redis.aclose()
+        await conn.close()
+
+
+async def _redis_mode(scope: str) -> str | None:
+    redis = aioredis.Redis.from_url(REDIS_URL, socket_timeout=1, decode_responses=True)
+    try:
+        value = await redis.get(f"failclosed:killswitch:{scope}")
+    finally:
+        await redis.aclose()
+    return None if value is None else str(value)
+
+
+def _run(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], argv: list[str], stdin: str = ""
+) -> tuple[int, str]:
+    monkeypatch.setattr("sys.stdin", io.StringIO(stdin))
+    code = cli.main(argv)
+    return code, capsys.readouterr().out
+
+
+@pytest.mark.usefixtures("env")
+def test_kill_switch_cli_round_trip(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    scope = f"cli-{uuid.uuid4().hex[:8]}"
+    base = ["--scope", scope]
+    try:
+        code, out = _run(monkeypatch, capsys, [*base, "status"])
+        assert code == 3, "a scope with no durable row reads as HALT"
+        assert json.loads(out)["effective_mode"] == "HALT"
+
+        assert (
+            _run(
+                monkeypatch,
+                capsys,
+                [*base, "engage", "--mode", "PAUSE", "--reason", "drill", "--actor", "ops"],
+            )[0]
+            == 0
+        )
+        assert json.loads(_run(monkeypatch, capsys, [*base, "status"])[1])["effective_mode"] == "PAUSE"
+
+        wrong = ["clear", "--reason", "drill over", "--actor", "ops"]
+        assert _run(monkeypatch, capsys, [*base, *wrong], stdin="yes\n")[0] == 1
+        assert _run(monkeypatch, capsys, [*base, *wrong], stdin=PHRASE + "\n")[0] == 0
+        code, out = _run(monkeypatch, capsys, [*base, "status"])
+        assert code == 0
+        assert json.loads(out)["durable_mode"] == "CLEAR"
+    finally:
+        actions = asyncio.run(_cleanup(scope))
+    assert actions == ["engage", "clear_refused", "clear"]
+
+
+@pytest.mark.usefixtures("env")
+def test_engage_still_stops_tools_while_postgres_is_down(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    scope = f"cli-{uuid.uuid4().hex[:8]}"
+    monkeypatch.setenv("FAILCLOSED_DATABASE_URL", "postgresql://nobody:nothing@localhost:1/none")
+    monkeypatch.setenv("FAILCLOSED_DB_CONNECT_TIMEOUT_S", "0.5")
+    try:
+        code = cli.main(["--scope", scope, "engage", "--reason", "db down", "--actor", "ops"])
+        assert code == 1
+        assert "partially set" in capsys.readouterr().err
+        code, _ = _run(monkeypatch, capsys, ["--scope", scope, "status"])
+        assert code == 1, "status cannot read the durable row, so it reports failure"
+    finally:
+        monkeypatch.setenv("FAILCLOSED_DATABASE_URL", DATABASE_URL)
+        live = asyncio.run(_redis_mode(scope))
+        asyncio.run(_cleanup(scope))
+    assert live == "HALT", "Redis was written first, so every tool already refuses"
+
+
+@pytest.mark.usefixtures("env")
+def test_migrate_cli_is_idempotent(capsys: pytest.CaptureFixture[str]) -> None:
+    assert migrate.main(["--dir", str(MIGRATIONS)]) == 0
+    assert "applied 0 migration(s)" in capsys.readouterr().out
