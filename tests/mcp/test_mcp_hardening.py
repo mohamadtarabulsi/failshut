@@ -13,10 +13,10 @@ import pytest
 import redis.asyncio as aioredis
 from pydantic import BaseModel, ConfigDict
 
-from failclosed.core.db import SingleConnectionSource
-from failclosed.mcp import guard
-from failclosed.mcp.tools import TOOLS, ToolDeps, ToolOutput, ToolSpec
-from failclosed.rails.kill_switch import KillMode
+from agentfuse.core.db import SingleConnectionSource
+from agentfuse.mcp import guard
+from agentfuse.mcp.tools import TOOLS, ToolDeps, ToolOutput, ToolSpec
+from agentfuse.rails.kill_switch import KillMode
 from tests.mcp.harness import Harness, running_server, seed_tenants
 from tests.mcp.test_mcp_server import initialize, post, structured
 

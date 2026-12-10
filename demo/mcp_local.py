@@ -16,20 +16,20 @@ import uvicorn
 from mcp.client import Client
 from mcp.client.streamable_http import streamable_http_client
 
+from agentfuse.core.clock import Clock
+from agentfuse.core.db import ConnectionSource
+from agentfuse.core.settings import DEFAULT_APP_ROLE
+from agentfuse.mcp.audit import ToolAudit
+from agentfuse.mcp.auth import TokenVerifier
+from agentfuse.mcp.keys import KeyPair, generate_keypair, issue_token
+from agentfuse.mcp.repository import TenantRepository
+from agentfuse.mcp.server import ServerDeps, build_app
+from agentfuse.mcp.tools import BUILTIN_SCOPES, ToolDeps
+from agentfuse.rails.kill_switch import KillSwitch
 from demo.synthetic_market import SyntheticMarket
-from failclosed.core.clock import Clock
-from failclosed.core.db import ConnectionSource
-from failclosed.core.settings import DEFAULT_APP_ROLE
-from failclosed.mcp.audit import ToolAudit
-from failclosed.mcp.auth import TokenVerifier
-from failclosed.mcp.keys import KeyPair, generate_keypair, issue_token
-from failclosed.mcp.repository import TenantRepository
-from failclosed.mcp.server import ServerDeps, build_app
-from failclosed.mcp.tools import BUILTIN_SCOPES, ToolDeps
-from failclosed.rails.kill_switch import KillSwitch
 
-ISSUER = "failclosed-demo-issuer"
-AUDIENCE = "failclosed-mcp"
+ISSUER = "agentfuse-demo-issuer"
+AUDIENCE = "agentfuse-mcp"
 
 
 @dataclass(frozen=True)
@@ -97,7 +97,7 @@ async def local_server(
         key_prefix: Redis namespace for the kill switch.
         confirmation_phrase: Phrase that clears the kill switch.
         clock: Time source.
-        app_role: The role tenant reads run as (``FAILCLOSED_DB_APP_ROLE``).
+        app_role: The role tenant reads run as (``AGENTFUSE_DB_APP_ROLE``).
 
     Yields:
         The running server.

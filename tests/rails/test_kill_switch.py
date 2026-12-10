@@ -8,10 +8,10 @@ import pytest
 import redis.asyncio as aioredis
 from structlog.testing import capture_logs
 
-from failclosed.core.clock import ManualClock
-from failclosed.core.db import SingleConnectionSource
-from failclosed.core.settings import Settings
-from failclosed.rails.kill_switch import (
+from agentfuse.core.clock import ManualClock
+from agentfuse.core.db import SingleConnectionSource
+from agentfuse.core.settings import Settings
+from agentfuse.rails.kill_switch import (
     KillMode,
     KillSwitch,
     KillSwitchConfirmationError,
@@ -196,7 +196,7 @@ async def test_a_switch_from_settings_reads_the_key_the_cli_and_the_server_write
     settings = Settings(
         redis_key_prefix=key_prefix, kill_switch_confirmation=PHRASE, db_statement_timeout_s=2
     )
-    operator = switch(db, redis, key_prefix, clock)  # what failclosed-kill-switch builds
+    operator = switch(db, redis, key_prefix, clock)  # what agentfuse-kill-switch builds
     await operator.engage(KillMode.HALT, reason="agent looping", actor="ops@example.com")
     own = KillSwitch.from_settings(settings, db, redis, clock=clock)
     assert own.redis_key == f"{key_prefix}:killswitch:global"

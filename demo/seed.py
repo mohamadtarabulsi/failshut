@@ -7,7 +7,7 @@ from decimal import Decimal
 
 import asyncpg
 
-from failclosed.core.settings import Settings
+from agentfuse.core.settings import Settings
 
 TENANT_A = "ACCT-DEMO-0001"
 TENANT_B = "ACCT-DEMO-0002"

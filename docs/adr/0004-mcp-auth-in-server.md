@@ -1,7 +1,7 @@
 # 0004. The MCP server verifies its own tokens and takes the tenant from them
 
 - Status: accepted
-- Code: `src/failclosed/mcp/{guard,auth,config,app,server,params,tools,repository}.py`, `tests/mcp/`, `tests/infra/test_rls.py`
+- Code: `src/agentfuse/mcp/{guard,auth,config,app,server,params,tools,repository}.py`, `tests/mcp/`, `tests/infra/test_rls.py`
 
 ## Context
 
@@ -40,7 +40,7 @@ another tenant's data.
   with neither privilege. Roles are cluster-wide, so the migration refuses to reuse an
   existing app role that has `SUPERUSER`, `BYPASSRLS` or `LOGIN`, every read checks
   `row_security_active()` for both tables after switching role and refuses if it is off,
-  and the role is a setting (`FAILCLOSED_DB_APP_ROLE`): a member of one deployment's role
+  and the role is a setting (`AGENTFUSE_DB_APP_ROLE`): a member of one deployment's role
   could read the tenant tables of every database that granted it, so deployments that
   share a cluster name one each.
 - **Closed-set arguments.** Each tool has a pydantic model with `extra="forbid"`, strict

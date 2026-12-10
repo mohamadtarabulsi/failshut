@@ -7,11 +7,11 @@ from decimal import Decimal
 import httpx
 import redis.asyncio as aioredis
 
+from agentfuse.core.clock import ManualClock
+from agentfuse.core.db import SingleConnectionSource
+from agentfuse.llm.errors import ProviderUnavailableError
 from demo.llm_stack import build_gateway, with_cap
 from demo.serve_gateway import MAX_BODY_BYTES, build_app
-from failclosed.core.clock import ManualClock
-from failclosed.core.db import SingleConnectionSource
-from failclosed.llm.errors import ProviderUnavailableError
 
 
 async def test_gateway_service_serves_falls_back_and_refuses(

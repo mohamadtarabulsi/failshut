@@ -17,20 +17,20 @@ import uvicorn
 from mcp.client import Client
 from mcp.client.streamable_http import streamable_http_client
 
+from agentfuse.core.clock import ManualClock
+from agentfuse.core.db import ConnectionSource
+from agentfuse.mcp.audit import ToolAudit
+from agentfuse.mcp.auth import TokenVerifier
+from agentfuse.mcp.guard import ProtectedResource
+from agentfuse.mcp.keys import KeyPair, generate_keypair, issue_token
+from agentfuse.mcp.repository import APP_ROLE, TenantRepository
+from agentfuse.mcp.server import ServerDeps, build_app
+from agentfuse.mcp.tools import BUILTIN_SCOPES, TOOLS, ToolDeps, ToolSpec
+from agentfuse.rails.kill_switch import KillSwitch
 from demo.synthetic_market import SyntheticMarket
-from failclosed.core.clock import ManualClock
-from failclosed.core.db import ConnectionSource
-from failclosed.mcp.audit import ToolAudit
-from failclosed.mcp.auth import TokenVerifier
-from failclosed.mcp.guard import ProtectedResource
-from failclosed.mcp.keys import KeyPair, generate_keypair, issue_token
-from failclosed.mcp.repository import APP_ROLE, TenantRepository
-from failclosed.mcp.server import ServerDeps, build_app
-from failclosed.mcp.tools import BUILTIN_SCOPES, TOOLS, ToolDeps, ToolSpec
-from failclosed.rails.kill_switch import KillSwitch
 
-ISSUER = "failclosed-test-issuer"
-AUDIENCE = "failclosed-mcp"
+ISSUER = "agentfuse-test-issuer"
+AUDIENCE = "agentfuse-mcp"
 PHRASE = "resume: cause understood and fixed"
 BODY_CAP = 16_384
 TENANT_A = "ACCT-DEMO-0001"

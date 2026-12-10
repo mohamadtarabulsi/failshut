@@ -12,10 +12,10 @@ from pathlib import Path
 
 import pytest
 
-from failclosed.tools import pit_scan as pit
+from agentfuse.tools import pit_scan as pit
 from tests.conftest import ROOT
 
-CONFIG = '[tool.failclosed.pit]\ntables = ["pit_observations"]\npaths = ["src"]\n'
+CONFIG = '[tool.agentfuse.pit]\ntables = ["pit_observations"]\npaths = ["src"]\n'
 BOTH = "event_time <= $1 AND knowledge_time <= $1"
 READ = "SELECT value FROM pit_observations"
 NO_EVENT = "reads pit_observations without event_time <= asof"
@@ -102,7 +102,7 @@ def test_writes_and_exemptions_are_not_reads(scan: Scan) -> None:
 
 
 def test_bad_config_or_unparsable_source_exits_2(tmp_path: Path) -> None:
-    (tmp_path / "pyproject.toml").write_text("[tool.failclosed.pit]\ntables = []\n")
+    (tmp_path / "pyproject.toml").write_text("[tool.agentfuse.pit]\ntables = []\n")
     assert pit.main(["--repo", str(tmp_path)]) == 2
     (tmp_path / "pyproject.toml").write_text(CONFIG)
     (tmp_path / "src").mkdir()
@@ -675,7 +675,7 @@ def test_a_constant_bound_again_is_an_interpolation(scan: Scan, shadow: str) -> 
 def test_the_repository_read_path_is_checked_not_exempted(scan: Scan) -> None:
     # asof_latest_sql interpolates a validated table name. The scan must see that
     # read: green as shipped, red as soon as either bound is removed.
-    source = (ROOT / "src" / "failclosed" / "pit" / "asof.py").read_text()
+    source = (ROOT / "src" / "agentfuse" / "pit" / "asof.py").read_text()
     line = next(
         n for n, text in enumerate(source.splitlines(), 1) if "FROM {plain_identifier(table)}" in text
     )
@@ -846,7 +846,7 @@ def test_python_pragma_needs_a_reason(scan: Scan) -> None:
 def test_excluded_and_environment_directories_are_skipped(scan: Scan) -> None:
     leak = 'Q = "SELECT * FROM pit_observations"\n'
     config = (
-        '[tool.failclosed.pit]\ntables = ["pit_observations"]\n'
+        '[tool.agentfuse.pit]\ntables = ["pit_observations"]\n'
         'paths = [".", "build/checked"]\nexclude = ["src/legacy/*"]\n'
     )
     files = {
@@ -894,8 +894,8 @@ def test_default_column_names_are_configurable(scan: Scan) -> None:
 
 def test_columns_can_be_set_per_table(scan: Scan) -> None:
     config = (
-        '[tool.failclosed.pit]\ntables = ["pit_observations", "prices_bt"]\npaths = ["src"]\n'
-        '[tool.failclosed.pit.columns]\nprices_bt = ["valid_from", "recorded_at"]\n'
+        '[tool.agentfuse.pit]\ntables = ["pit_observations", "prices_bt"]\npaths = ["src"]\n'
+        '[tool.agentfuse.pit.columns]\nprices_bt = ["valid_from", "recorded_at"]\n'
     )
     code = f"""
     PRICES = "SELECT * FROM prices_bt WHERE valid_from <= $1 AND recorded_at <= $1"
@@ -924,9 +924,9 @@ def test_columns_can_be_set_per_table(scan: Scan) -> None:
         'event_column = "valid from"\n',
         'event_column = "knowledge_time"\n',
         "exclude = [1]\n",
-        '[tool.failclosed.pit.columns]\nprices_bt = ["valid_from", "recorded_at"]\n',
-        '[tool.failclosed.pit.columns]\npit_observations = ["valid_from"]\n',
-        '[tool.failclosed.pit.columns]\npit_observations = ["valid_from", "VALID_FROM"]\n',
+        '[tool.agentfuse.pit.columns]\nprices_bt = ["valid_from", "recorded_at"]\n',
+        '[tool.agentfuse.pit.columns]\npit_observations = ["valid_from"]\n',
+        '[tool.agentfuse.pit.columns]\npit_observations = ["valid_from", "VALID_FROM"]\n',
     ],
     ids=[
         "unknown key",
@@ -945,8 +945,8 @@ def test_malformed_settings_exit_2(scan: Scan, extra: str) -> None:
 @pytest.mark.parametrize(
     "config",
     [
-        '[tool.failclosed.pit]\ntables = []\npaths = ["src"]\n',
-        '[tool.failclosed.pit]\ntables = ["pit_observations"]\npaths = []\n',
+        '[tool.agentfuse.pit]\ntables = []\npaths = ["src"]\n',
+        '[tool.agentfuse.pit]\ntables = ["pit_observations"]\npaths = []\n',
         CONFIG + 'columns = ["pit_observations"]\n',
     ],
     ids=["no tables", "no paths", "columns is not a table"],
@@ -1183,7 +1183,7 @@ def test_a_configured_path_that_does_not_exist_exits_2(
 
 
 def test_configured_files_must_be_python_or_sql(scan: Scan) -> None:
-    config = '[tool.failclosed.pit]\ntables = ["pit_observations"]\npaths = ["notes.txt"]\n'
+    config = '[tool.agentfuse.pit]\ntables = ["pit_observations"]\npaths = ["notes.txt"]\n'
     assert scan({"notes.txt": "x = 1\n"}, config) == (2, [])
 
 

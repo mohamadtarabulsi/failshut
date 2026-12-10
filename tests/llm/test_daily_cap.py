@@ -9,12 +9,12 @@ import pytest
 import redis.asyncio as aioredis
 from structlog.testing import capture_logs
 
-from failclosed.core.clock import ManualClock
-from failclosed.core.db import SingleConnectionSource
-from failclosed.core.redis_atomic import COUNTED_SUFFIX, CappedCounter
-from failclosed.llm.daily_cap import DailyCap
-from failclosed.llm.errors import DailyCapReachedError, DailyCapUnavailableError
-from failclosed.llm.ledger import CostLedger, LedgerHold
+from agentfuse.core.clock import ManualClock
+from agentfuse.core.db import SingleConnectionSource
+from agentfuse.core.redis_atomic import COUNTED_SUFFIX, CappedCounter
+from agentfuse.llm.daily_cap import DailyCap
+from agentfuse.llm.errors import DailyCapReachedError, DailyCapUnavailableError
+from agentfuse.llm.ledger import CostLedger, LedgerHold
 
 
 def make(client: aioredis.Redis, prefix: str, clock: ManualClock, cap: str = "1.00") -> DailyCap:

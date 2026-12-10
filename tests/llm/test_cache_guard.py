@@ -2,8 +2,8 @@
 
 import pytest
 
-from failclosed.llm.cache_guard import LIVE_DATA_KINDS, StaticBlockRegistry, build_cached_prefix
-from failclosed.llm.errors import CacheGuardError
+from agentfuse.llm.cache_guard import LIVE_DATA_KINDS, StaticBlockRegistry, build_cached_prefix
+from agentfuse.llm.errors import CacheGuardError
 
 POLICY = "You are a careful assistant. Answer only from the supplied material."
 FORMAT = "Reply in plain English, at most three sentences."

@@ -3,7 +3,7 @@
 ``POST /v1/complete`` with ``{"prompt": "...", "max_output_tokens": 200}`` returns the
 served model, the cost and the fallback trail; a refusal is a 503 carrying a stable
 reason code. ``GET /healthz`` reports liveness. The bind address comes from
-``FAILCLOSED_GATEWAY_HOST`` and ``FAILCLOSED_GATEWAY_PORT``; limits come from settings
+``AGENTFUSE_GATEWAY_HOST`` and ``AGENTFUSE_GATEWAY_PORT``; limits come from settings
 and are illustrative, not production. The gateway itself is the library's
 ``create_gateway``; only the two scripted providers are demo parts.
 """
@@ -19,13 +19,13 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
+from agentfuse.core.logging import configure_logging
+from agentfuse.core.settings import Settings
+from agentfuse.llm.errors import GatewayRefusedError
+from agentfuse.llm.gateway import Gateway
+from agentfuse.llm.providers.fake import FakeProvider
+from agentfuse.llm.stack import create_gateway
 from demo.llm_stack import MODELS, TIERS, ask, demo_blocks
-from failclosed.core.logging import configure_logging
-from failclosed.core.settings import Settings
-from failclosed.llm.errors import GatewayRefusedError
-from failclosed.llm.gateway import Gateway
-from failclosed.llm.providers.fake import FakeProvider
-from failclosed.llm.stack import create_gateway
 
 MAX_BODY_BYTES = 16_384
 

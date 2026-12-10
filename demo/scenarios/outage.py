@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
+from agentfuse.llm.circuit_breaker import BreakerState
+from agentfuse.llm.errors import ProviderUnavailableError
 from demo.llm_stack import ask, build_gateway
 from demo.scenarios import DemoContext, expect
-from failclosed.llm.circuit_breaker import BreakerState
-from failclosed.llm.errors import ProviderUnavailableError
 
 TITLE = "Provider outage: fallback, then the breaker stops calling the dead provider"
 

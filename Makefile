@@ -17,10 +17,10 @@ endif
 
 export HOST_PORT_POSTGRES ?= 5432
 export HOST_PORT_REDIS ?= 6379
-export FAILCLOSED_DATABASE_URL ?= postgresql://failclosed:failclosed@localhost:$(HOST_PORT_POSTGRES)/failclosed
-export FAILCLOSED_REDIS_URL ?= redis://localhost:$(HOST_PORT_REDIS)/0
-export FAILCLOSED_TEST_DATABASE_URL ?= postgresql://failclosed:failclosed@localhost:$(HOST_PORT_POSTGRES)/failclosed_test
-export FAILCLOSED_TEST_REDIS_URL ?= redis://localhost:$(HOST_PORT_REDIS)/15
+export AGENTFUSE_DATABASE_URL ?= postgresql://agentfuse:agentfuse@localhost:$(HOST_PORT_POSTGRES)/agentfuse
+export AGENTFUSE_REDIS_URL ?= redis://localhost:$(HOST_PORT_REDIS)/0
+export AGENTFUSE_TEST_DATABASE_URL ?= postgresql://agentfuse:agentfuse@localhost:$(HOST_PORT_POSTGRES)/agentfuse_test
+export AGENTFUSE_TEST_REDIS_URL ?= redis://localhost:$(HOST_PORT_REDIS)/15
 
 .PHONY: help install up down test lint typecheck pit-check mutation mutation-selftest licenses secrets demo demo-logs check
 
@@ -52,16 +52,19 @@ typecheck: ## mypy --strict
 	$(PYTHON) -m mypy
 
 pit-check: ## Every read of a point-in-time table bounds both time axes
-	$(PYTHON) -m failclosed.tools.pit_scan
+	$(PYTHON) -m agentfuse.tools.pit_scan
 
 mutation: ## Mutation gate on lines changed since BASE (default origin/main)
-	$(PYTHON) -m failclosed.tools.mutation_gate --base $(BASE)
+	$(PYTHON) -m agentfuse.tools.mutation_gate --base $(BASE)
 
 mutation-selftest: ## Show the gate going red on an unpinned guard
 	$(PYTHON) tools/mutation_selftest.py
 
-licenses: ## Fail on any non-permissive dependency licence
-	$(PYTHON) -m piplicenses --partial-match --allow-only="MIT;BSD;Apache;PSF;ISC;MPL-2.0;Mozilla Public License 2.0"
+licenses: ## Fail on a dependency licence that is not permissive (two named MPL-2.0 exceptions)
+	$(PYTHON) -m piplicenses --partial-match --ignore-packages certifi pathspec \
+	  --allow-only="MIT;BSD;Apache;PSF;ISC"
+	$(PYTHON) -m piplicenses --partial-match --packages certifi pathspec \
+	  --allow-only="MPL-2.0;Mozilla Public License 2.0"
 
 secrets: ## gitleaks over the working tree and the git history (8.19+; older versions use detect)
 	@if gitleaks dir --help >/dev/null 2>&1; then \

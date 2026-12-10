@@ -20,14 +20,14 @@ from typing import Any
 
 import pytest
 
-from failclosed.tools import mutation_gate as gate
+from agentfuse.tools import mutation_gate as gate
 
 PYPROJECT = """
 [tool.pytest.ini_options]
 pythonpath = ["src"]
 asyncio_default_fixture_loop_scope = "function"
 
-[tool.failclosed.mutation]
+[tool.agentfuse.mutation]
 src_paths = ["src"]
 test_paths = ["tests"]
 test_command = ["python", "-m", "pytest", "-x", "-q", "-p", "no:cacheprovider"]
@@ -672,7 +672,7 @@ def settings_dir(tmp_path: Path, **overrides: str | None) -> Path:
     (tmp_path / "tests" / "test_x.py").write_text("def test_x():\n    pass\n")
     section = {**VALID_SECTION, **overrides}
     lines = [f"{key} = {value}" for key, value in section.items() if value is not None]
-    (tmp_path / "pyproject.toml").write_text("[tool.failclosed.mutation]\n" + "\n".join(lines) + "\n")
+    (tmp_path / "pyproject.toml").write_text("[tool.agentfuse.mutation]\n" + "\n".join(lines) + "\n")
     return tmp_path
 
 
@@ -710,7 +710,7 @@ def settings_dir(tmp_path: Path, **overrides: str | None) -> Path:
     ],
 )
 def test_settings_are_validated(tmp_path: Path, key: str, value: str | None, named: str) -> None:
-    with pytest.raises(gate.Undecidable, match=r"\[tool\.failclosed\.mutation\]") as refused:
+    with pytest.raises(gate.Undecidable, match=r"\[tool\.agentfuse\.mutation\]") as refused:
         gate.load_settings(settings_dir(tmp_path, **{key: value}))
     assert named in str(refused.value)
 
@@ -1258,9 +1258,9 @@ def test_missing_coverage_is_undecidable(
     code, out = run_gate(repo, capsys)
     assert code == 2, out
     assert "UNDECIDABLE: coverage is not importable" in out
-    # The PyPI project named failclosed is another one: the hint names coverage itself.
+    # agentfuse is not on PyPI: the hint names coverage itself, never agentfuse[gate].
     assert "pip install 'coverage[toml]>=7.5'" in out
-    assert "failclosed[gate]" not in out
+    assert "agentfuse[gate]" not in out
 
 
 def test_help_explains_every_option(capsys: pytest.CaptureFixture[str]) -> None:
@@ -1304,7 +1304,7 @@ def test_an_output_encoding_without_the_characters_still_reports(
 def test_a_report_nobody_reads_is_undecidable(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # As with `failclosed-mutation-gate | head -0`. Before, printing the first result
+    # As with `agentfuse-mutation-gate | head -0`. Before, printing the first result
     # raised BrokenPipeError: a green run exited 1, which the contract reads as red.
     class ClosedPipe(io.StringIO):
         def write(self, _: str) -> int:
@@ -1325,12 +1325,12 @@ def test_the_gate_imports_only_the_standard_library() -> None:
     probe = (
         "import sys\n"
         "before = set(sys.modules)\n"
-        "import failclosed.tools.mutation_gate\n"
+        "import agentfuse.tools.mutation_gate\n"
         "print(' '.join(sorted({m.split('.')[0] for m in set(sys.modules) - before})))\n"
     )
     done = subprocess.run([sys.executable, "-c", probe], check=True, capture_output=True, text=True)
     imported = set(done.stdout.split())
-    assert imported - set(sys.stdlib_module_names) == {"failclosed"}
+    assert imported - set(sys.stdlib_module_names) == {"agentfuse"}
 
 
 # --------------------------------------------------------------------------- processes
@@ -1442,7 +1442,7 @@ def test_sigterm_kills_the_running_tests_and_removes_the_copy(tmp_path: Path, pi
     command = [
         sys.executable,
         "-m",
-        "failclosed.tools.mutation_gate",
+        "agentfuse.tools.mutation_gate",
         "--repo",
         str(repo),
         "--base",
@@ -1559,20 +1559,20 @@ def test_a_run_cut_short_kills_its_group_and_stops_the_container(tmp_path: Path,
 
 
 def test_runner_image_wraps_each_command_in_docker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("FAILCLOSED_TEST_DATABASE_URL", "postgresql://localhost/x")
+    monkeypatch.setenv("AGENTFUSE_TEST_DATABASE_URL", "postgresql://localhost/x")
     monkeypatch.setenv("UNRELATED_TOKEN", "never-forwarded")
     settings = gate.Settings(
-        ("src",), ("tests",), ("python", "-m", "pytest"), 60, runner_image="failclosed-test:local"
+        ("src",), ("tests",), ("python", "-m", "pytest"), 60, runner_image="agentfuse-test:local"
     )
     command = gate.build_command(settings, tmp_path, ["-m", "pytest"], import_roots=("src", "."))
     assert command[:2] == ["docker", "run"]
-    assert command[-4:] == ["failclosed-test:local", "python", "-m", "pytest"]
+    assert command[-4:] == ["agentfuse-test:local", "python", "-m", "pytest"]
     assert f"{tmp_path}:/work" in command
     forwarded = [command[i + 1] for i, part in enumerate(command) if part == "-e"]
-    assert "FAILCLOSED_TEST_DATABASE_URL" in forwarded
+    assert "AGENTFUSE_TEST_DATABASE_URL" in forwarded
     assert "PYTHONPATH=/work/src:/work" in forwarded, "container paths, not host paths"
     names = [name for name in forwarded if "=" not in name]
-    assert all(name.startswith("FAILCLOSED_") for name in names)
+    assert all(name.startswith("AGENTFUSE_") for name in names)
     assert "UNRELATED_TOKEN" not in " ".join(command)
     assert "postgresql://localhost/x" not in command, "values come from the environment, not argv"
 
@@ -1628,7 +1628,7 @@ def test_runner_image_runs_every_command_in_the_container(
     monkeypatch.setenv("PATH", f"{shim_dir}{os.pathsep}{os.environ['PATH']}")
     container_root = tmp_path / "container" / "work"
     monkeypatch.setattr(gate, "CONTAINER_ROOT", str(container_root))
-    monkeypatch.setenv("FAILCLOSED_GATE_SAMPLE", "forwarded")
+    monkeypatch.setenv("AGENTFUSE_GATE_SAMPLE", "forwarded")
     monkeypatch.setenv("UNRELATED_SAMPLE", "kept out")
     # The tests prove what reached the container: the forwarded variable, nothing else of
     # the gate's environment, and the copy (not the host path) first on the import path.
@@ -1638,7 +1638,7 @@ def test_runner_image_runs_every_command_in_the_container(
         import bank
 
         def test_ran_in_the_container():
-            assert os.environ.get("FAILCLOSED_GATE_SAMPLE") == "forwarded"
+            assert os.environ.get("AGENTFUSE_GATE_SAMPLE") == "forwarded"
             assert "UNRELATED_SAMPLE" not in os.environ
             assert bank.__file__.startswith({str(container_root)!r})
         """
@@ -1651,7 +1651,7 @@ def test_runner_image_runs_every_command_in_the_container(
     assert len(runs) == 9, "pytest --help, baseline, three mutants run twice each, one clean re-run"
     for run in runs:
         assert run[:2] == ["run", "--rm"]
-        forwarded = run.index("FAILCLOSED_GATE_SAMPLE")
+        forwarded = run.index("AGENTFUSE_GATE_SAMPLE")
         assert run[forwarded - 1] == "-e", "forwarded by name; docker reads the value"
         after_image = run[run.index("sample-test:local") + 1 :]
         assert after_image[0] == "python"

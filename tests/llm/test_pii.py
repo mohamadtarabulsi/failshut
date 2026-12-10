@@ -11,8 +11,8 @@ from decimal import Decimal
 
 import pytest
 
-from failclosed.llm import pii
-from failclosed.llm.pii import MAX_DEPTH, MAX_SCRUB_CHARS, luhn_valid, scrub, scrub_text
+from agentfuse.llm import pii
+from agentfuse.llm.pii import MAX_DEPTH, MAX_SCRUB_CHARS, luhn_valid, scrub, scrub_text
 
 CARD_TEST = "4111" + "1111" * 3  # the standard Luhn-valid test card number
 SECOND_CARD = "55" + "0" * 13 + "4"  # Luhn-valid test numbers of other networks

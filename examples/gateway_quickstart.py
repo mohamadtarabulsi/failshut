@@ -2,12 +2,12 @@
 
 Apply the schema once, then run against your own Postgres and Redis::
 
-    failclosed-migrate
+    agentfuse-migrate
     python examples/gateway_quickstart.py
 
-Both read ``FAILCLOSED_DATABASE_URL`` and ``FAILCLOSED_REDIS_URL``. Replace ``EchoProvider``
+Both read ``AGENTFUSE_DATABASE_URL`` and ``AGENTFUSE_REDIS_URL``. Replace ``EchoProvider``
 with your adapter: anything with a ``name`` and an async ``complete`` works, such as
-``failclosed.llm.providers.anthropic.AnthropicProvider`` (the ``anthropic`` extra).
+``agentfuse.llm.providers.anthropic.AnthropicProvider`` (the ``anthropic`` extra).
 Prices and limits here are placeholders: illustrative, not production.
 """
 
@@ -17,8 +17,8 @@ import asyncio
 import sys
 from decimal import Decimal
 
-from failclosed.core import Settings, configure_logging
-from failclosed.llm import (
+from agentfuse.core import Settings, configure_logging
+from agentfuse.llm import (
     GatewayRefusedError,
     GatewayResponse,
     LLMRequest,
@@ -81,7 +81,7 @@ async def run(settings: Settings) -> GatewayResponse:
     """Wire the gateway from settings, make one call and show what happened.
 
     Args:
-        settings: Process settings (``FAILCLOSED_*``).
+        settings: Process settings (``AGENTFUSE_*``).
 
     Returns:
         The gateway's response.

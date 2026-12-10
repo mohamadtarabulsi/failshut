@@ -17,14 +17,14 @@ import redis.asyncio as aioredis
 from pydantic import ValidationError
 from structlog.testing import capture_logs
 
-from failclosed.core.clock import ManualClock
-from failclosed.core.db import PoolSource, SingleConnectionSource, create_pool
-from failclosed.core.decimal_money import usd_to_micros
-from failclosed.llm import gateway as gateway_module
-from failclosed.llm.budgets import BudgetAlert
-from failclosed.llm.circuit_breaker import BreakerState
-from failclosed.llm.daily_cap import Reservation
-from failclosed.llm.errors import (
+from agentfuse.core.clock import ManualClock
+from agentfuse.core.db import PoolSource, SingleConnectionSource, create_pool
+from agentfuse.core.decimal_money import usd_to_micros
+from agentfuse.llm import gateway as gateway_module
+from agentfuse.llm.budgets import BudgetAlert
+from agentfuse.llm.circuit_breaker import BreakerState
+from agentfuse.llm.daily_cap import Reservation
+from agentfuse.llm.errors import (
     CacheGuardError,
     DailyCapUnavailableError,
     DuplicateRequestError,
@@ -37,18 +37,18 @@ from failclosed.llm.errors import (
     SpendCapEngagedError,
     UnknownTierError,
 )
-from failclosed.llm.ledger import CostLedger, LedgerHold
-from failclosed.llm.pii import ScrubReport, scrub_text
-from failclosed.llm.pricing import LongContextPrice, ModelPrice, cost_usd
-from failclosed.llm.providers.fake import (
+from agentfuse.llm.ledger import CostLedger, LedgerHold
+from agentfuse.llm.pii import ScrubReport, scrub_text
+from agentfuse.llm.pricing import LongContextPrice, ModelPrice, cost_usd
+from agentfuse.llm.providers.fake import (
     FakeFailure,
     FakeHang,
     FakeReply,
     estimate_tokens,
     request_input_tokens,
 )
-from failclosed.llm.spend_cap import CLEAR, SpendCapGuard
-from failclosed.llm.types import LLMRequest, Message, ProviderRequest, ProviderResponse, Usage
+from agentfuse.llm.spend_cap import CLEAR, SpendCapGuard
+from agentfuse.llm.types import LLMRequest, Message, ProviderRequest, ProviderResponse, Usage
 from tests.llm.stack import PRICE, ask, build_stack
 
 Fixtures = tuple[SingleConnectionSource, aioredis.Redis, str, ManualClock]

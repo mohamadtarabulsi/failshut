@@ -6,10 +6,10 @@ import json
 
 from mcp import types
 
+from agentfuse.rails.kill_switch import KillMode, KillSwitchConfirmationError
 from demo.mcp_local import local_server
 from demo.scenarios import CONFIRMATION, DemoContext, expect
 from demo.seed import TENANT_A, seed
-from failclosed.rails.kill_switch import KillMode, KillSwitchConfirmationError
 
 TITLE = "Kill switch: HALT makes every MCP tool refuse"
 

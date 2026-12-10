@@ -6,11 +6,11 @@ from decimal import Decimal
 import pytest
 from pydantic import ValidationError
 
-from failclosed.core.db import SingleConnectionSource
-from failclosed.llm.budgets import BudgetAlert, BudgetMonitor
-from failclosed.llm.ledger import CostLedger, LedgerEntry, month_bounds
-from failclosed.llm.pricing import LongContextPrice, ModelPrice, cost_usd, worst_case_cost_usd
-from failclosed.llm.types import Usage
+from agentfuse.core.db import SingleConnectionSource
+from agentfuse.llm.budgets import BudgetAlert, BudgetMonitor
+from agentfuse.llm.ledger import CostLedger, LedgerEntry, month_bounds
+from agentfuse.llm.pricing import LongContextPrice, ModelPrice, cost_usd, worst_case_cost_usd
+from agentfuse.llm.types import Usage
 
 PRICE = ModelPrice(
     input_per_mtok=Decimal("3.00"),

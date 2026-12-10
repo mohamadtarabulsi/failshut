@@ -6,17 +6,17 @@ from datetime import datetime
 import asyncpg
 import pytest
 
-from failclosed.core.clock import ManualClock
-from failclosed.core.db import SingleConnectionSource
-from failclosed.llm.circuit_breaker import (
+from agentfuse.core.clock import ManualClock
+from agentfuse.core.db import SingleConnectionSource
+from agentfuse.llm.circuit_breaker import (
     BreakerConfig,
     BreakerRegistry,
     BreakerState,
     CircuitBreaker,
     TransitionEvent,
 )
-from failclosed.llm.errors import BreakerOpenError, ProviderUnavailableError, ProviderValidationError
-from failclosed.llm.telemetry import BoundedTelemetrySink, TransitionWriter
+from agentfuse.llm.errors import BreakerOpenError, ProviderUnavailableError, ProviderValidationError
+from agentfuse.llm.telemetry import BoundedTelemetrySink, TransitionWriter
 
 BOOM = ProviderUnavailableError("upstream 503")
 

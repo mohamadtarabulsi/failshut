@@ -13,8 +13,8 @@ import pytest
 from mcp.client import Client
 from mcp.client.streamable_http import streamable_http_client
 
-from failclosed.core.settings import Settings
-from failclosed.mcp.keys import generate_keypair
+from agentfuse.core.settings import Settings
+from agentfuse.mcp.keys import generate_keypair
 from tests.conftest import REDIS_URL, ROOT
 from tests.mcp.test_adoption import serving, sign, structured
 
@@ -55,13 +55,13 @@ async def test_mcp_server_example_serves_its_own_tool_to_a_scoped_token(
         scratch_database,
         key_prefix,
         mcp_public_key_file=str(key_file),
-        mcp_issuer="failclosed-test-issuer",
-        mcp_audience="failclosed-test",
+        mcp_issuer="agentfuse-test-issuer",
+        mcp_audience="agentfuse-test",
     )
     service = await load("mcp_server").build(settings)
     try:
         async with serving(service.app) as base:
-            claims = {"iss": "failclosed-test-issuer", "aud": "failclosed-test", "sub": "ACCT-DEMO-0001"}
+            claims = {"iss": "agentfuse-test-issuer", "aud": "agentfuse-test", "sub": "ACCT-DEMO-0001"}
             token = sign(keys, {**claims, "scope": "spreads:read"})
             async with (
                 httpx2.AsyncClient(headers={"Authorization": f"Bearer {token}"}, timeout=10) as http,

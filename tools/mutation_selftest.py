@@ -23,7 +23,7 @@ from collections.abc import Iterator, Sequence
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
-TARGET = Path("src/failclosed/core/decimal_money.py")
+TARGET = Path("src/agentfuse/core/decimal_money.py")
 ANCHOR = """    if not result.is_finite():
         raise NonFiniteMoneyError(f"non-finite amount: {result!r}")
 """
@@ -154,7 +154,7 @@ def _self_test() -> int:
         gate = [
             sys.executable,
             "-m",
-            "failclosed.tools.mutation_gate",
+            "agentfuse.tools.mutation_gate",
             "--repo",
             str(clone),
             "--base",

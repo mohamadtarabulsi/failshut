@@ -1,7 +1,7 @@
 """Serve the locked-down MCP server over synthetic data: ``python -m demo.serve_mcp``.
 
-Needs ``FAILCLOSED_MCP_PUBLIC_KEY_FILE`` (``python -m demo.keys init DIR`` writes one) or
-``FAILCLOSED_MCP_JWKS_URL``, a migrated database and Redis. Every limit comes from
+Needs ``AGENTFUSE_MCP_PUBLIC_KEY_FILE`` (``python -m demo.keys init DIR`` writes one) or
+``AGENTFUSE_MCP_JWKS_URL``, a migrated database and Redis. Every limit comes from
 settings and is illustrative.
 """
 
@@ -11,11 +11,11 @@ import asyncio
 
 import uvicorn
 
+from agentfuse.core.logging import configure_logging
+from agentfuse.core.settings import Settings
+from agentfuse.mcp.app import create_mcp_app
+from agentfuse.mcp.server import DEFAULT_INSTRUCTIONS
 from demo.synthetic_market import SyntheticMarket
-from failclosed.core.logging import configure_logging
-from failclosed.core.settings import Settings
-from failclosed.mcp.app import create_mcp_app
-from failclosed.mcp.server import DEFAULT_INSTRUCTIONS
 
 
 async def serve(settings: Settings) -> None:
@@ -28,7 +28,7 @@ async def serve(settings: Settings) -> None:
         SystemExit: No signing key source is configured.
     """
     if not (settings.mcp_public_key_file or settings.mcp_jwks_url):
-        raise SystemExit("set FAILCLOSED_MCP_PUBLIC_KEY_FILE (python -m demo.keys init DIR writes one)")
+        raise SystemExit("set AGENTFUSE_MCP_PUBLIC_KEY_FILE (python -m demo.keys init DIR writes one)")
     service = await create_mcp_app(
         settings,
         market=SyntheticMarket(),

@@ -1,29 +1,29 @@
 # Local stack: Postgres 16, Redis 7, the LLM gateway and the MCP server, plus a demo
 # runner. Needs Docker Compose 2.24 or newer. Every port binds to 127.0.0.1 only; the
 # host ports and the local-only password are overridable in .env (see .env.example),
-# and every FAILCLOSED_* value in .env reaches the app containers, except the ones each
+# and every AGENTFUSE_* value in .env reaches the app containers, except the ones each
 # service sets below (its database and Redis URLs, bind address and key file).
-name: failclosed
+name: agentfuse
 
 x-app: &app
   build:
     context: .
     target: runtime
-  image: failclosed:local
+  image: agentfuse:local
   env_file:
     - path: .env
       required: false
   environment: &app-env
-    FAILCLOSED_DATABASE_URL: postgresql://failclosed:${POSTGRES_PASSWORD:-failclosed}@postgres:5432/failclosed
-    FAILCLOSED_REDIS_URL: redis://redis:6379/0
+    AGENTFUSE_DATABASE_URL: postgresql://agentfuse:${POSTGRES_PASSWORD:-agentfuse}@postgres:5432/agentfuse
+    AGENTFUSE_REDIS_URL: redis://redis:6379/0
 
 services:
   postgres:
     image: postgres:16
     environment:
-      POSTGRES_USER: failclosed
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-failclosed}
-      POSTGRES_DB: failclosed
+      POSTGRES_USER: agentfuse
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-agentfuse}
+      POSTGRES_DB: agentfuse
     ports: ["127.0.0.1:${HOST_PORT_POSTGRES:-5432}:5432"]
     volumes:
       - pgdata:/var/lib/postgresql/data
@@ -31,7 +31,7 @@ services:
     healthcheck:
       # Over TCP: during first start the image runs its init scripts on a server that
       # listens only on the Unix socket, and a socket check would pass too early.
-      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U failclosed -d failclosed"]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U agentfuse -d agentfuse"]
       interval: 2s
       timeout: 3s
       retries: 30
@@ -55,7 +55,7 @@ services:
       - sh
       - -c
       - >-
-        failclosed-migrate --wait 30 && python -m demo.seed
+        agentfuse-migrate --wait 30 && python -m demo.seed
         && python -m demo.keys init /keys && cp /keys/issuer.pub.pem /pub/issuer.pub.pem
     volumes: ["issuer-key:/keys", "issuer-pub:/pub"]
     depends_on:
@@ -66,8 +66,8 @@ services:
     command: ["python", "-m", "demo.serve_gateway"]
     environment:
       <<: *app-env
-      FAILCLOSED_GATEWAY_HOST: 0.0.0.0
-      FAILCLOSED_GATEWAY_PORT: "8080"
+      AGENTFUSE_GATEWAY_HOST: 0.0.0.0
+      AGENTFUSE_GATEWAY_PORT: "8080"
     ports: ["127.0.0.1:${HOST_PORT_GATEWAY:-8080}:8080"]
     restart: unless-stopped
     healthcheck:
@@ -84,10 +84,10 @@ services:
     command: ["python", "-m", "demo.serve_mcp"]
     environment:
       <<: *app-env
-      FAILCLOSED_MCP_HOST: 0.0.0.0
-      FAILCLOSED_MCP_PORT: "8765"
-      FAILCLOSED_MCP_PUBLIC_KEY_FILE: /pub/issuer.pub.pem
-      FAILCLOSED_MCP_ALLOWED_HOSTS: "127.0.0.1:*,localhost:*,mcp-server:*"
+      AGENTFUSE_MCP_HOST: 0.0.0.0
+      AGENTFUSE_MCP_PORT: "8765"
+      AGENTFUSE_MCP_PUBLIC_KEY_FILE: /pub/issuer.pub.pem
+      AGENTFUSE_MCP_ALLOWED_HOSTS: "127.0.0.1:*,localhost:*,mcp-server:*"
     volumes: ["issuer-pub:/pub:ro"]
     ports: ["127.0.0.1:${HOST_PORT_MCP:-8765}:8765"]
     restart: unless-stopped

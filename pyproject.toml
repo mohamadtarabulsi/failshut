@@ -3,7 +3,7 @@ requires = ["hatchling>=1.26"]
 build-backend = "hatchling.build"
 
 [project]
-name = "failclosed"
+name = "agentfuse"
 version = "0.1.0"
 description = "Fail-closed infrastructure for LLM agents that touch money."
 readme = "README.md"
@@ -37,16 +37,16 @@ dependencies = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/mohamadtarabulsi/failclosed"
-Source = "https://github.com/mohamadtarabulsi/failclosed"
-Issues = "https://github.com/mohamadtarabulsi/failclosed/issues"
+Homepage = "https://github.com/mohamadtarabulsi/agentfuse"
+Source = "https://github.com/mohamadtarabulsi/agentfuse"
+Issues = "https://github.com/mohamadtarabulsi/agentfuse/issues"
 
 [project.scripts]
-failclosed-migrate = "failclosed.cli.migrate:main"
-failclosed-kill-switch = "failclosed.cli.kill_switch:main"
-failclosed-spend-cap = "failclosed.cli.spend_cap:main"
-failclosed-pit-check = "failclosed.tools.pit_scan:main"
-failclosed-mutation-gate = "failclosed.tools.mutation_gate:main"
+agentfuse-migrate = "agentfuse.cli.migrate:main"
+agentfuse-kill-switch = "agentfuse.cli.kill_switch:main"
+agentfuse-spend-cap = "agentfuse.cli.spend_cap:main"
+agentfuse-pit-check = "agentfuse.tools.pit_scan:main"
+agentfuse-mutation-gate = "agentfuse.tools.mutation_gate:main"
 
 [project.optional-dependencies]
 # Real provider. Everything else runs on FakeProvider with no API keys.
@@ -69,7 +69,7 @@ dev = [
 ]
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/failclosed"]
+packages = ["src/agentfuse"]
 
 # --------------------------------------------------------------------------- ruff
 [tool.ruff]
@@ -105,7 +105,7 @@ max-complexity = 10
 # Fixed argv lists for git in throwaway repositories; SQL text is the scanner's test input.
 "tests/tools/**" = ["S603", "S607", "S608"]
 "tools/**" = ["S603", "S607"]
-"src/failclosed/tools/**" = ["S603", "S607"]
+"src/agentfuse/tools/**" = ["S603", "S607"]
 
 # --------------------------------------------------------------------------- mypy
 [tool.mypy]
@@ -130,12 +130,12 @@ filterwarnings = ["error"]
 
 # --------------------------------------------------------------------------- coverage
 [tool.coverage.run]
-source = ["src/failclosed"]
+source = ["src/agentfuse"]
 branch = true
 
 # --------------------------------------------------------------------------- mutation gate
-[tool.failclosed.mutation]
-src_paths = ["src/failclosed"]
+[tool.agentfuse.mutation]
+src_paths = ["src/agentfuse"]
 test_paths = ["tests"]
 test_command = ["python", "-m", "pytest", "-x", "-q", "-p", "no:cacheprovider"]
 mutant_timeout_s = 300
@@ -143,7 +143,7 @@ mutant_timeout_s = 300
 runner_image = ""
 
 # --------------------------------------------------------------------------- point-in-time check
-[tool.failclosed.pit]
+[tool.agentfuse.pit]
 tables = ["pit_observations"]
 # Python and .sql files. .git, .venv, site-packages, node_modules, __pycache__ and directories
 # that hold a pyvenv.cfg are always skipped; build, dist and venv unless they hold an __init__.py.

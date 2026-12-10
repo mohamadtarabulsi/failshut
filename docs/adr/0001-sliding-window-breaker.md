@@ -1,7 +1,7 @@
 # 0001. A sliding-window circuit breaker per model, with one half-open probe
 
 - Status: accepted
-- Code: `src/failclosed/llm/circuit_breaker.py`, `tests/llm/test_circuit_breaker.py`
+- Code: `src/agentfuse/llm/circuit_breaker.py`, `tests/llm/test_circuit_breaker.py`
 
 ## Context
 

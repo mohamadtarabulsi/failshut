@@ -5,12 +5,12 @@ from __future__ import annotations
 import asyncio
 from decimal import Decimal
 
+from agentfuse.llm.errors import GatewayRefusedError, SpendCapEngagedError
+from agentfuse.llm.ledger import CostLedger
+from agentfuse.llm.providers.fake import FakeReply
+from agentfuse.llm.types import GatewayResponse
 from demo.llm_stack import ask, build_gateway, with_cap
 from demo.scenarios import DemoContext, expect
-from failclosed.llm.errors import GatewayRefusedError, SpendCapEngagedError
-from failclosed.llm.ledger import CostLedger
-from failclosed.llm.providers.fake import FakeReply
-from failclosed.llm.types import GatewayResponse
 
 TITLE = "Spend cap: a burst cannot pass the shared monthly cap, and reaching it stops every client"
 CAP = Decimal("0.01")  # illustrative, not production
@@ -86,5 +86,5 @@ async def run(ctx: DemoContext) -> None:
     )
     ctx.out(
         "  the flag never clears on its own (not even at month rollover): "
-        "an operator clears it with failclosed-spend-cap"
+        "an operator clears it with agentfuse-spend-cap"
     )

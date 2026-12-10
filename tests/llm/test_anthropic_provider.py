@@ -7,7 +7,7 @@ import anthropic
 import httpx2
 import pytest
 
-from failclosed.llm.errors import (
+from agentfuse.llm.errors import (
     ProviderConnectionLostError,
     ProviderError,
     ProviderRateLimitedError,
@@ -16,8 +16,8 @@ from failclosed.llm.errors import (
     ProviderUnavailableError,
     ProviderValidationError,
 )
-from failclosed.llm.providers.anthropic import AnthropicProvider, anthropic_enabled
-from failclosed.llm.types import Message, ProviderRequest, Usage
+from agentfuse.llm.providers.anthropic import AnthropicProvider, anthropic_enabled
+from agentfuse.llm.types import Message, ProviderRequest, Usage
 
 REQUEST = ProviderRequest(
     request_id="req-00000001",
@@ -66,8 +66,8 @@ def message(stop_reason: str = "end_turn", text: str = "Hi.") -> dict[str, objec
 
 def test_disabled_unless_switched_on() -> None:
     assert not anthropic_enabled({})
-    assert anthropic_enabled({"FAILCLOSED_ANTHROPIC_ENABLED": "1"})
-    with pytest.raises(RuntimeError, match="FAILCLOSED_ANTHROPIC_ENABLED"):
+    assert anthropic_enabled({"AGENTFUSE_ANTHROPIC_ENABLED": "1"})
+    with pytest.raises(RuntimeError, match="AGENTFUSE_ANTHROPIC_ENABLED"):
         AnthropicProvider()
 
 

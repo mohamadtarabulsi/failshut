@@ -10,18 +10,18 @@ from decimal import Decimal
 
 import redis.asyncio as aioredis
 
-from failclosed.core.clock import Clock
-from failclosed.core.db import ConnectionSource
-from failclosed.llm.cache_guard import StaticBlockRegistry
-from failclosed.llm.circuit_breaker import BreakerRegistry, TransitionSink
-from failclosed.llm.gateway import Gateway
-from failclosed.llm.pricing import ModelPrice
-from failclosed.llm.providers.fake import FakeProvider
-from failclosed.llm.router import ModelSpec
-from failclosed.llm.spend_cap import SpendCapGuard
-from failclosed.llm.stack import GatewayLimits
-from failclosed.llm.stack import build_gateway as build_library_gateway
-from failclosed.llm.types import LLMRequest, Message
+from agentfuse.core.clock import Clock
+from agentfuse.core.db import ConnectionSource
+from agentfuse.llm.cache_guard import StaticBlockRegistry
+from agentfuse.llm.circuit_breaker import BreakerRegistry, TransitionSink
+from agentfuse.llm.gateway import Gateway
+from agentfuse.llm.pricing import ModelPrice
+from agentfuse.llm.providers.fake import FakeProvider
+from agentfuse.llm.router import ModelSpec
+from agentfuse.llm.spend_cap import SpendCapGuard
+from agentfuse.llm.stack import GatewayLimits
+from agentfuse.llm.stack import build_gateway as build_library_gateway
+from agentfuse.llm.types import LLMRequest, Message
 
 LARGE = ModelPrice(
     input_per_mtok=Decimal("3"),

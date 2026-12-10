@@ -1,8 +1,8 @@
-"""``failclosed-spend-cap`` against the real database and Redis.
+"""``agentfuse-spend-cap`` against the real database and Redis.
 
 The command runs in a worker thread (it calls ``asyncio.run`` itself) while each test's
 own event loop holds connections, locks and the gateway under test. Every test sets
-``FAILCLOSED_REDIS_KEY_PREFIX`` to its own namespace, so the command must honour it.
+``AGENTFUSE_REDIS_KEY_PREFIX`` to its own namespace, so the command must honour it.
 """
 
 from __future__ import annotations
@@ -24,16 +24,16 @@ import redis.asyncio as aioredis
 import structlog
 from redis.exceptions import ReadOnlyError
 
+from agentfuse.cli import spend_cap as cli
+from agentfuse.core.db import SingleConnectionSource
+from agentfuse.core.settings import Settings
+from agentfuse.llm.ledger import CostLedger, LedgerEntry, LedgerState
+from agentfuse.llm.providers.fake import FakeProvider
+from agentfuse.llm.spend_cap import SpendCapGuard
+from agentfuse.llm.stack import create_gateway
+from agentfuse.llm.types import Usage
 from demo.llm_stack import MODELS, TIERS, demo_blocks
 from demo.serve_gateway import build_app
-from failclosed.cli import spend_cap as cli
-from failclosed.core.db import SingleConnectionSource
-from failclosed.core.settings import Settings
-from failclosed.llm.ledger import CostLedger, LedgerEntry, LedgerState
-from failclosed.llm.providers.fake import FakeProvider
-from failclosed.llm.spend_cap import SpendCapGuard
-from failclosed.llm.stack import create_gateway
-from failclosed.llm.types import Usage
 from tests.conftest import CONNECT_TIMEOUT_S, DATABASE_URL, DEAD_REDIS_URL, REDIS_URL
 
 PHRASE = "resume: the drill budget was reviewed"
@@ -50,13 +50,13 @@ def default_logging() -> Iterator[None]:
 
 @pytest.fixture
 def env(monkeypatch: pytest.MonkeyPatch, key_prefix: str) -> None:
-    monkeypatch.setenv("FAILCLOSED_DATABASE_URL", DATABASE_URL)
-    monkeypatch.setenv("FAILCLOSED_REDIS_URL", REDIS_URL)
-    monkeypatch.setenv("FAILCLOSED_REDIS_KEY_PREFIX", key_prefix)
-    monkeypatch.setenv("FAILCLOSED_SPEND_CAP_CONFIRMATION", PHRASE)
-    monkeypatch.setenv("FAILCLOSED_GLOBAL_MONTHLY_CAP_USD", ROOMY_CAP)
-    monkeypatch.setenv("FAILCLOSED_DB_CONNECT_TIMEOUT_S", "0.5")
-    monkeypatch.setenv("FAILCLOSED_REDIS_CONNECT_TIMEOUT_S", "0.5")
+    monkeypatch.setenv("AGENTFUSE_DATABASE_URL", DATABASE_URL)
+    monkeypatch.setenv("AGENTFUSE_REDIS_URL", REDIS_URL)
+    monkeypatch.setenv("AGENTFUSE_REDIS_KEY_PREFIX", key_prefix)
+    monkeypatch.setenv("AGENTFUSE_SPEND_CAP_CONFIRMATION", PHRASE)
+    monkeypatch.setenv("AGENTFUSE_GLOBAL_MONTHLY_CAP_USD", ROOMY_CAP)
+    monkeypatch.setenv("AGENTFUSE_DB_CONNECT_TIMEOUT_S", "0.5")
+    monkeypatch.setenv("AGENTFUSE_REDIS_CONNECT_TIMEOUT_S", "0.5")
 
 
 async def _connect() -> asyncpg.Connection:
@@ -285,7 +285,7 @@ async def test_clear_is_refused_while_spend_is_at_the_cap_until_the_cap_is_raise
                 datetime.now(UTC),
             )
         )
-        monkeypatch.setenv("FAILCLOSED_GLOBAL_MONTHLY_CAP_USD", str(cap))
+        monkeypatch.setenv("AGENTFUSE_GLOBAL_MONTHLY_CAP_USD", str(cap))
         base = ["--scope", flag.scope, "--custom-scope"]
         engage = [
             *base,
@@ -309,14 +309,14 @@ async def test_clear_is_refused_while_spend_is_at_the_cap_until_the_cap_is_raise
         assert code == 1
         assert f"month-to-date spend ${cap} is at or above the cap ${cap}" in err
         assert "no call would fit and the next request would engage the flag again" in err
-        assert "FAILCLOSED_GLOBAL_MONTHLY_CAP_USD" in err
+        assert "AGENTFUSE_GLOBAL_MONTHLY_CAP_USD" in err
         assert "(attempt recorded); nothing was changed" in err
         assert "cleared" not in out
         assert await _redis_flag(flag) == "engaged"
         assert await _durable_engaged(flag.scope) is True
 
         # Raising the cap (for the services and this command alike) is the way through.
-        monkeypatch.setenv("FAILCLOSED_GLOBAL_MONTHLY_CAP_USD", str(cap + Decimal("0.01")))
+        monkeypatch.setenv("AGENTFUSE_GLOBAL_MONTHLY_CAP_USD", str(cap + Decimal("0.01")))
         code, out, _ = await _cli(monkeypatch, capsys, clear, stdin=PHRASE + "\n")
         assert code == 0
         assert f"(month-to-date ${cap} of ${cap + Decimal('0.01')})" in out
@@ -355,7 +355,7 @@ async def test_status_shows_spend_in_flight_and_says_when_it_fills_the_cap(
             )
         )
         # Settled spend alone is under the cap; with the reserved row nothing fits.
-        monkeypatch.setenv("FAILCLOSED_GLOBAL_MONTHLY_CAP_USD", str(before.committed_usd + held))
+        monkeypatch.setenv("AGENTFUSE_GLOBAL_MONTHLY_CAP_USD", str(before.committed_usd + held))
         code, out, err = await _cli(monkeypatch, capsys, ["--scope", flag.scope, "--custom-scope", "status"])
         await conn.execute(
             "UPDATE llm_cost_ledger SET state = 'released', cost_usd = 0 WHERE request_id = $1", request_id
@@ -379,20 +379,20 @@ async def test_status_shows_spend_in_flight_and_says_when_it_fills_the_cap(
 async def test_status_never_reads_clear_when_state_is_unreachable(
     flag: Flag, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    monkeypatch.setenv("FAILCLOSED_REDIS_URL", DEAD_REDIS_URL)
+    monkeypatch.setenv("AGENTFUSE_REDIS_URL", DEAD_REDIS_URL)
     code, out, err = await _cli(monkeypatch, capsys, ["--scope", flag.scope, "--custom-scope", "status"])
     assert code == 1
     assert _no_status_printed(out)
     assert "state unreachable (SpendFlagUnavailableError): nothing was changed" in err
 
     # Redis reads clear, but neither the durable record nor the spend can be read.
-    monkeypatch.setenv("FAILCLOSED_REDIS_URL", REDIS_URL)
+    monkeypatch.setenv("AGENTFUSE_REDIS_URL", REDIS_URL)
     redis = _client()
     try:
         await redis.set(flag.key, "clear")
     finally:
         await redis.aclose()
-    monkeypatch.setenv("FAILCLOSED_DATABASE_URL", DEAD_DATABASE_URL)
+    monkeypatch.setenv("AGENTFUSE_DATABASE_URL", DEAD_DATABASE_URL)
     code, out, err = await _cli(monkeypatch, capsys, ["--scope", flag.scope, "--custom-scope", "status"])
     assert code == 1
     assert _no_status_printed(out)
@@ -403,7 +403,7 @@ async def test_status_never_reads_clear_when_state_is_unreachable(
 async def test_engage_with_redis_down_is_reported_and_still_holds_through_the_durable_row(
     flag: Flag, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    monkeypatch.setenv("FAILCLOSED_REDIS_URL", DEAD_REDIS_URL)
+    monkeypatch.setenv("AGENTFUSE_REDIS_URL", DEAD_REDIS_URL)
     engage = [
         "--scope",
         flag.scope,
@@ -420,7 +420,7 @@ async def test_engage_with_redis_down_is_reported_and_still_holds_through_the_du
     assert "spend cap engaged for scope" not in out
     assert await _durable_engaged(flag.scope) is True
 
-    monkeypatch.setenv("FAILCLOSED_REDIS_URL", REDIS_URL)
+    monkeypatch.setenv("AGENTFUSE_REDIS_URL", REDIS_URL)
     code, out, _ = await _cli(monkeypatch, capsys, ["--scope", flag.scope, "--custom-scope", "status"])
     assert code == 3, "Redis has no key, so the flag is restored from the durable row"
     assert json.loads(out)["effective"] == "ENGAGED"
@@ -429,7 +429,7 @@ async def test_engage_with_redis_down_is_reported_and_still_holds_through_the_du
 async def test_engage_reports_a_durable_write_that_did_not_land(
     flag: Flag, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    monkeypatch.setenv("FAILCLOSED_DB_STATEMENT_TIMEOUT_S", "0.5")
+    monkeypatch.setenv("AGENTFUSE_DB_STATEMENT_TIMEOUT_S", "0.5")
     engage = [
         "--scope",
         flag.scope,
@@ -463,7 +463,7 @@ async def test_an_engage_whose_own_record_did_not_land_fails_even_over_an_older_
     base = ["--scope", flag.scope, "--custom-scope"]
     evaluator = [*base, "engage", "--reason", "month spend reached the cap", "--actor", "spend-cap-evaluator"]
     assert (await _cli(monkeypatch, capsys, evaluator))[0] == 0
-    monkeypatch.setenv("FAILCLOSED_DB_STATEMENT_TIMEOUT_S", "0.5")
+    monkeypatch.setenv("AGENTFUSE_DB_STATEMENT_TIMEOUT_S", "0.5")
     operator = [*base, "engage", "--reason", "runaway agent loop", "--actor", "ops-oncall"]
     async with _row_locked(flag.scope):
         code, out, err = await _cli(monkeypatch, capsys, operator)
@@ -519,7 +519,7 @@ async def test_a_clear_that_cannot_be_recorded_leaves_the_flag_engaged(
 ) -> None:
     base = ["--scope", flag.scope, "--custom-scope"]
     assert (await _cli(monkeypatch, capsys, [*base, *ENGAGE_DRILL]))[0] == 0
-    monkeypatch.setenv("FAILCLOSED_DB_STATEMENT_TIMEOUT_S", "0.5")
+    monkeypatch.setenv("AGENTFUSE_DB_STATEMENT_TIMEOUT_S", "0.5")
     clear = [*base, "clear", "--operator", "ops-oncall", "--reason", "drill over"]
     async with _row_locked(flag.scope):
         code, out, err = await _cli(monkeypatch, capsys, clear, stdin=PHRASE + "\n")
@@ -535,7 +535,7 @@ async def test_clear_with_postgres_down_changes_nothing(
 ) -> None:
     base = ["--scope", flag.scope, "--custom-scope"]
     assert (await _cli(monkeypatch, capsys, [*base, *ENGAGE_DRILL]))[0] == 0
-    monkeypatch.setenv("FAILCLOSED_DATABASE_URL", DEAD_DATABASE_URL)
+    monkeypatch.setenv("AGENTFUSE_DATABASE_URL", DEAD_DATABASE_URL)
     clear = [*base, "clear", "--operator", "ops-oncall", "--reason", "drill over"]
     code, _, err = await _cli(monkeypatch, capsys, clear, stdin=PHRASE + "\n")
     assert code == 1
@@ -554,13 +554,13 @@ async def test_clear_with_redis_down_is_recorded_but_callers_still_refuse(
     base = ["--scope", flag.scope, "--custom-scope"]
     assert (await _cli(monkeypatch, capsys, [*base, *ENGAGE_DRILL]))[0] == 0
     clear = [*base, "clear", "--operator", "ops-oncall", "--reason", "drill over"]
-    monkeypatch.setenv("FAILCLOSED_REDIS_URL", DEAD_REDIS_URL)
+    monkeypatch.setenv("AGENTFUSE_REDIS_URL", DEAD_REDIS_URL)
     code, out, err = await _cli(monkeypatch, capsys, clear, stdin=PHRASE + "\n")
     assert code == 1
     assert "clear recorded, but Redis was not updated" in err
     assert "spend cap cleared" not in out
 
-    monkeypatch.setenv("FAILCLOSED_REDIS_URL", REDIS_URL)
+    monkeypatch.setenv("AGENTFUSE_REDIS_URL", REDIS_URL)
     code, out, err = await _cli(monkeypatch, capsys, [*base, "status"])
     assert code == 3, "callers obey Redis, which still reads engaged"
     status = json.loads(out)
@@ -581,12 +581,12 @@ async def test_a_cleared_flag_lets_the_gateway_service_serve_again(
     """With no ``--scope`` the command drives the flag the gateway service obeys.
 
     The gateway is the one the demo service runs (``create_gateway`` from settings). Both
-    read ``FAILCLOSED_REDIS_KEY_PREFIX`` (this test's own, not the default), so the command
+    read ``AGENTFUSE_REDIS_KEY_PREFIX`` (this test's own, not the default), so the command
     reaching the gateway's flag proves they share the key.
     """
-    monkeypatch.setenv("FAILCLOSED_DATABASE_URL", scratch_database)
+    monkeypatch.setenv("AGENTFUSE_DATABASE_URL", scratch_database)
     service_flag = Flag("global", f"{key_prefix}:spendcap:global")
-    default_key = "failclosed:spendcap:global"
+    default_key = "agentfuse:spendcap:global"
     untouched = await redis.get(default_key)
     service = await create_gateway(
         Settings.from_env(),

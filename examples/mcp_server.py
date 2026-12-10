@@ -2,13 +2,13 @@
 
 Apply the schema once, point the server at your identity provider, then run::
 
-    failclosed-migrate
-    export FAILCLOSED_MCP_JWKS_URL=https://auth.example.com/.well-known/jwks.json
-    export FAILCLOSED_MCP_ISSUER=https://auth.example.com/
-    export FAILCLOSED_MCP_AUDIENCE=https://mcp.example.com/mcp
+    agentfuse-migrate
+    export AGENTFUSE_MCP_JWKS_URL=https://auth.example.com/.well-known/jwks.json
+    export AGENTFUSE_MCP_ISSUER=https://auth.example.com/
+    export AGENTFUSE_MCP_AUDIENCE=https://mcp.example.com/mcp
     python examples/mcp_server.py
 
-(``FAILCLOSED_MCP_PUBLIC_KEY_FILE`` with a PEM public key works instead of a JWKS URL.)
+(``AGENTFUSE_MCP_PUBLIC_KEY_FILE`` with a PEM public key works instead of a JWKS URL.)
 Every call is authenticated, scoped to the token's tenant, audited, and refused while
 the kill switch is engaged; your tool inherits all of it. Prices are made up.
 """
@@ -22,8 +22,8 @@ from decimal import Decimal
 import uvicorn
 from pydantic import BaseModel, ConfigDict, Field
 
-from failclosed.core import Settings, configure_logging
-from failclosed.mcp import (
+from agentfuse.core import Settings, configure_logging
+from agentfuse.mcp import (
     DEFAULT_INSTRUCTIONS,
     TOOLS,
     McpService,
@@ -122,7 +122,7 @@ async def build(settings: Settings) -> McpService:
     """The built-in tools plus ``quoted_spread``, over your market data.
 
     Args:
-        settings: Process settings (``FAILCLOSED_*``).
+        settings: Process settings (``AGENTFUSE_*``).
 
     Returns:
         The service; close it on shutdown.

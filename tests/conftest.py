@@ -26,18 +26,18 @@ import pytest
 import redis.asyncio as aioredis
 from redis.exceptions import RedisError
 
-from failclosed.core.clock import ManualClock
-from failclosed.core.db import DB_ERRORS, SingleConnectionSource, apply_migrations, packaged_migrations
-from failclosed.core.redis_client import make_redis
+from agentfuse.core.clock import ManualClock
+from agentfuse.core.db import DB_ERRORS, SingleConnectionSource, apply_migrations, packaged_migrations
+from agentfuse.core.redis_client import make_redis
 
 ROOT = Path(__file__).resolve().parents[1]
 # The migrations the installed package ships: the suite tests what a user gets.
 MIGRATIONS = packaged_migrations()
 
 DATABASE_URL = os.environ.get(
-    "FAILCLOSED_TEST_DATABASE_URL", "postgresql://failclosed:failclosed@localhost:5432/failclosed_test"
+    "AGENTFUSE_TEST_DATABASE_URL", "postgresql://agentfuse:agentfuse@localhost:5432/agentfuse_test"
 )
-REDIS_URL = os.environ.get("FAILCLOSED_TEST_REDIS_URL", "redis://localhost:6379/15")
+REDIS_URL = os.environ.get("AGENTFUSE_TEST_REDIS_URL", "redis://localhost:6379/15")
 CONNECT_TIMEOUT_S = 5.0
 
 # A port nothing listens on: used to prove that unreachable state refuses.
@@ -92,7 +92,7 @@ def pytest_sessionstart(session: pytest.Session) -> None:
     except SharedDatabaseError as exc:
         pytest.exit(
             f"the test database must be dedicated to the suite and empty ({exc}): {DATABASE_URL}. "
-            "Point FAILCLOSED_TEST_DATABASE_URL at its own database (drop and recreate it to reset).",
+            "Point AGENTFUSE_TEST_DATABASE_URL at its own database (drop and recreate it to reset).",
             returncode=3,
         )
     except (*DB_ERRORS, RedisError) as exc:
@@ -105,14 +105,14 @@ def pytest_sessionstart(session: pytest.Session) -> None:
 
 @pytest.fixture(autouse=True)
 def no_outside_settings(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Hide the ``FAILCLOSED_*`` settings of the shell the suite was started from.
+    """Hide the ``AGENTFUSE_*`` settings of the shell the suite was started from.
 
     A developer who sourced ``.env`` before ``make test`` would otherwise hand every test
-    their key prefix, app role and limits. Only ``FAILCLOSED_TEST_*`` (where the suite
+    their key prefix, app role and limits. Only ``AGENTFUSE_TEST_*`` (where the suite
     connects) is kept; a test sets any other setting it needs itself.
     """
     for name in list(os.environ):
-        if name.startswith("FAILCLOSED_") and not name.startswith("FAILCLOSED_TEST_"):
+        if name.startswith("AGENTFUSE_") and not name.startswith("AGENTFUSE_TEST_"):
             monkeypatch.delenv(name)
 
 
@@ -142,7 +142,7 @@ async def scratch_database() -> AsyncIterator[str]:
     For a test that opens its own pool and therefore commits. Needs a role that may
     create databases (the suite's role already creates roles in a migration).
     """
-    name = f"failclosed_scratch_{uuid.uuid4().hex[:12]}"
+    name = f"agentfuse_scratch_{uuid.uuid4().hex[:12]}"
     admin = await asyncpg.connect(DATABASE_URL, timeout=CONNECT_TIMEOUT_S)
     try:
         await admin.execute(f'CREATE DATABASE "{name}"')
