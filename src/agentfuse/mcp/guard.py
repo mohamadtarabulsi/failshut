@@ -1,23 +1,6 @@
 """ASGI guard in front of the MCP transport: auth, body cap and protocol pin.
 
-Order, cheapest refusal first:
-
-0. Only HTTP reaches the MCP app (websockets are closed). When the server is configured
-   as an OAuth protected resource, ``GET /.well-known/oauth-protected-resource`` serves
-   its RFC 9728 metadata without a token, and every ``401`` names that document in
-   ``WWW-Authenticate`` so MCP clients can find the authorization server.
-1. Verify the bearer token (headers only, no body read): failure is ``401``.
-2. ``MCP-Protocol-Version`` other than the pinned version is ``400``.
-3. Only ``POST`` is served (``405`` otherwise): the server is stateless and answers in
-   JSON, so it opens no standing event streams that could pin connections past a token's
-   expiry.
-4. Read the body up to the cap: a larger ``Content-Length`` or a longer stream is ``413``.
-5. The body must be one JSON-RPC 2.0 request or notification (no batches in 2025-06-18),
-   with a string or integer id and object params. ``initialize`` is pinned to the
-   server's version; every later request must carry the version header. A method this
-   server does not serve gets a JSON-RPC "method not found" error (a notification, ``202``).
-6. The verified claims ride in the ASGI scope to the tool handlers. An error status from
-   the MCP app is sent with a fixed body, so no transport error echoes the caller's input.
+Order: token (401), version (400), POST only (405), body cap (413), one JSON-RPC message.
 """
 
 from __future__ import annotations
@@ -50,8 +33,7 @@ class ProtectedResource:
     """This server as an OAuth 2.0 protected resource (RFC 9728), as MCP 2025-06-18 expects.
 
     Attributes:
-        resource: The canonical URL clients use for this server, e.g.
-            ``https://mcp.example.com/mcp``. Tokens must be minted for it (their ``aud``).
+        resource: The canonical URL clients use for this server.
         authorization_servers: Issuer URLs of the authorization servers that mint tokens.
         scopes_supported: Scopes the tools use, advertised to clients.
     """
@@ -70,7 +52,7 @@ class ProtectedResource:
 
     @property
     def metadata_path(self) -> str:
-        """The well-known path for this resource (the resource's path appended, per RFC 9728)."""
+        """The well-known path for this resource, per RFC 9728."""
         return WELL_KNOWN + urlsplit(self.resource).path.rstrip("/")
 
     @property
@@ -176,7 +158,7 @@ def _challenge(reject: _RejectError, resource: ProtectedResource | None) -> byte
     if resource is not None:
         params.append(f'resource_metadata="{resource.metadata_url}"')
     if reject.error != "missing_token":
-        # RFC 6750: a request with no token gets no error code, only the challenge.
+        # RFC 6750: no token means no error code.
         params.append('error="invalid_token"')
     return ("Bearer " + ", ".join(params)).encode()
 
@@ -205,11 +187,7 @@ async def _not_served(send: Send, ident: str | int | None) -> None:
 
 
 def _fixed_errors(send: Send) -> Send:
-    """Send an error status from the MCP app with a fixed body instead of the app's own.
-
-    The SDK's validation errors quote the offending input; a fixed body keeps every
-    transport error free of caller input and of library internals.
-    """
+    """Send an error status from the MCP app with a fixed body, so no input is echoed."""
     replacing = False
 
     async def guarded(message: Message) -> None:
@@ -371,8 +349,7 @@ class GuardMiddleware:
         try:
             message = json.loads(body)
         except (ValueError, RecursionError) as exc:
-            # ValueError covers bad JSON, bad UTF-8 and integers past the digit limit;
-            # RecursionError, nesting deeper than the parser's stack.
+            # Bad JSON, bad UTF-8, huge integers, or nesting too deep.
             raise _RejectError(400, "parse_error", "body is not JSON") from exc
         if not isinstance(message, dict):
             raise _RejectError(400, "invalid_request", "one JSON-RPC message per request (no batches)")
@@ -386,6 +363,5 @@ class GuardMiddleware:
             raise _RejectError(400, "invalid_request", "initialize needs params")
         if params.get("protocolVersion") == self._pinned:
             return body
-        # Offer only the pinned version; a client that cannot speak it will disconnect.
         params["protocolVersion"] = self._pinned
         return json.dumps(message).encode()

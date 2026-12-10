@@ -1,7 +1,6 @@
 """Capped exponential backoff with full jitter, and a bounded async retry helper.
 
-Retries are opt-in per exception type: an exception that is not listed propagates
-on the first attempt, so a programming error is never retried into a bill.
+Only listed exception types are retried; anything else propagates at once.
 """
 
 from __future__ import annotations
@@ -27,7 +26,7 @@ def backoff_delay(attempt: int, *, base_s: float, cap_s: float, factor: float = 
     """
     if attempt < 0 or base_s < 0 or cap_s < 0 or factor < 1:
         raise ValueError("attempt, base_s and cap_s must be >= 0 and factor >= 1")
-    # Compare in log space would be overkill; cap the exponent to keep the float finite.
+    # Cap the exponent to keep the float finite.
     exponent = min(attempt, 64)
     return float(min(cap_s, base_s * factor**exponent))
 
@@ -85,7 +84,7 @@ async def retry_async[T](
     Args:
         fn: The coroutine factory to call.
         attempts: Total attempts, at least 1.
-        retry_on: Exception types that may be retried. Anything else propagates at once.
+        retry_on: Exception types that may be retried.
         base_s: Base delay for :func:`backoff_delay`.
         cap_s: Delay cap for :func:`backoff_delay`.
         rng: Random source for jitter.
@@ -95,8 +94,7 @@ async def retry_async[T](
         Whatever ``fn`` returns on its first success.
 
     Raises:
-        Exception: The last listed exception once attempts are exhausted, or any
-            unlisted exception immediately.
+        Exception: The last listed exception, or any unlisted one at once.
     """
     if attempts < 1:
         raise ValueError("attempts must be >= 1")

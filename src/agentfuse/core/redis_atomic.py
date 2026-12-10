@@ -1,23 +1,6 @@
 """Atomic Redis counters: check-and-increment in one Lua script, on integer micro-units.
 
-``reserve`` adds ``amount`` only if the counter would stay at or below ``cap``. Because
-the read, compare and write happen inside one script, N concurrent callers can never
-push the counter past the cap, which a read-then-write pair cannot promise.
-
-A counter rebuilt from a durable record (:meth:`CappedCounter.seed`) can already count
-work whose own reservation has not happened yet. The seed names that work (its
-*members*), in a companion set beside the counter (the counter's key plus
-:data:`COUNTED_SUFFIX`). A reservation that names a member it finds there adds nothing,
-because the seed counts it already; so the rebuilt counter counts everything once.
-
-The two keys are meant to live and die together, but Redis can drop one of them alone (an
-eviction policy picks keys one at a time). A lost counter is rebuilt. A lost set would
-make its members count twice, so every seed also adds :data:`SEEDED_MARKER`, which no
-reservation takes out: a reservation that requires the counter and finds it without its
-marker deletes the counter and reports it missing, so the caller rebuilds both.
-
-Any Redis fault (connection, timeout, a non-integer value in the key) surfaces as
-:class:`CounterUnavailableError`. Callers treat that as a refusal, never as zero.
+Any Redis fault raises :class:`CounterUnavailableError`; callers refuse, never assume zero.
 """
 
 from __future__ import annotations
@@ -30,21 +13,14 @@ import redis.asyncio as aioredis
 from redis.exceptions import RedisError
 
 COUNTED_SUFFIX = ":counted"
-"""Appended to a counter's key to name the set of members its seed already counts."""
+"""Suffix for the set of members a seed already counts."""
 
 SEEDED_MARKER = "#seeded"
-"""Every seed puts this in its counted set and nothing takes it out: a seeded counter whose
-set lacks it has lost the set. It cannot be a member."""
+"""In every seeded counted set; if it is missing, the set was lost."""
 
-# KEYS[1]=counter  KEYS[2]=its counted set  ARGV[1]=amount  ARGV[2]=cap  ARGV[3]=ttl seconds
-# ARGV[4]='1' to require the key  ARGV[5]=member ('' for none)  ARGV[6]=the seed's marker
-# Returns {1, new_total} when admitted, {0, current_total} when it would exceed the cap, and
-# {-1, 0} when the key is missing and ARGV[4] asks for it to exist (the caller seeds it first).
-# A required key whose set has lost the marker is deleted and reported as {-2, 0}: its seed's
-# members would otherwise count twice, so the caller rebuilds it as if it were missing.
-# A member the seed already counted adds nothing when admitted; when refused, its amount
-# comes back out of the counter, since the seed added it. Either way it leaves the set.
-# A non-integer value makes tonumber() return nil and the script raise: unreadable, not zero.
+# KEYS: counter, counted set. ARGV: amount, cap, ttl, require ('1'), member, marker.
+# Returns {1,total} admitted, {0,total} over cap, {-1,0} missing, {-2,0} marker lost.
+# A seeded member adds nothing; if refused, its amount comes back out.
 _RESERVE_LUA = """
 local raw = redis.call('GET', KEYS[1])
 local current = 0
@@ -84,11 +60,8 @@ end
 return {1, total}
 """
 
-# KEYS[1]=counter  KEYS[2]=its counted set  ARGV[1]=amount  ARGV[2]=ttl seconds
-# ARGV[3]=the seed's marker  ARGV[4..]=members
-# Creates the counter at ARGV[1] and replaces the counted set (the marker and the members, with
-# the counter's TTL), unless the counter exists.
-# Returns 1 when this call created it, 0 when another writer got there first.
+# KEYS: counter, counted set. ARGV: amount, ttl, marker, members...
+# Create counter and counted set unless the counter exists. Returns 1 if created.
 _SEED_LUA = """
 if redis.call('EXISTS', KEYS[1]) == 1 then
   return 0
@@ -102,9 +75,8 @@ redis.call('EXPIRE', KEYS[2], tonumber(ARGV[2]))
 return 1
 """
 
-# KEYS[1]=counter  KEYS[2]=its counted set  ARGV[1]=member  ARGV[2]=amount
-# Takes a member that will never reserve out of the set, and its amount out of the counter
-# (floored at zero, keeping the TTL). Returns 1 if the seed had counted it, else 0.
+# KEYS: counter, counted set. ARGV: member, amount.
+# Drop a seeded member and its amount, floored at 0. Returns 1 if it was seeded.
 _WITHDRAW_LUA = """
 if redis.call('SREM', KEYS[2], ARGV[1]) == 0 then
   return 0
@@ -125,7 +97,7 @@ redis.call('SET', KEYS[1], total, 'KEEPTTL')
 return 1
 """
 
-# KEYS[1]=counter  ARGV[1]=amount. Decrement, floored at zero. Returns the new total.
+# Subtract ARGV[1] from KEYS[1], floored at 0. Returns the new total.
 _RELEASE_LUA = """
 local raw = redis.call('GET', KEYS[1])
 if not raw then
@@ -144,7 +116,7 @@ redis.call('SET', KEYS[1], total, 'KEEPTTL')
 return total
 """
 
-# KEYS[1]=counter  ARGV[1]=amount  ARGV[2]=ttl seconds. Unconditional add (spend already happened).
+# Add ARGV[1] to KEYS[1] unconditionally; set TTL ARGV[2] if none.
 _ADD_LUA = """
 local total = redis.call('INCRBY', KEYS[1], tonumber(ARGV[1]))
 if redis.call('TTL', KEYS[1]) < 0 then
@@ -154,8 +126,7 @@ return total
 """
 
 
-# KEYS[1]=counter  ARGV[1]=signed delta. Applies only to an existing key, floored at zero,
-# keeping its TTL. Returns the new total, or -1 when the key is missing (nothing is created).
+# Add signed ARGV[1] to an existing KEYS[1], floored at 0. Returns -1 if missing.
 _ADJUST_LUA = """
 local raw = redis.call('GET', KEYS[1])
 if not raw then
@@ -185,9 +156,9 @@ class ReserveResult:
     admitted: bool
     total: int
     missing: bool = False
-    """The key did not exist and the caller required it to (nothing was added)."""
+    """The key was required but missing; nothing was added."""
     seed_lost: bool = False
-    """The key existed without its seed's counted set, so it was deleted (``missing`` too)."""
+    """The key had lost its seed's counted set, so it was deleted."""
 
 
 class CappedCounter:
@@ -225,13 +196,8 @@ class CappedCounter:
             key: Counter key.
             amount: Units to add; must be >= 0.
             cap: Inclusive ceiling; must be >= 0.
-            require_existing: Report a missing key (``missing=True``) instead of treating it as
-                zero, so the caller can rebuild it from a durable record with :meth:`seed`.
-                Only :meth:`seed` may create such a key: one found without its seed's counted
-                set is deleted and reported missing too (``seed_lost=True``).
-            member: Names this reservation. If the seed of ``key`` counted it already, nothing
-                is added: it is admitted while the total is at or below ``cap``, and when
-                refused its ``amount`` is taken back out.
+            require_existing: Report a missing key instead of treating it as zero.
+            member: Names this reservation; a member the seed already counted adds nothing.
 
         Returns:
             Whether the reservation was admitted, and the resulting (or current) total.
@@ -263,13 +229,10 @@ class CappedCounter:
     async def seed(self, key: str, amount: int, *, counted: Iterable[str] = ()) -> bool:
         """Create ``key`` at ``amount`` with the TTL, unless it already exists.
 
-        Its counted set is replaced by ``counted`` and :data:`SEEDED_MARKER`, with the same TTL.
-
         Args:
             key: Counter key.
             amount: Starting units; must be >= 0.
-            counted: Members whose amounts ``amount`` already includes although they have not
-                reserved yet; their own :meth:`reserve` then adds nothing.
+            counted: Members ``amount`` already includes; their :meth:`reserve` adds nothing.
 
         Returns:
             ``True`` if this call created the key; ``False`` if another writer got there first.
@@ -293,9 +256,6 @@ class CappedCounter:
     async def withdraw(self, key: str, member: str, amount: int) -> bool:
         """Take a member that will never reserve out of the seed of ``key``.
 
-        Its ``amount`` comes off the counter (floored at zero) if the seed had counted it;
-        otherwise nothing changes.
-
         Args:
             key: Counter key.
             member: The member, as given to :meth:`seed`.
@@ -317,9 +277,7 @@ class CappedCounter:
     async def adjust(self, key: str, delta: int) -> int | None:
         """Add a signed ``delta`` to an existing key, flooring at zero; never create the key.
 
-        A missing key is left missing, so the next :meth:`reserve` with
-        ``require_existing`` rebuilds it from the durable record instead of starting
-        from a partial figure.
+        A missing key stays missing, so :meth:`reserve` rebuilds it from the durable record.
 
         Args:
             key: Counter key.

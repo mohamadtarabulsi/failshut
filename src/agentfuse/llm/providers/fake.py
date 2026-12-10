@@ -1,9 +1,6 @@
 """A scriptable provider for tests and the demo. No network, no keys.
 
-Per model you can queue one-shot outcomes (:class:`FakeReply`, :class:`FakeFailure`,
-:class:`FakeHang`) or set a standing outage that fails every call until cleared.
-Token usage is deterministic (about four characters per token) so costs are
-reproducible to the last decimal place.
+Token usage is deterministic (about four characters per token).
 """
 
 from __future__ import annotations

@@ -1,21 +1,6 @@
 """A fail-closed kill switch: CLEAR, PAUSE or HALT, held in Redis and Postgres.
 
-Rules, each one a refusal by default:
-
-* Any value other than exactly ``CLEAR``, ``PAUSE`` or ``HALT`` reads as HALT.
-* Redis unreadable reads as HALT. A missing Redis key falls back to the durable row; a
-  missing or unreadable durable row reads as HALT.
-* A CLEAR in Redis is confirmed against the durable row on every read, and the durable
-  mode wins: an engage whose Redis write failed still refuses everywhere. PAUSE or HALT
-  in Redis refuses at once, without touching Postgres.
-* Engaging writes Redis FIRST (every reader refuses at once), then the durable row and
-  an event.
-* Clearing writes the durable row FIRST and Redis LAST, so callers resume only after the
-  operator's action is on record. It needs the configured confirmation phrase; every
-  attempt, refused or not, is written to the event log.
-
-The switch is operator-controlled. It is not exposed as an MCP tool: an agent can be
-stopped by the switch but can never clear it.
+Anything unreadable or unknown reads as HALT; engage writes Redis first, clear last.
 """
 
 from __future__ import annotations
@@ -52,7 +37,7 @@ def parse_mode(raw: object) -> KillMode:
         raw: The stored value.
 
     Returns:
-        The mode. Only the exact strings ``CLEAR``, ``PAUSE`` and ``HALT`` are recognised.
+        The mode.
     """
     if type(raw) is str:
         for mode in KillMode:
@@ -142,10 +127,6 @@ class KillSwitch:
     ) -> KillSwitch:
         """Create the switch the services and the CLI address for these settings.
 
-        The confirmation phrase, the statement timeout and the Redis key prefix come from
-        ``settings``, so the switch reads the same key as ``agentfuse-kill-switch`` and
-        the MCP server of the same deployment.
-
         Args:
             settings: Process settings (``AGENTFUSE_*``).
             db: Connection source for the durable row.
@@ -194,8 +175,7 @@ class KillSwitch:
             return KillMode.HALT
         durable = KillMode.HALT if state is None else state.mode
         if durable is not KillMode.CLEAR:
-            # Not repaired from here: a reader rewriting Redis could race an operator's clear
-            # and leave the switch stuck. The operator's next engage or clear rewrites it.
+            # Don't repair Redis here: it could race an operator's clear.
             logger.critical("kill_switch.redis_stale", scope=self._scope, durable=durable.value)
         return durable
 
@@ -219,7 +199,7 @@ class KillSwitch:
 
         Raises:
             ValueError: ``mode`` is CLEAR (use :meth:`clear`).
-            KillSwitchWriteError: Either write failed. The other write was still attempted.
+            KillSwitchWriteError: Either write failed; the other was still attempted.
         """
         if mode is KillMode.CLEAR:
             raise ValueError("engage takes PAUSE or HALT; clearing goes through clear()")
@@ -227,8 +207,7 @@ class KillSwitch:
         try:
             await self._redis.set(self._key, mode.value)
         except RedisError as exc:
-            # Readers that cannot reach Redis read HALT; readers that still see CLEAR
-            # there confirm it against the durable row written next, and refuse.
+            # Readers still refuse: they check CLEAR against the durable row.
             failures.append(f"redis: {exc}")
         try:
             await self._write_durable(mode, action="engage", reason=reason, actor=actor)
@@ -250,7 +229,7 @@ class KillSwitch:
             KillSwitchConfirmationError: Wrong phrase, or blank operator or reason. Audited.
             KillSwitchWriteError: A write failed; the switch still reads as engaged.
         """
-        # surrogatepass: a phrase holding undecodable input is a wrong phrase, audited, not a crash.
+        # surrogatepass: undecodable input is a wrong phrase, not a crash.
         phrase_ok = hmac.compare_digest(
             confirmation.encode("utf-8", "surrogatepass"), self._phrase.encode("utf-8", "surrogatepass")
         )

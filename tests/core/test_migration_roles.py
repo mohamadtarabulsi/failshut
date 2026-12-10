@@ -1,9 +1,4 @@
-"""The migrations run as a login role without superuser rights, the way a DBA sets one up.
-
-Roles are cluster-wide, so each test makes a login role with a random name and a database
-that role owns, and drops both afterwards (and any app role it made for itself).
-``agentfuse_app`` itself already exists: the suite's own migrations made it.
-"""
+"""Migrations run as a login role without superuser rights, as a DBA sets one up."""
 
 from __future__ import annotations
 
@@ -52,10 +47,7 @@ def _admin_url(database: str) -> str:
 
 @asynccontextmanager
 async def _app_role(*, create: bool = True) -> AsyncIterator[str]:
-    """A name for an app role, made as a DBA would (``CREATE ROLE ... NOLOGIN NOBYPASSRLS``)
-    unless ``create`` is false, and dropped afterwards. Enter it before the login roles that
-    use it, so their databases, which hold its grants, are dropped first.
-    """
+    """An app role made as a DBA would; enter it before the login roles using it."""
     name = f"agentfuse_mig_{uuid.uuid4().hex[:10]}_app"
     admin = await asyncpg.connect(DATABASE_URL, timeout=CONNECT_TIMEOUT_S)
     try:
@@ -69,7 +61,7 @@ async def _app_role(*, create: bool = True) -> AsyncIterator[str]:
 
 @asynccontextmanager
 async def _login(*, createrole: bool, member: bool) -> AsyncIterator[Login]:
-    """A login role (never superuser or BYPASSRLS) and a database it owns, with a schema of its own."""
+    """A non-superuser login role with a database and schema it owns."""
     login = Login(
         role=f"agentfuse_mig_{uuid.uuid4().hex[:10]}",
         password=secrets.token_urlsafe(24),
@@ -140,7 +132,7 @@ async def test_a_login_role_a_dba_made_a_member_of_the_app_role_runs_every_migra
 async def test_a_role_that_may_not_switch_to_the_app_role_is_told_what_a_dba_must_grant(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """CREATEROLE is not enough once ``agentfuse_app`` exists: only its creator holds ADMIN on it."""
+    """CREATEROLE is not enough: only the app role's creator holds ADMIN on it."""
     async with _login(createrole=True, member=False) as login:
         code, _, err = await _migrate(monkeypatch, capsys, login.url(f"?search_path={SCHEMA}"))
     assert code == 1
@@ -155,7 +147,7 @@ async def test_a_role_that_may_not_switch_to_the_app_role_is_told_what_a_dba_mus
 
 
 async def _set_true() -> str:
-    """From Postgres 16 on, the hint names the SET option: a plain GRANT keeps an existing SET FALSE."""
+    """Postgres 16+ hints WITH SET TRUE: a plain GRANT keeps SET FALSE."""
     admin = await asyncpg.connect(DATABASE_URL, timeout=CONNECT_TIMEOUT_S)
     try:
         version = int(await admin.fetchval("SHOW server_version_num"))
@@ -181,7 +173,7 @@ async def test_a_membership_without_the_set_option_gets_a_hint_that_fixes_it(
                 await admin.execute(f'GRANT {APP_ROLE} TO "{login.role}" WITH SET FALSE')
             code, _, err = await _migrate(monkeypatch, capsys, login.url(f"?search_path={SCHEMA}"))
             assert code == 1
-            await admin.execute(_hinted(err))  # the DBA runs what the hint says, literally
+            await admin.execute(_hinted(err))
         finally:
             await admin.close(timeout=CONNECT_TIMEOUT_S)
         code, out, err = await _migrate(monkeypatch, capsys, login.url(f"?search_path={SCHEMA}"))
@@ -204,7 +196,7 @@ async def test_a_role_that_may_not_create_the_app_role_is_told_what_a_dba_must_r
         assert hinted == f"CREATE ROLE {app_role} NOLOGIN NOBYPASSRLS; GRANT {app_role} TO {login.role}"
         admin = await asyncpg.connect(DATABASE_URL, timeout=CONNECT_TIMEOUT_S)
         try:
-            await admin.execute(hinted)  # the DBA runs what the hint says, literally
+            await admin.execute(hinted)
         finally:
             await admin.close(timeout=CONNECT_TIMEOUT_S)
         code, _, err = await _migrate(monkeypatch, capsys, login.url(f"?search_path={SCHEMA}"))
@@ -257,7 +249,7 @@ async def test_a_schema_the_login_role_may_not_create_in_is_named_with_the_grant
                     f"role {login.role} may not create tables in schema dba_owned"
                 ) in err
                 assert _hinted(err) == f"GRANT USAGE, CREATE ON SCHEMA dba_owned TO {login.role}"
-            await admin.execute(_hinted(err))  # the DBA runs what the hint says, literally
+            await admin.execute(_hinted(err))
             code, out, err = await _migrate(monkeypatch, capsys, login.url("?search_path=dba_owned"))
             assert code == 0, err
             assert f"applied {len(load_migrations(MIGRATIONS))} migration(s)" in out
@@ -320,7 +312,7 @@ async def test_deployments_that_share_a_cluster_cannot_read_each_others_tenants(
             finally:
                 await conn.close(timeout=CONNECT_TIMEOUT_S)
         for reader, owner in ((a, b), (b, a)):
-            # PUBLIC may connect to every database: the schema and tables are what stay closed.
+            # PUBLIC can connect to any database; schema and tables stay closed.
             url = reader.url().replace(f"/{reader.database}", f"/{owner.database}")
             conn = await asyncpg.connect(url, timeout=CONNECT_TIMEOUT_S)
             try:

@@ -1,10 +1,6 @@
 """structlog configuration for a process that runs agentfuse.
 
-The library only emits: every module logs through ``structlog.get_logger(__name__)`` and
-configures nothing on import. The host process decides where lines go, by calling
-:func:`configure_logging` once at startup (the demo services and the CLIs do) or by
-configuring structlog itself. Unconfigured, structlog's own default applies (readable
-lines on stdout).
+The library configures nothing on import; the host calls :func:`configure_logging` once.
 """
 
 from __future__ import annotations
@@ -29,11 +25,9 @@ def configure_logging(
     Args:
         json: Render JSON lines when ``True``; a readable console format otherwise.
         level: Minimum level to emit.
-        silent: Emit nothing (for output meant for people, such as the demo).
+        silent: Emit nothing.
         stream: Where lines go; standard output when omitted. Ignored with ``stdlib``.
-        stdlib: Hand each rendered event to the standard ``logging`` module, under the
-            emitting module's name (``agentfuse.llm.gateway`` and so on), so the host's
-            handlers, levels and formatters apply.
+        stdlib: Send events to the standard ``logging`` module under the emitting module's name.
     """
     renderer: structlog.typing.Processor = (
         structlog.processors.JSONRenderer() if json else structlog.dev.ConsoleRenderer(colors=False)
@@ -44,8 +38,7 @@ def configure_logging(
     elif stdlib:
         factory = structlog.stdlib.LoggerFactory()
     else:
-        # Without a stream, each logger resolves sys.stdout when it is made, so a
-        # replaced stdout (a test capture, a daemon redirect) is followed.
+        # No stream: follow sys.stdout even if it is replaced later.
         factory = structlog.PrintLoggerFactory(file=stream)
     structlog.configure(
         processors=[

@@ -1,14 +1,6 @@
 """Show the mutation gate going red on this repository.
 
-Clones HEAD into a scratch directory, commits a range guard in ``to_money`` that no
-test pins, and runs this checkout's gate on that commit. The self-test passes only if the gate
-exits 1 and names a survivor. Nothing is written to this repository.
-
-Usage: ``python tools/mutation_selftest.py``. Exit codes: 0 the gate went red as
-expected, 1 it did not, 2 the self-test could not be set up, the gate ran out of time, or
-SIGTERM stopped the self-test. In the last two cases the gate is sent SIGTERM and waited
-for, so that it kills its tests and removes its own scratch copy; Ctrl-C does the same
-and then ends the self-test with exit 130.
+Commits an unpinned guard in a scratch clone and expects the gate to exit 1.
 """
 
 from __future__ import annotations
@@ -31,7 +23,7 @@ UNPINNED_GUARD = """    if abs(result) > Decimal("1e15"):
         raise MoneyParseError("amount out of range")
 """
 SCRATCH_IDENTITY = ("-c", "user.name=gate-selftest", "-c", "user.email=gate-selftest@example.com")
-# Example limits: the whole gate run, and its clean-up once it has been sent SIGTERM.
+# Limits for the gate run and for its clean-up after SIGTERM.
 GATE_TIMEOUT_S = 1800.0
 GATE_STOP_TIMEOUT_S = 120.0
 
@@ -70,15 +62,12 @@ def run_gate(
 ) -> tuple[int | None, str]:
     """Run the gate and collect its output; stop it cleanly if the self-test is cut short.
 
-    The gate runs in its own session, so a Ctrl-C at the terminal reaches only the
-    self-test. On a timeout, SIGTERM to the self-test or Ctrl-C, the gate is sent SIGTERM
-    and waited for (up to ``stop_timeout_s``, then killed): SIGTERM is the signal on which
-    it kills its running tests and removes its scratch copy.
+    On a timeout, SIGTERM or Ctrl-C the gate gets SIGTERM so it can clean up.
 
     Args:
         command: The gate's argv.
         timeout_s: Limit for the whole run, in seconds.
-        stop_timeout_s: Limit for the gate's clean-up once it has been sent SIGTERM.
+        stop_timeout_s: Limit for the gate's clean-up after SIGTERM.
 
     Returns:
         The gate's exit code, or ``None`` if it ran out of time, and its output.
@@ -118,8 +107,7 @@ def main() -> int:
     """Run the self-test.
 
     Returns:
-        0 if the gate went red, 1 if it did not, 2 if setup failed, the gate ran out of
-        time or SIGTERM stopped the self-test.
+        0 the gate went red, 1 it did not, 2 setup failed, timeout or SIGTERM.
     """
     try:
         with _stop_on_sigterm():

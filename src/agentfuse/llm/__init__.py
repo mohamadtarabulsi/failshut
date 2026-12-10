@@ -2,13 +2,10 @@
 
 Pipeline for every call::
 
-    spend flag (fast refusal)
-      -> PII scrub -> cache guard -> breaker -> daily cap -> spend flag (re-check)
+    spend flag -> PII scrub -> cache guard -> breaker -> daily cap -> spend flag
       -> provider -> ledger -> budget alerts -> spend-cap evaluation
 
-Start with :func:`build_gateway` (connections you own) or :func:`create_gateway`
-(connections opened from settings). Every name below is also importable from the module
-that defines it.
+Start with :func:`build_gateway` or :func:`create_gateway`.
 """
 
 from __future__ import annotations
@@ -31,6 +28,7 @@ from agentfuse.llm.errors import (
     ProviderError,
     ProviderRateLimitedError,
     ProviderRefusalError,
+    ProviderRejectedAfterStartError,
     ProviderTimeoutError,
     ProviderUnavailableError,
     ProviderValidationError,
@@ -93,6 +91,7 @@ __all__ = [
     "ProviderError",
     "ProviderRateLimitedError",
     "ProviderRefusalError",
+    "ProviderRejectedAfterStartError",
     "ProviderRequest",
     "ProviderResponse",
     "ProviderTimeoutError",

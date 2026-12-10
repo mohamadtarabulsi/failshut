@@ -24,7 +24,7 @@ async def test_migrations_are_idempotent(db_conn: asyncpg.Connection) -> None:
     names = [name for name, _ in load_migrations(MIGRATIONS)]
     assert names == sorted(names)
     assert await apply_migrations(db_conn, timeout_s=30) == [], "the packaged set is the default"
-    # A subset, not equality: a database shared with a newer checkout may hold more.
+    # Subset: a shared database may hold newer migrations.
     rows = await db_conn.fetch(f"SELECT version FROM {MIGRATIONS_TABLE}")  # noqa: S608 - constant name
     applied = {row["version"] for row in rows}
     assert set(names) <= applied
@@ -49,7 +49,7 @@ async def test_a_folder_without_migrations_refuses_instead_of_reporting_success(
 
 @asynccontextmanager
 async def _empty_database() -> AsyncIterator[str]:
-    """A database with nothing in it, not even the bookkeeping table; dropped afterwards."""
+    """An empty database, without even the bookkeeping table; dropped afterwards."""
     name = f"agentfuse_scratch_{uuid.uuid4().hex[:12]}"
     admin = await asyncpg.connect(DATABASE_URL, timeout=CONNECT_TIMEOUT_S)
     try:
@@ -66,7 +66,7 @@ async def test_a_first_run_creates_even_the_bookkeeping_table_under_the_lock() -
         holder = await asyncpg.connect(url, timeout=CONNECT_TIMEOUT_S)
         runner = await asyncpg.connect(url, timeout=CONNECT_TIMEOUT_S)
         try:
-            await holder.execute("SELECT pg_advisory_lock($1)", _MIGRATION_LOCK_KEY)  # another run's
+            await holder.execute("SELECT pg_advisory_lock($1)", _MIGRATION_LOCK_KEY)  # as another run
             run = asyncio.create_task(apply_migrations(runner, timeout_s=30))
             await asyncio.sleep(0.5)
             made = await holder.fetchval("SELECT to_regclass($1) IS NOT NULL", MIGRATIONS_TABLE)

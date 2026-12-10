@@ -121,8 +121,7 @@ async def test_create_gateway_wires_limits_telemetry_and_budgets_from_settings(
         redis_key_prefix=key_prefix,
         breaker_failure_threshold=1,
         tier_monthly_budget_usd=Decimal("0.00001"),
-        # Each call costs $0.00002 and reserves a worst case of about $0.000127 first:
-        # two calls fit under the cap, the third's worst case does not.
+        # Calls cost $0.00002 but reserve ~$0.000127: the third does not fit.
         global_monthly_cap_usd=Decimal("0.00015"),
     )
     p1, p2 = EchoProvider("p1", down=True), EchoProvider("p2")

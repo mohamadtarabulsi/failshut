@@ -49,8 +49,7 @@ class LookaheadError(ValueError):
 class FeatureRow:
     """A decision instant and the knowledge time of each feature it used.
 
-    A column whose knowledge time could not be measured is given as ``None``; it is
-    rejected, because a row that cannot be shown leak-free is treated as leaking.
+    A ``None`` knowledge time is rejected as leaking.
     """
 
     decision_at: datetime

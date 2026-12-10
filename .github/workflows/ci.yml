@@ -10,7 +10,7 @@ permissions:
 
 concurrency:
   group: ci-${{ github.ref }}
-  # A new push to a pull request supersedes its last run; every push to main gets a result.
+  # Cancel superseded PR runs; every push to main runs to the end.
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -73,8 +73,7 @@ jobs:
     name: mutation gate on the changed lines
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
-    # A change to the gate itself runs its own slow tests once per mutant (about half an
-    # hour locally), so this job gets more time than the others.
+    # Gate changes rerun the gate's slow tests per mutant, so allow more time.
     timeout-minutes: 60
     services:
       postgres:
@@ -134,8 +133,7 @@ jobs:
           python-version: ${{ env.PYTHON_VERSION }}
           cache: pip
       - run: pip install -e '.[dev,anthropic]'
-      # Commits a guard no test pins in a scratch clone (never pushed) and passes only
-      # if the gate exits 1 with a survivor.
+      # Passes only if the gate goes red on an unpinned guard.
       - run: python tools/mutation_selftest.py
 
   compose:
@@ -217,7 +215,7 @@ jobs:
           python-version: ${{ env.PYTHON_VERSION }}
           cache: pip
       - run: pip install '.[dev,anthropic]'
-      # Everything but certifi and pathspec must be permissive; those two must stay MPL-2.0.
+      # All permissive, except certifi and pathspec, which must stay MPL-2.0.
       - run: >-
           pip-licenses --partial-match --ignore-packages certifi pathspec
           --allow-only="MIT;BSD;Apache;PSF;ISC"

@@ -1,5 +1,5 @@
 -- Kill switch: one durable row per scope plus an append-only event log.
--- Redis holds the fast copy; this row is the record of truth when Redis loses the key.
+-- Redis holds the fast copy; this row wins when Redis loses the key.
 CREATE TABLE IF NOT EXISTS kill_switch_state (
     scope      text PRIMARY KEY,
     mode       text NOT NULL CHECK (mode IN ('CLEAR', 'PAUSE', 'HALT')),

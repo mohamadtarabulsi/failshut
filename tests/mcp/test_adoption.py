@@ -136,7 +136,7 @@ async def test_tokens_from_an_identity_provider_with_its_own_claims(
     )
     async with running_server(db, redis, key_prefix, verifier=verifier, keys=keys) as harness:
         await db_conn.execute("INSERT INTO tenant_accounts (tenant_id, cash_usd) VALUES ($1, 50000)", org)
-        # No jti, a provider-style sub, scopes as an ``scp`` list.
+        # No jti, a provider-style sub, scopes as an scp list.
         token = sign(keys, {"sub": "auth0|65a1b2c3", "org_id": org, "scp": ["positions:read"]})
         async with harness.client(token) as client:
             book = structured(await client.call_tool("list_positions", {}))

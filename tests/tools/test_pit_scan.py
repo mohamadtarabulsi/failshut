@@ -1,8 +1,4 @@
-"""The point-in-time scanner flags reads that do not bound both time axes.
-
-Every test runs the command on a throwaway tree and reads its ``path:line: message``
-output, so each one pins behaviour a user sees.
-"""
+"""The point-in-time scanner flags reads that do not bound both time axes."""
 
 from __future__ import annotations
 
@@ -673,8 +669,7 @@ def test_a_constant_bound_again_is_an_interpolation(scan: Scan, shadow: str) -> 
 
 
 def test_the_repository_read_path_is_checked_not_exempted(scan: Scan) -> None:
-    # asof_latest_sql interpolates a validated table name. The scan must see that
-    # read: green as shipped, red as soon as either bound is removed.
+    # asof_latest_sql interpolates a table name; the scan must still see it.
     source = (ROOT / "src" / "agentfuse" / "pit" / "asof.py").read_text()
     line = next(
         n for n, text in enumerate(source.splitlines(), 1) if "FROM {plain_identifier(table)}" in text
@@ -988,8 +983,7 @@ def test_sql_files_are_scanned_with_the_same_rules(scan: Scan) -> None:
 
 
 def test_statements_without_semicolons_are_checked_apart(scan: Scan) -> None:
-    # A PL/pgSQL loop body and the next query of a named-query file carry WHERE
-    # conditions of their own; they must not bound the read before them.
+    # A later statement's WHERE must not bound the read before it.
     loop = """\
     CREATE FUNCTION rebuild_snapshot(p_asof timestamptz) RETURNS void LANGUAGE plpgsql AS $$
     DECLARE
@@ -1040,8 +1034,7 @@ def test_reads_without_from_in_sql_files(scan: Scan) -> None:
 
 
 def test_copy_data_rows_are_not_read_as_sql(scan: Scan) -> None:
-    # psql reads the rows after COPY ... FROM stdin up to the line \\. as data, so a quote
-    # or a comment opener in a row does not hide the statements after them.
+    # psql reads the rows after COPY ... FROM stdin, up to \\., as data.
     seed = """\
     CREATE TABLE symbols (id int, name text);
     COPY symbols (id, name) FROM stdin;
@@ -1055,16 +1048,14 @@ def test_copy_data_rows_are_not_read_as_sql(scan: Scan) -> None:
     \\.
     TABLE pit_observations;
     """
-    # The rows start on the line after the statement; the rest of its own line is SQL.
+    # Rows start on the next line; the rest of the COPY line is SQL.
     same_line = """\
     COPY symbols FROM stdin; SELECT * FROM pit_observations; -- loads the symbols
     1\tO'Brien Holdings
     \\.
     TABLE pit_observations;
     """
-    # With no \\. line the rows are not inline (a named query run by other code), and the
-    # text after the COPY is SQL. So is the text after COPY ... TO, after a query that
-    # reads a table named stdin, and after a COPY line whose quoted string runs on.
+    # Cases where the text after COPY is SQL, not data rows.
     not_data = """\
     -- name: load-symbols
     COPY symbols FROM STDIN;
@@ -1224,7 +1215,7 @@ def test_conditional_parts_are_read_in_every_combination_up_to_a_cap(scan: Scan)
     tables = [" FROM pit_observations o", *(f" FROM latest_{n} o" for n in range(1, pit._MAX_VARIANTS))]
     within = f'def read(kind):\n    return "SELECT o.value" + {_choice("kind", tables)} + {ALIASED_BOUNDS}\n'
     assert scan(within) == (0, [])
-    # One more branch than the cap: the string is reported, though every branch is bounded.
+    # One branch past the cap: reported even though every branch is bounded.
     beyond = _choice("kind", [*tables, " FROM latest o"])
     past = f'def read(kind):\n    return "SELECT o.value" + {beyond} + {ALIASED_BOUNDS}\n'
     assert scan(past) == (1, [f"src/reader.py:2: {OVERFLOW}"])
@@ -1241,8 +1232,7 @@ def test_conditional_parts_are_read_together(scan: Scan) -> None:
         "    )\n"
     )
     assert scan(history) == (1, [f"src/reader.py:2: {aliased('o')}"])
-    # The table comes from one part and the bounds from another: only the combination
-    # of the history table and no as-of instant reads every version.
+    # Only the history table with no as-of instant reads every version.
     together = (
         "def read(live, asof, f0, f1, f2, f3):\n"
         '    return ("SELECT o.value FROM symbols s"\n'
@@ -1275,8 +1265,7 @@ def test_past_the_cap_the_string_is_reported_and_its_branches_checked(scan: Scan
 
 
 def test_a_constant_used_only_past_the_cap_is_checked_on_its_own(scan: Scan) -> None:
-    # Only a sample of the string is checked, so it does not complete the FROM at the
-    # end of the constant, even where its use is exempt.
+    # Past the cap the constant is checked alone, even where its use is exempt.
     filters = 9
     code = (
         'HEAD = "SELECT o.value FROM "\n'
@@ -1312,7 +1301,7 @@ def test_symlinked_directories_are_followed_once(tmp_path: Path, scan: Scan) -> 
 
 
 def test_a_directory_that_cannot_be_read_exits_2(scan: Scan, monkeypatch: pytest.MonkeyPatch) -> None:
-    # Root may read any directory, so the denial is injected where the scan asks the OS.
+    # Root can read any directory, so inject the denial at the OS call.
     real_scandir, real_exists = pit.os.scandir, Path.exists
 
     def scandir(path: str) -> object:

@@ -1,17 +1,4 @@
-"""Shared fixtures. Tests that touch state run against real Postgres and Redis.
-
-If either service is unreachable the whole run FAILS (exit code 3). It never skips:
-a suite that quietly skips its database tests reports green while proving nothing.
-
-* ``db``: one connection per test inside a transaction that is rolled back afterwards,
-  wrapped as a :class:`ConnectionSource` so production code runs unchanged.
-* ``redis``: Redis DB 15 (configurable) with a per-test key prefix, cleaned up afterwards.
-* ``scratch_database``: a fresh, migrated database for a test that opens its own pool
-  (and so commits); dropped afterwards.
-
-The suite needs a dedicated database that holds no committed rows: assertions count
-rows. It refuses to start on one that does, such as the database the demo seeds.
-"""
+"""Shared fixtures over real Postgres and Redis; unreachable infra fails the run."""
 
 from __future__ import annotations
 
@@ -31,7 +18,7 @@ from agentfuse.core.db import DB_ERRORS, SingleConnectionSource, apply_migration
 from agentfuse.core.redis_client import make_redis
 
 ROOT = Path(__file__).resolve().parents[1]
-# The migrations the installed package ships: the suite tests what a user gets.
+# Test the migrations the installed package ships.
 MIGRATIONS = packaged_migrations()
 
 DATABASE_URL = os.environ.get(
@@ -40,7 +27,7 @@ DATABASE_URL = os.environ.get(
 REDIS_URL = os.environ.get("AGENTFUSE_TEST_REDIS_URL", "redis://localhost:6379/15")
 CONNECT_TIMEOUT_S = 5.0
 
-# A port nothing listens on: used to prove that unreachable state refuses.
+# Nothing listens on this port.
 DEAD_REDIS_URL = "redis://localhost:1/0"
 
 
@@ -57,7 +44,7 @@ STATE_TABLES = (
     "llm_budget_alerts",
 )
 
-# A month's totals row stays behind, at zero, once the rows it counted are deleted.
+# Month totals rows stay at zero after their rows are deleted.
 COMMITTED = {"llm_spend_months": "spent_usd <> 0 OR reserved_usd <> 0"}
 
 
@@ -105,12 +92,7 @@ def pytest_sessionstart(session: pytest.Session) -> None:
 
 @pytest.fixture(autouse=True)
 def no_outside_settings(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Hide the ``AGENTFUSE_*`` settings of the shell the suite was started from.
-
-    A developer who sourced ``.env`` before ``make test`` would otherwise hand every test
-    their key prefix, app role and limits. Only ``AGENTFUSE_TEST_*`` (where the suite
-    connects) is kept; a test sets any other setting it needs itself.
-    """
+    """Hide the shell's ``AGENTFUSE_*`` settings, except ``AGENTFUSE_TEST_*``."""
     for name in list(os.environ):
         if name.startswith("AGENTFUSE_") and not name.startswith("AGENTFUSE_TEST_"):
             monkeypatch.delenv(name)
@@ -137,11 +119,7 @@ def db(db_conn: asyncpg.Connection) -> SingleConnectionSource:
 
 @pytest.fixture
 async def scratch_database() -> AsyncIterator[str]:
-    """A fresh database with every migration applied, dropped after the test.
-
-    For a test that opens its own pool and therefore commits. Needs a role that may
-    create databases (the suite's role already creates roles in a migration).
-    """
+    """A fresh migrated database for a test that commits; dropped afterwards."""
     name = f"agentfuse_scratch_{uuid.uuid4().hex[:12]}"
     admin = await asyncpg.connect(DATABASE_URL, timeout=CONNECT_TIMEOUT_S)
     try:

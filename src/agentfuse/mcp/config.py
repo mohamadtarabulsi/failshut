@@ -1,9 +1,4 @@
-"""Build the MCP server's authentication pieces from :class:`~agentfuse.core.settings.Settings`.
-
-A deployment sets ``AGENTFUSE_MCP_*`` variables instead of writing glue code: either a
-public key file or a JWKS URL, the issuer and audience, the tenant claim and pattern, and,
-for OAuth discovery by MCP clients, the resource URL and authorization servers.
-"""
+"""Build the MCP server's authentication pieces from :class:`~agentfuse.core.settings.Settings`."""
 
 from __future__ import annotations
 

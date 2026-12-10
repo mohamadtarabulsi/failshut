@@ -1,7 +1,4 @@
-"""PII scrubbing: one case per pattern, plus payloads built to break a scrubber.
-
-Secret-shaped test values are assembled at runtime so the repository itself holds none.
-"""
+"""PII scrubbing: one case per pattern, plus payloads built to break a scrubber."""
 
 import json
 import random
@@ -14,12 +11,12 @@ import pytest
 from agentfuse.llm import pii
 from agentfuse.llm.pii import MAX_DEPTH, MAX_SCRUB_CHARS, luhn_valid, scrub, scrub_text
 
-CARD_TEST = "4111" + "1111" * 3  # the standard Luhn-valid test card number
+CARD_TEST = "4111" + "1111" * 3  # Luhn-valid test card
 SECOND_CARD = "55" + "0" * 13 + "4"  # Luhn-valid test numbers of other networks
 THIRD_CARD = "6011" + "1111" * 2 + "1117"
 AWS_SHAPED = "AKIA" + "TESTONLY" + "0" * 8
 AWS_SHAPED_LETTERS = "AKIA" + "TESTONLY" + "ABCDEFGH"
-# Fake values in the shapes real credentials take. None is a working key.
+# Fake key-shaped values, built at runtime. None is a real key.
 LIVE_SHAPED_KEY = "sk_" + "live_" + "51Habcdef" + "GHIJKL0123"
 TEST_SHAPED_KEY = "sk_" + "test_" + "Demo0nly" + "NotARealKey0001"
 DASHED_KEY = "sk-" + "proj-" + "Abc123def456" + "ghi789jkl"
@@ -45,9 +42,9 @@ FULLWIDTH = str.maketrans(
     + "\uff0d\uff20\uff0e"
     + "".join(chr(0xFF41 + i) for i in range(26)),
 )
-ZWSP = "\u200b"  # zero-width space (a format character)
+ZWSP = "\u200b"  # zero-width space
 NBSP = "\u00a0"  # no-break space
-SHY = "\u00ad"  # soft hyphen (a format character)
+SHY = "\u00ad"  # soft hyphen
 EN_DASH = "\u2013"
 GROUPS = [CARD_TEST[i : i + 4] for i in range(0, 16, 4)]
 
@@ -71,7 +68,7 @@ GROUPS = [CARD_TEST[i : i + 4] for i in range(0, 16, 4)]
         ("api_key=" + "q" * 6 + "Zr9", "api_key=[redacted:api_key]", "api_key"),
         ('{"token": "' + "t" * 5 + '42"}', '{"token": "[redacted:api_key]"}', "api_key"),
     ],
-    # Explicit ids: the default ids would copy the key-shaped samples into pytest's cache.
+    # Explicit ids keep key-shaped samples out of pytest's cache.
     ids=[
         "ssn",
         "phone-us",
@@ -270,7 +267,7 @@ def test_oversized_text_is_truncated_and_flagged() -> None:
         (f"bot {BOT_TOKEN} posts", "bot [redacted:secret_token] posts", "secret_token"),
         (f"user {USER_TOKEN} posts", "user [redacted:secret_token] posts", "secret_token"),
     ],
-    # Explicit ids: the default ids would copy the key-shaped samples into pytest's cache.
+    # Explicit ids keep key-shaped samples out of pytest's cache.
     ids=[
         "key-identifier-prefix",
         "key-db-password",
@@ -319,8 +316,7 @@ def test_common_real_world_forms_are_redacted(text: str, expected: str, kind: st
 
 
 def test_text_outside_redactions_is_sent_exactly_as_written() -> None:
-    # Fullwidth letters, no-break and zero-width spaces, combining marks and emoji stay
-    # untouched; only the email (with a zero-width space inside it) is replaced.
+    # Only the email is replaced; every other odd character is kept.
     before = f"\uff2e\uff4f\uff54\uff45\uff1a{NBSP}cafe\u0301 {ZWSP}reach "
     after = f" \u2014 merci \U0001f600 {'x'.translate(FULLWIDTH)}{ZWSP}"
     out, report = scrub_text(f"{before}jane{ZWSP}@example.com{after}")
@@ -572,7 +568,7 @@ def test_a_ligature_inside_an_email_is_redacted_with_it() -> None:
 
 
 def test_the_shadow_copy_is_never_more_than_twice_the_text() -> None:
-    # U+FDFA folds to 18 characters and U+247D to four: both are copied as they are.
+    # U+FDFA folds to 18 chars and U+247D to 4: both are kept as is.
     for char in ("\ufdfa", "\u247d", "\ufb03", "\ufb00", ZWSP, "\uff21", NBSP):
         text = f"a{char}b" * 1000
         assert all(len(shadow.text) <= 2 * len(text) for shadow in pii._shadows(text))
@@ -623,7 +619,7 @@ def test_a_long_run_of_authorization_keys_is_scrubbed_in_linear_time() -> None:
     text = ("authorization=" * 15_000)[:200_000]
     started = time.perf_counter()
     out, report = scrub_text(text)
-    # An illustrative budget: a scan that went back over the run for every key took minutes.
+    # A scan that rescanned the run for every key took minutes.
     assert time.perf_counter() - started < 2.0
     assert out == text
     assert report.total == 0
@@ -817,7 +813,7 @@ def test_values_glued_together_are_all_redacted_in_one_call(text: str, expected:
 
 
 def test_a_chain_still_growing_after_the_last_scan_is_replaced_whole() -> None:
-    # Each value hides the next one until it is redacted, so every scan finds one more.
+    # Each value hides the next until redacted: each scan finds one more.
     text = f"10.0.0.1{AWS_SHAPED_LETTERS}+44 20 7946 0123{AWS_SHAPED_LETTERS}"
     assert pii.MAX_SCRUB_PASSES == 4
     out, report = scrub_text(text)
@@ -860,7 +856,7 @@ def test_whole_numbers_that_read_as_cards_or_phone_numbers_are_scrubbed() -> Non
     assert report.counts == {"card": 2, "phone": 1}
 
 
-# Assembled at runtime: the markers and a base64 body in the shape of a key, not a key.
+# Key-shaped PEM markers and body, built at runtime. Not a real key.
 PEM_BODY = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASC" + "\n" + "AbCdEfGh+/aB1cD2eF3gH4=="
 DASHES = "-" * 5
 
@@ -919,7 +915,7 @@ def test_a_megabyte_of_unterminated_pem_markers_is_scrubbed_quickly() -> None:
 
 # --------------------------------------------------------------------------- escaped text
 
-# A random-looking value in the shape of a password, assembled at runtime.
+# Password-shaped value, built at runtime.
 SECRET_VALUE = "Xk9pQ2mZ" + "7vR4tW8y"
 
 
@@ -960,8 +956,7 @@ def test_secrets_inside_escaped_text_are_redacted(text: str) -> None:
     ids=["aws", "jwt", "token", "password", "authorization", "phone", "email"],
 )
 def test_a_value_at_the_start_of_an_escaped_line_is_redacted(value: str, expected: str, kind: str) -> None:
-    # In a JSON string a line break is a backslash and an ``n``: the ``n`` is no word glued
-    # to the value.
+    # The n of an escaped line break is not glued to the value.
     out, report = scrub_text(json.dumps({"log": f"line one\n{value}\nline three"}))
     assert json.loads(out) == {"log": f"line one\n{expected}\nline three"}
     assert report.counts == {kind: 1}
@@ -981,8 +976,7 @@ def test_an_email_with_unicode_escapes_is_redacted_whole(text: str, expected: st
 
 
 def test_covered_values_never_survive_one_or_two_levels_of_escaping() -> None:
-    # Each value is placed in a line of a file, a log record or a config, which is then
-    # carried as a JSON string once or twice (a tool result, JSON inside JSON).
+    # Put each value in a line, then JSON-encode it once or twice.
     rng = random.Random(20261213)
     values = [
         (f'API_KEY = "{SECRET_VALUE}"', SECRET_VALUE),
@@ -1024,7 +1018,7 @@ def test_a_megabyte_of_escapes_is_scrubbed_quickly() -> None:
         text = (unit * (MAX_SCRUB_CHARS // len(unit) + 1))[:MAX_SCRUB_CHARS]
         started = time.perf_counter()
         scrub_text(text)
-        # An illustrative budget: about a second on a laptop.
+        # About a second on a laptop.
         assert time.perf_counter() - started < 5.0
 
 
@@ -1067,8 +1061,7 @@ def test_a_private_key_is_redacted_from_begin_to_end_whatever_lies_between(text:
 
 
 def test_a_private_key_without_its_own_end_line_stops_at_its_body() -> None:
-    # The first block is cut off: the next BEGIN line comes before any END line, so the
-    # first runs over its body only and the prose after it is kept.
+    # The first block is cut off: it ends at its body; the prose is kept.
     cut = f"{DASHES}BEGIN PRIVATE KEY{DASHES}\n{PEM_BODY}"
     out, report = scrub_text(f"{cut}\n(truncated) the second one:\n{KEY_PEM}")
     assert out == "[redacted:private_key](truncated) the second one:\n[redacted:private_key]\n"
@@ -1224,8 +1217,7 @@ def test_scrub_keeps_every_entry_whose_key_scrubs_to_the_same_text() -> None:
     ids=["one-line-json", "json-log-record", "log-line", "escaped-line-break"],
 )
 def test_a_call_ends_at_its_closing_parenthesis(text: str, kept: str) -> None:
-    # A one-line JSON document or log record has no line break after the call: the rest of
-    # it (the open orders a tool returned) is not the call's.
+    # One-line JSON has no break after the call; the rest is kept.
     out, report = scrub_text(text)
     assert kept in out
     assert report.counts == {"api_key": 1}
@@ -1298,9 +1290,7 @@ def test_types_with_arguments_and_unions_are_redacted_with_the_value(text: str, 
 def test_a_secret_holding_an_escaped_character_is_redacted_whole_at_any_level(
     depth: int, password: str
 ) -> None:
-    # One level of escapes is read at a time, so a quote escaped inside the value one level
-    # down is still escaped, not the value's end, and a backslash that ends the value does
-    # not escape the quote after it: the field after it is kept, and every level parses.
+    # An escaped quote or trailing backslash must not move the value's end.
     text = json.dumps({"password": password, "account": "ACCT-DEMO-0001"})
     for _ in range(depth - 1):
         text = json.dumps({"level": "info", "body": text})
@@ -1323,9 +1313,7 @@ def test_a_secret_holding_an_escaped_character_is_redacted_whole_at_any_level(
     ids=["repr-of-json-value", "repr-of-json", "four-levels"],
 )
 def test_a_value_escaped_by_layers_of_any_kind_is_redacted(text: str) -> None:
-    # A Python repr doubles backslashes but leaves double quotes alone, and four levels are
-    # more than are read one at a time: dropping every run of backslashes before an escaped
-    # character reads both.
+    # repr doubles backslashes; four levels exceed one-at-a-time reading.
     out, report = scrub_text(text)
     assert SECRET_VALUE not in out
     assert report.total >= 1
@@ -1355,8 +1343,7 @@ def test_random_passwords_in_json_inside_json_never_leave_a_piece() -> None:
     ids=["latex-vector", "windows-path", "escaped-windows-path"],
 )
 def test_numbers_split_by_a_backslash_stay_apart(text: str) -> None:
-    # A backslash before a space or a digit escapes nothing: it stays between the numbers,
-    # which are not joined into a card.
+    # A backslash before a space or digit escapes nothing: no card here.
     assert scrub_text(text) == (text, pii.ScrubReport())
 
 
@@ -1367,8 +1354,7 @@ def test_prose_that_names_a_begin_line_and_later_an_end_line_keeps_the_text_betw
         f"Open orders for ACCT-DEMO-0001:\n{orders}\n"
         f"The file ends with {DASHES}END PRIVATE KEY{DASHES} on its last line."
     )
-    # The BEGIN line pairs with no END line: it runs over what a key body may hold, to the
-    # full stop, and the orders and the END line are kept.
+    # The BEGIN line has no END line: it stops at the full stop.
     out, report = scrub_text(text)
     assert out == text.replace(
         f"{DASHES}BEGIN PRIVATE KEY{DASHES} on its first line", "[redacted:private_key]"
@@ -1387,8 +1373,7 @@ def test_a_private_key_under_a_secret_named_key_is_labelled_a_private_key_at_any
 
 @pytest.mark.parametrize("depth", [1, 2])
 def test_an_email_after_an_escaped_backslash_is_redacted_whole(depth: int) -> None:
-    # Only the letter of an escaped break (the n of \n) is no part of a local part: the first
-    # letter of a user after a domain and an escaped backslash is.
+    # After an escaped backslash, the next letter starts the email.
     text = json.dumps({"user": "CORP\\jane@example.com"})
     for _ in range(depth - 1):
         text = json.dumps({"body": text})

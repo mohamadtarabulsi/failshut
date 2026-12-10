@@ -1,34 +1,6 @@
 """The durable cost ledger: a row for every attempt, written before money can move.
 
-The ledger is the source of truth for spend. Redis counters are fast estimates that can
-be lost; the ledger is what the monthly cap and the budgets read, and what a lost daily
-counter is rebuilt from.
-
-Each attempt to call a model goes through these states:
-
-``reserved``
-    Written by :meth:`CostLedger.reserve` before the provider is called, at the
-    attempt's worst-case cost, in the same locked transaction that checks the monthly
-    cap. If the row cannot be written, the call is not made.
-``billed``
-    The provider reported usage; the cost is the exact price of that usage.
-``estimated``
-    Billing is unknown (a timeout, a cancellation, a reply that broke the provider's
-    contract); the cost stays at the worst case.
-``released``
-    The provider certainly did not bill; the cost is zero.
-
-A row left ``reserved`` (its process died mid-call) keeps counting at its worst case.
-So the ledger can over-count, never under-count.
-
-The key is (request id, provider, model). ``call_id`` ties together the attempts of one
-gateway call, so a request id that a later call reuses is refused before any provider is
-called: one request id, one billable request. Only an attempt that was released (certainly
-not billed) can be reserved again under the same key.
-
-Monthly totals live in ``llm_spend_months``, kept by a trigger on every ledger write.
-Reservations lock the month's row, which serialises them: the cap check and the insert
-are one step, so concurrent callers cannot overshoot the cap together.
+Rows go reserved -> billed | estimated | released; it can over-count, never under-count.
 """
 
 from __future__ import annotations
@@ -119,10 +91,9 @@ class DayPosition:
     """One provider's ledger rows for a UTC day: what a lost daily counter is rebuilt from."""
 
     committed_micros: int
-    """Reserved, billed and estimated rows, each rounded up to whole micro-dollars as a daily
-    counter holds it: everything the day must pay for."""
+    """Reserved, billed and estimated rows, each rounded up to whole micro-dollars."""
     in_flight: frozenset[str]
-    """Keys (see :func:`attempt_key`) of the rows still ``reserved``, counted at their worst case."""
+    """Keys (see :func:`attempt_key`) of rows still ``reserved``."""
     settled_rows: int
     """Rows already billed or estimated."""
 
@@ -189,9 +160,7 @@ class CostLedger:
     ) -> LedgerHold:
         """Write a ``reserved`` row at the worst case, if the month can pay for it.
 
-        One transaction locks the month's totals row, refuses while the durable spend
-        flag of ``spend_flag_scope`` is engaged, refuses a request id that another call
-        already used, checks ``committed + worst case <= cap`` and inserts the row.
+        One locked transaction checks the spend flag, request id reuse and the cap, then inserts.
 
         Args:
             call_id: Identifies the gateway call this attempt belongs to.
@@ -204,10 +173,7 @@ class CostLedger:
             max_output_tokens: The output token limit (recorded with the row).
             at: When the attempt starts (selects the month and the day).
             monthly_cap_usd: The month's cap (illustrative, not production).
-            spend_flag_scope: The spend-cap scope whose durable flag (``spend_cap_flags``)
-                is read in this transaction, or ``None`` to skip it. The flag is read here
-                even when Redis reads clear, so an engage that reached Postgres but not the
-                Redis key the caller reads still stops the call.
+            spend_flag_scope: Scope whose durable spend flag is checked here, or ``None`` to skip.
 
         Returns:
             The hold to settle, estimate or release.
@@ -352,8 +318,7 @@ class CostLedger:
     async def record(self, entry: LedgerEntry) -> bool:
         """Insert one settled row directly; a duplicate (request id, provider, model) is ignored.
 
-        For spend that happened outside the gateway (an import, a backfill, a test).
-        The gateway itself always goes through :meth:`reserve`.
+        For spend outside the gateway (an import, a backfill, a test).
 
         Args:
             entry: The priced attempt.
@@ -463,17 +428,14 @@ class CostLedger:
     async def day_position(self, provider: str, at: datetime) -> DayPosition:
         """Read one provider's rows for the UTC day containing ``at``, as one snapshot.
 
-        This is what a lost daily counter is rebuilt from: the committed total, and which
-        of the attempts in it are still in flight (so that their own reservations on the
-        rebuilt counter do not count them a second time).
+        A lost daily counter is rebuilt from this.
 
         Args:
             provider: Provider name.
             at: Any time in the day.
 
         Returns:
-            The day's committed total in micro-dollars, its attempts in flight and how many
-            rows settled.
+            Committed micro-dollars, attempts in flight and settled row count.
         """
         start, end = day_bounds(at)
         async with self._db.acquire() as conn:

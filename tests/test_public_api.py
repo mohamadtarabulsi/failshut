@@ -22,8 +22,7 @@ def test_every_exported_name_resolves(package: str) -> None:
 
 @pytest.mark.parametrize("package", PACKAGES)
 def test_each_package_imports_first_in_a_fresh_interpreter(package: str) -> None:
-    # Import order bugs (cycles through package __init__ files) only show when a
-    # package is the first thing imported.
+    # Import cycles only show when the package is imported first.
     result = subprocess.run(  # noqa: S603 - fixed arguments
         [sys.executable, "-c", f"import {package}"], capture_output=True, text=True, timeout=60, check=False
     )

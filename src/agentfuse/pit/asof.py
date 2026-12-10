@@ -20,8 +20,7 @@ class PitAsofError(ValueError):
 def require_asof(asof: object, *, context: str) -> datetime:
     """Return ``asof`` if it is a timezone-aware datetime; refuse anything else.
 
-    There is no "latest" default. A reader that falls back to now() when ``asof`` is
-    missing gives a backtest tomorrow's data, so a missing bound is an error.
+    There is no "latest" default: a missing bound is an error.
 
     Args:
         asof: The decision instant.
@@ -84,7 +83,6 @@ def knowable_at(knowledge_time: datetime, asof: datetime, *, subject: str) -> da
 def session_close(day: date) -> datetime:
     """The instant (UTC) a regular session's closing values become knowable.
 
-    Daylight saving is handled by the time zone database, not by a fixed offset.
     Holidays are not modelled: this is an illustrative calendar.
 
     Args:
@@ -132,8 +130,7 @@ def plain_identifier(name: str) -> str:
 def asof_latest_sql(*, table: str, key_column: str, columns: Sequence[str]) -> str:
     """Render the bitemporal latest-row query; ``$1`` is the key, ``$2`` is ``asof``.
 
-    For the key, it picks the newest event visible at ``asof`` and, of that event's
-    versions, the newest one already known at ``asof``.
+    Picks the newest visible event, in its newest version known at ``asof``.
 
     Args:
         table: Table name (plain identifier).

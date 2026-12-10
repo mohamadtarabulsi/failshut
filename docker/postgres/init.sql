@@ -1,3 +1,2 @@
--- Runs once, when the Postgres volume is first created. The test suite uses its own
--- database so its committed fixtures never touch the demo data.
+-- Runs once on a new volume: a separate database for the tests.
 CREATE DATABASE agentfuse_test;

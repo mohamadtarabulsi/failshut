@@ -1,21 +1,6 @@
 """Thin Anthropic Messages API adapter, enabled by ``AGENTFUSE_ANTHROPIC_ENABLED=1``.
 
-Requires the optional ``anthropic`` extra (see the README's install section). The SDK reads its
-credentials from the environment (``ANTHROPIC_API_KEY`` or an ``ant auth login``
-profile); nothing here stores a key.
-
-Choices that keep the gateway's accounting honest:
-
-* ``max_retries=0``: the gateway owns retries and fallback, so one gateway attempt is
-  exactly one billable request.
-* An explicit per-request timeout from :class:`ProviderRequest`.
-* No server-side model fallback: the ledger prices the model it asked for, and the
-  daily-cap reservation is sized for that model's prices.
-* ``stop_reason == "refusal"`` maps to :class:`ProviderRefusalError`, which the breaker
-  ignores (a refusal says nothing about provider health). It carries the usage the
-  response reported, so a billed refusal is recorded at its exact cost.
-* A connection error is "unavailable, not billed" only when the connection was never
-  made; once the request may have been sent, it may have billed.
+Needs the ``anthropic`` extra; the SDK reads credentials from the environment.
 """
 
 from __future__ import annotations
@@ -67,6 +52,7 @@ class AnthropicProvider:
                 raise RuntimeError(f"set {ENABLE_ENV}=1 to use the Anthropic provider")
             import anthropic  # noqa: PLC0415 - optional dependency
 
+            # Gateway owns retries: one attempt is one billable request.
             client = anthropic.AsyncAnthropic(max_retries=0)
         self._client = client
 
@@ -107,6 +93,7 @@ class AnthropicProvider:
         except anthropic.APIStatusError as exc:
             raise _map_status(exc.status_code, str(exc)) from exc
         except anthropic.APIConnectionError as exc:
+            # Never connected: nothing billed.
             if _never_connected(exc):
                 raise ProviderUnavailableError(str(exc)) from exc
             raise ProviderConnectionLostError(str(exc)) from exc
@@ -137,8 +124,7 @@ def _never_connected(exc: BaseException) -> bool:
 
 
 def _map_status(status: int, detail: str) -> ProviderError:
-    # Auth, permission and not-found errors mean "this provider cannot serve us": they
-    # count toward the breaker so the tier falls back. Other 4xx are the caller's fault.
+    # Auth and not-found mean this provider can't serve us: count it, fall back.
     if status >= 500 or status in {401, 403, 404}:
         return ProviderUnavailableError(detail)
     return ProviderValidationError(detail)

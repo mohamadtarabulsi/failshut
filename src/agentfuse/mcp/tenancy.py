@@ -1,8 +1,4 @@
-"""The caller's tenant, held in a contextvar and set only from a verified token.
-
-Tools never take a tenant argument. Code that needs the tenant calls :func:`current_tenant`,
-which refuses when no verified tenant is in scope.
-"""
+"""The caller's tenant, held in a contextvar and set only from a verified token."""
 
 from __future__ import annotations
 

@@ -1,12 +1,6 @@
-"""Monthly budgets per tier, with alerts once each at 50, 75, 90 and 100 percent.
+"""Monthly tier budgets that alert once each at 50, 75, 90 and 100 percent.
 
-"Once" is enforced by the database, not by process memory: each alert is a row keyed
-on ``(tier, month, threshold)`` and inserted with ``ON CONFLICT DO NOTHING``. Only the
-insert that wins fires the alert, so restarts and concurrent workers cannot repeat
-it. A new month is a new key, which is the rollover reset.
-
-Budgets alert; they do not refuse. Refusal is the job of the daily cap and the global
-spend cap.
+A unique row per (tier, month, threshold) makes each alert fire once; budgets never refuse.
 """
 
 from __future__ import annotations
@@ -24,7 +18,7 @@ from agentfuse.llm.ledger import CostLedger, month_bounds
 
 logger = structlog.get_logger(__name__)
 
-# Alert points as a percentage of a tier's monthly budget (illustrative, not production).
+# Percent of monthly budget (illustrative, not production).
 ALERT_THRESHOLDS_PCT: tuple[int, ...] = (50, 75, 90, 100)
 
 
@@ -93,7 +87,7 @@ class BudgetMonitor:
             at: The time of the spend (selects the month).
 
         Returns:
-            Alerts fired by this call (each threshold at most once per month).
+            Alerts fired by this call.
         """
         budget = self._budgets.get(tier)
         if budget is None or budget == 0:

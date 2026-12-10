@@ -35,7 +35,7 @@ def entry(request_id: str, cost: str, *, tier: str = "standard", at: datetime = 
 
 def test_cost_is_exact_decimal() -> None:
     usage = Usage(input_tokens=1234, output_tokens=567, cache_read_tokens=8901, cache_write_tokens=23)
-    # 3*1234 + 15*567 + 0.30*8901 + 3.75*23 = 3702 + 8505 + 2670.30 + 86.25 = 14963.55 per million
+    # 3*1234 + 15*567 + 0.30*8901 + 3.75*23 = 14963.55 per million
     assert cost_usd(PRICE, usage) == Decimal("0.01496355")
     total = sum(
         (cost_usd(PRICE, Usage(input_tokens=1, output_tokens=0)) for _ in range(1_000_000)), Decimal(0)
@@ -53,7 +53,7 @@ def test_prices_must_be_finite_non_negative_and_at_most_six_places(bad: object) 
         ModelPrice(input_per_mtok=bad, output_per_mtok=1, cache_read_per_mtok=1, cache_write_per_mtok=1)  # type: ignore[arg-type]
 
 
-# Illustrative rates, not any provider's: above 1,000 prompt tokens every rate is dearer.
+# Made-up rates: above 1,000 prompt tokens every rate is higher.
 LONG = LongContextPrice(
     above_input_tokens=1000,
     input_per_mtok=Decimal("4"),
@@ -73,7 +73,7 @@ TIERED = ModelPrice(
 def test_long_context_rates_apply_to_the_whole_call_above_the_threshold() -> None:
     # At the threshold: base rates. 2*1000 + 10*100 = 3000 per million.
     assert cost_usd(TIERED, Usage(input_tokens=1000, output_tokens=100)) == Decimal("0.003")
-    # One token over: long-context rates for every token. 4*1001 + 15*100 = 5504 per million.
+    # One token over: long-context rates. 4*1001 + 15*100 = 5504 per million.
     assert cost_usd(TIERED, Usage(input_tokens=1001, output_tokens=100)) == Decimal("0.005504")
 
 
@@ -84,7 +84,7 @@ def test_cached_prompt_tokens_count_toward_the_long_context_threshold() -> None:
 
 
 def test_worst_case_uses_the_long_context_card_when_the_input_bound_exceeds_the_threshold() -> None:
-    # Dearest input rate times the bound, plus the full output: 2.5*1000 + 10*100 = 3500.
+    # Dearest input rate * bound + full output: 2.5*1000 + 10*100 = 3500.
     assert worst_case_cost_usd(TIERED, input_tokens=1000, max_output_tokens=100) == Decimal("0.0035")
     # 5*1001 + 15*100 = 6505.
     assert worst_case_cost_usd(TIERED, input_tokens=1001, max_output_tokens=100) == Decimal("0.006505")

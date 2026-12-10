@@ -1,7 +1,6 @@
 """Clocks: wall time for records, monotonic time for intervals, and a manual clock for tests.
 
-Windows, cooldowns and token buckets use the monotonic clock, so a wall-clock jump
-cannot open or close a breaker. Ledger rows and audit lines use timezone-aware UTC.
+Intervals use the monotonic clock, so a wall-clock jump cannot trip a breaker.
 """
 
 from __future__ import annotations
@@ -71,7 +70,7 @@ class ManualClock:
         self._now += timedelta(seconds=seconds)
 
     def set_wall(self, when: datetime) -> None:
-        """Jump the wall clock (e.g. across a month boundary) without touching monotonic time.
+        """Jump the wall clock without touching monotonic time.
 
         Args:
             when: The new timezone-aware wall time.

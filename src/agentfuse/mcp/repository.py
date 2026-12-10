@@ -1,7 +1,6 @@
 """Tenant data, read through row-level security as a role that cannot bypass it.
 
-Queries here deliberately carry no ``WHERE tenant_id = ...``: isolation comes from the
-database policy alone, so a missing filter cannot leak another tenant's rows.
+Queries carry no tenant filter: isolation comes from the RLS policy alone.
 """
 
 from __future__ import annotations
@@ -25,12 +24,7 @@ class UnknownTenantError(LookupError):
 
 
 class RowSecurityOffError(RuntimeError):
-    """Row-level security does not apply to the app role: reading would not be isolated.
-
-    A role with BYPASSRLS or SUPERUSER (created by someone else, or altered after the
-    migration), or a table with its policy disabled, would see every tenant's rows with
-    no error. The read is refused instead.
-    """
+    """Row-level security does not apply to the app role: reading would not be isolated."""
 
 
 @dataclass(frozen=True)
@@ -50,8 +44,7 @@ class TenantRepository:
         Args:
             db: Connection source.
             timeout_s: Statement timeout.
-            app_role: The role to read as: the one the migrations made
-                (``AGENTFUSE_DB_APP_ROLE``, ``agentfuse_app`` by default).
+            app_role: The role to read as (``AGENTFUSE_DB_APP_ROLE``).
 
         Raises:
             ValueError: ``app_role`` is not a lowercase SQL identifier.
@@ -88,8 +81,7 @@ class TenantRepository:
             rows = await conn.fetch(
                 "SELECT symbol, quantity FROM tenant_positions ORDER BY symbol", timeout=self._timeout
             )
-            # SET LOCAL lasts until the outermost transaction ends; undo it explicitly so a
-            # caller's enclosing transaction does not keep running as the app role.
+            # Undo SET LOCAL so an enclosing transaction does not keep the app role.
             await conn.execute("SELECT set_config('app.tenant_id', '', true)", timeout=self._timeout)
             await conn.execute("RESET ROLE", timeout=self._timeout)
         if cash is None:

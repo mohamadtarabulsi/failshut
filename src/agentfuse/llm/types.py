@@ -24,12 +24,12 @@ class SystemBlock(TypedDict):
 
 
 class Message(BaseModel):
-    """One conversation turn. All live, per-call data goes here, never in the cached prefix."""
+    """One conversation turn; live per-call data goes here, not in the cached prefix."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     role: Literal["user", "assistant"]
-    # Size bounds on this model and LLMRequest are illustrative, not production.
+    # Size bounds here and in LLMRequest are illustrative, not production.
     content: str = Field(max_length=200_000)
 
 
@@ -39,7 +39,7 @@ class LLMRequest(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     request_id: str = Field(default_factory=lambda: str(uuid.uuid4()), pattern=r"^[A-Za-z0-9._:-]{8,128}$")
-    """One billable request: a later call with the same id is refused (see the ledger)."""
+    """One id per billable request; reuse is refused."""
     tier: str = Field(min_length=1, max_length=64)
     static_blocks: tuple[str, ...] = ()
     """Names of declared static blocks that form the cached prefix, in order."""
@@ -79,6 +79,8 @@ class ProviderResponse(BaseModel):
     text: str
     usage: Usage
     model: str
+    billed_usd: Decimal | None = Field(default=None, ge=0)
+    """Provider-reported charge, if any; the gateway records the higher of this and price."""
 
 
 class GatewayResponse(BaseModel):

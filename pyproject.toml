@@ -28,13 +28,13 @@ dependencies = [
     "asyncpg>=0.29",
     # 5.0.1 is the first release with Redis.from_pool and aclose.
     "redis>=5.0.1",
-    # 2.x negotiates several MCP revisions; the server pins 2025-06-18 (see mcp/guard.py).
+    # 2.x speaks several MCP revisions; the server pins 2025-06-18.
     "mcp>=2.3,<3",
     "PyJWT[crypto]>=2.10.1",
     "starlette>=0.40",
-    # HTTP client of the OpenRouter adapter (and of the MCP SDK, which needs it anyway).
+    # HTTP client for the OpenRouter adapter and the MCP SDK.
     "httpx2>=2.10",
-    # IANA zones for the point-in-time calendar where the OS has none (Windows, slim images).
+    # IANA time zones where the OS has none (Windows, slim images).
     "tzdata>=2024.1",
 ]
 
@@ -51,9 +51,9 @@ agentfuse-pit-check = "agentfuse.tools.pit_scan:main"
 agentfuse-mutation-gate = "agentfuse.tools.mutation_gate:main"
 
 [project.optional-dependencies]
-# Real provider. Everything else runs on FakeProvider with no API keys.
+# The Anthropic adapter's SDK. OpenRouter needs no extra.
 anthropic = ["anthropic>=1.0"]
-# The mutation gate measures which tests run each changed line.
+# Coverage for the mutation gate.
 gate = ["coverage[toml]>=7.5"]
 dev = [
     "pytest>=8.2",
@@ -87,10 +87,10 @@ select = [
     "PL",   # pylint subset
 ]
 ignore = [
-    "TRY003",   # long messages in exception constructors are how refusals explain themselves
-    "PLR0913",  # keyword-only constructors with many collaborators are deliberate
+    "TRY003",   # refusals explain themselves in long messages
+    "PLR0913",  # many keyword-only collaborators are deliberate
     "PLR2004",  # magic values are fine in tests and small parsers
-    "TRY400",   # refusals log a structured error line on purpose, not a traceback
+    "TRY400",   # refusals log an error line, not a traceback
 ]
 
 [tool.ruff.lint.pydocstyle]
@@ -101,7 +101,7 @@ max-complexity = 10
 
 [tool.ruff.lint.per-file-ignores]
 "tests/**" = ["D", "ANN", "S101", "S106", "S105", "S311", "PLR0915", "PLC0415"]
-# Fixed argv lists for git in throwaway repositories; SQL text is the scanner's test input.
+# Tests run git with fixed argv and feed SQL text to the scanner.
 "tests/tools/**" = ["S603", "S607", "S608"]
 "tools/**" = ["S603", "S607"]
 "src/agentfuse/tools/**" = ["S603", "S607"]
@@ -138,14 +138,13 @@ src_paths = ["src/agentfuse"]
 test_paths = ["tests"]
 test_command = ["python", "-m", "pytest", "-x", "-q", "-p", "no:cacheprovider"]
 mutant_timeout_s = 300
-# Leave empty to run tests on the host; set to an image name to run each mutant inside it.
+# Empty runs tests on the host; an image name runs them in Docker.
 runner_image = ""
 
 # --------------------------------------------------------------------------- point-in-time check
 [tool.agentfuse.pit]
 tables = ["pit_observations"]
-# Python and .sql files. .git, .venv, site-packages, node_modules, __pycache__ and directories
-# that hold a pyvenv.cfg are always skipped; build, dist and venv unless they hold an __init__.py.
+# Scans .py and .sql files; virtualenvs and build output are skipped.
 paths = ["src", "demo", "tools", "examples"]
 exclude = []
 event_column = "event_time"

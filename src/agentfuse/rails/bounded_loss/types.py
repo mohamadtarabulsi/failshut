@@ -99,11 +99,7 @@ class Refusal(StrEnum):
 class Verdict:
     """The validator's answer.
 
-    ``max_loss_usd`` is the worst-case loss at expiry of the position the order would
-    leave on its underlying (holdings plus fills), in whole cents rounded up. It is
-    ``None`` when that loss is unbounded or was not computed (an invalid order, mixed
-    expiries). ``label_matches`` reports whether the caller's own label agreed with the
-    judgment; it never changes the judgment.
+    ``max_loss_usd`` is in cents rounded up; ``None`` if unbounded or not computed.
     """
 
     allowed: bool

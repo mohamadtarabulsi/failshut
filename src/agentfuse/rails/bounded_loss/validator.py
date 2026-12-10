@@ -1,34 +1,6 @@
 """Bounded-loss validator: judge the position an order would leave, never the order alone.
 
-The order is judged by what its fills would do to the tenant's CURRENT position on the
-order's underlying, never by what the caller calls it. A "covered call" with no shares
-behind it is a naked short call; a "close" with nothing to close opens a short.
-
-Steps:
-
-1. Read every input or refuse: each leg (OSI parser for options), the limit, the cash and
-   every holding. A NaN or infinity, a negative limit or mark, a fractional quantity or an
-   unreadable symbol is refused, never computed around. One underlying per order.
-2. Build the position before the order (holdings on the underlying at current marks) and
-   the resulting position (the same holdings plus the order's fills at their limit prices).
-3. Refuse a resulting position that is short stock or can lose without limit (naked calls,
-   short straddles and strangles), and short puts without cash behind them when the order
-   sells a put or adds to the cash they need.
-4. Name the structure. Anything not on the allow-list is refused: unknown shapes fail closed.
-5. Allow when the resulting position's worst-case loss is within the tenant's limit
-   (illustrative, not production), or when the order does not increase the worst-case loss
-   of the position before it, so an account over its limit can still reduce its risk. If
-   the position before could lose without limit, the order must also fit the limit on
-   its own.
-
-Expiries: a position is valued at one option expiry. An order that sells and trades more
-than one expiry (a calendar or a diagonal) is refused, and so is a resulting position net
-short on more than one expiry. Options held net long on any other expiry count as expiring
-worthless, which can only overstate the loss; the exception in step 5 then does not apply,
-because the before and after losses are no longer exact.
-
-Arithmetic runs in a Decimal context that traps rounding: an amount too large or too
-precise to compute exactly is refused, never rounded.
+Allow if the worst-case loss fits the limit (illustrative, not production) or does not grow.
 """
 
 from __future__ import annotations
@@ -71,8 +43,7 @@ MAX_LEGS = 4
 MAX_QUANTITY = 10_000
 LABELS: frozenset[str] = frozenset(s.value for s in Structure)
 
-# Significant digits for loss arithmetic (illustrative, not production). An operation that
-# would round at this precision raises instead, and the order is refused.
+# Loss math precision (illustrative, not production); rounding raises.
 _PRECISION = 50
 _EXACT = Context(prec=_PRECISION, traps=[InvalidOperation, DivisionByZero, Overflow, Inexact])
 _ROUNDING = Context(prec=_PRECISION, traps=[InvalidOperation, DivisionByZero, Overflow])
@@ -128,7 +99,7 @@ def _is_option(instrument: Instrument) -> bool:
 
 
 def _cents_up(amount: Decimal) -> Decimal:
-    """A loss in whole cents, rounded up: a reported loss is never smaller than the real one."""
+    """Round a loss up to whole cents."""
     return amount.quantize(_CENT, rounding=ROUND_CEILING, context=_ROUNDING)
 
 
@@ -186,7 +157,7 @@ def _parse(legs: Sequence[OrderLeg]) -> list[_Leg]:
 
 
 def _read_account(account: AccountSnapshot) -> _Book:
-    """Read the whole snapshot, every underlying: one unreadable holding means the state is unknown."""
+    """Read every holding; any unreadable one makes the order invalid."""
     cash = _money(account.cash_usd, "cash", allow_negative=True)
     held: list[_Held] = []
     for index, holding in enumerate(account.holdings):
@@ -212,14 +183,11 @@ def check_order(
     Args:
         legs: The order legs.
         account: The tenant's cash and holdings (with current marks).
-        max_loss_limit_usd: Largest worst-case loss allowed for the resulting position
-            (illustrative, not production). An order over it is still allowed when it does
-            not increase the worst-case loss of the position before it.
+        max_loss_limit_usd: Largest worst-case loss allowed (illustrative, not production).
         label: What the caller calls the trade. Reported, never trusted.
 
     Returns:
-        The verdict, with the resulting position's worst-case loss in cents (rounded up)
-        when it is bounded. Bad input is a refusal, never an exception.
+        The verdict. Bad input is a refusal, never an exception.
     """
     try:
         with localcontext(_EXACT):
@@ -281,8 +249,7 @@ def _option_expiries(exposures: Iterable[Exposure]) -> set[date]:
 def _at_one_expiry(exposures: Sequence[Exposure]) -> tuple[list[Exposure], list[Exposure]]:
     """Split a position into what is valued at one expiry and the long options written off.
 
-    The expiry is the one the net short options are on, else the earliest one held. Every
-    option on another expiry is then held net long (or flat) and counts as worthless.
+    The expiry is the short options' one, else the earliest held.
 
     Raises:
         _MixedExpiriesError: Net short options on more than one expiry.
@@ -328,8 +295,7 @@ def _unbounded_refusal(exposures: Sequence[Exposure]) -> Verdict:
 def _put_collateral(exposures: Iterable[Exposure]) -> Decimal:
     """Cash needed behind short puts that no long put of the same root and expiry covers.
 
-    Counted across every underlying, since the same cash cannot secure two puts; long puts
-    cover the highest short strikes first.
+    Counts every underlying; long puts cover the highest short strikes first.
     """
     puts: dict[tuple[str, date], list[tuple[OptionContract, int]]] = defaultdict(list)
     for inst, qty in _net(exposures).items():
@@ -378,9 +344,7 @@ def _judge(parsed: Sequence[_Leg], book: _Book, underlying: str, limit: Decimal)
 def _sells_puts(parsed: Sequence[_Leg]) -> bool:
     """True if any leg sells a put.
 
-    Long puts cover short puts whatever their strikes, so an order that sells a put can
-    lower the cash measure while adding real risk. Such an order is never let through on
-    "it needs no more cash than before"; only an order that sells no puts is.
+    Such an order never passes on "needs no more cash than before".
     """
     sold = (leg.instrument for leg in parsed if leg.side is Side.SELL)
     return any(isinstance(inst, OptionContract) and inst.right is Right.PUT for inst in sold)
@@ -395,14 +359,7 @@ def _against_limit(
 ) -> Verdict:
     """Allow within the limit, or over it when the order does not increase the worst-case loss.
 
-    ``before`` is the position before the order, or ``None`` when its loss cannot be
-    compared exactly (options on more than one expiry): then only the limit applies.
-
-    When the position before could lose without limit, any bounded result is "less", so
-    that comparison alone would let one stray short share or naked call switch the limit
-    off for the underlying. The order is then allowed over the limit only if it can lose no
-    more than the limit on its own: buying back the short or buying a call above it passes,
-    buying ten thousand shares to cover one short share does not.
+    ``before`` is ``None`` when losses cannot be compared exactly; then only the limit applies.
     """
     shown, cap = _usd(loss), _usd(limit, ROUND_FLOOR)
     if loss <= limit:
@@ -416,6 +373,7 @@ def _against_limit(
         )
     previous = max_loss(before)
     if previous is None:
+        # Unbounded before: the order alone must fit the limit.
         alone = max_loss(fills)
         unbounded = "the position before this order could lose without limit"
         if alone is not None and alone <= limit:
@@ -470,8 +428,7 @@ def _purchase(stocks: list[_Leg], options: list[_Leg]) -> Outcome:
         return Structure.LONG_STOCK
     if not stocks:
         return Structure.LONG_OPTION
-    # Stock and options bought in one order (a married put, say) are not on the allow-list;
-    # sent as two orders, each is judged on its own.
+    # Stock plus options in one order is unsupported; send two orders.
     return Refusal.UNSUPPORTED_STRUCTURE
 
 
@@ -490,7 +447,7 @@ def _buy_write(stocks: list[_Leg], options: list[_Leg]) -> Outcome:
 
 
 def _vertical(right: Right, long_strike: Decimal, short_strike: Decimal) -> Structure:
-    # Bull call and bear put spreads pay to open; bear call and bull put spreads collect.
+    # Debit when long the lower call or the higher put.
     debit = long_strike < short_strike if right is Right.CALL else long_strike > short_strike
     return Structure.DEBIT_SPREAD if debit else Structure.CREDIT_SPREAD
 

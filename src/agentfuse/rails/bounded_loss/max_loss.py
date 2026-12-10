@@ -1,15 +1,6 @@
 """Worst-case loss of a position at expiry, from its payoff, in exact Decimal.
 
-A position is a set of exposures on one underlying, valued at one option expiry. Its
-profit at expiry is piecewise linear in the underlying price ``S``, with kinks only at
-strikes. So the minimum over ``S >= 0`` is at ``S = 0``, at a strike, or at ``S -> inf``.
-If the slope beyond the highest strike is negative (more short calls than shares plus
-long calls cover), the loss is unbounded.
-
-Each exposure's entry price is what it costs from now: the limit price for an order leg,
-the current mark for an existing holding. Options held net long on another expiry can be
-passed as written off: they count as expiring worthless, so their entry cost is lost and
-their payoff is ignored. That can only overstate the loss, never understate it.
+Payoff is piecewise linear, so the minimum is at zero, at a strike, or at infinity.
 """
 
 from __future__ import annotations
@@ -88,8 +79,7 @@ def written_off_cost(written_off: Iterable[Exposure]) -> Decimal:
         The cost in USD: the loss if they all expire worthless.
 
     Raises:
-        ValueError: A stock, or an option held net short. Writing off a short would hide
-            its liability, so it is a programming error, never a judgment.
+        ValueError: A stock, or an option held net short.
     """
     net: dict[Instrument, int] = defaultdict(int)
     cost = _ZERO

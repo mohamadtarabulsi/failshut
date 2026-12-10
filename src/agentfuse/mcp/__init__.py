@@ -1,7 +1,6 @@
 """A locked-down MCP server: the server verifies every token itself and trusts no argument.
 
-Start with :func:`create_mcp_app` (from settings) or :func:`build_app` (from parts). Add
-your own tools as :class:`ToolSpec` entries, each with its own scope.
+Start with :func:`create_mcp_app` (from settings) or :func:`build_app` (from parts).
 """
 
 from __future__ import annotations

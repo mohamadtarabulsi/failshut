@@ -1,8 +1,6 @@
 """Parse OCC/OSI option symbols and plain stock tickers.
 
-OSI form: root (1-6 characters, space-padded to six in the 21-character form), expiry
-``YYMMDD``, ``C`` or ``P``, and the strike times 1000 as eight digits. Both the padded
-form (``ALFA  260116C00105000``) and the compact form (``ALFA260116C00105000``) parse.
+Padded (``ALFA  260116C00105000``) and compact (``ALFA260116C00105000``) forms both parse.
 """
 
 from __future__ import annotations
@@ -14,8 +12,7 @@ from decimal import Decimal
 from agentfuse.rails.bounded_loss.types import Instrument, OptionContract, Right
 
 _ROOT = r"[A-Z][A-Z0-9.]{0,5}"
-# Matched with fullmatch, never match: "$" also matches before a final newline, which would
-# read "ALFA\n" as a ticker of its own and judge it apart from the ALFA position.
+# Use fullmatch, not match: "$" would accept a trailing newline.
 _OSI_RE = re.compile(rf"(?P<root>{_ROOT})(?P<pad> *)(?P<ymd>\d{{6}})(?P<right>[CP])(?P<strike>\d{{8}})")
 _TICKER_RE = re.compile(_ROOT)
 _OSI_PADDED_LEN = 21

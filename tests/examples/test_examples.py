@@ -94,13 +94,13 @@ async def test_openrouter_quickstart_prices_falls_back_and_scrubs(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    # OpenRouter is played by a mock transport: no network and no real key.
     monkeypatch.setenv("OPENROUTER_API_KEY", "or-test-key-0000")
     listing = {
         "data": [
             {
                 "id": model,
                 "architecture": {"output_modalities": ["text"]},
+                "supported_parameters": ["max_tokens"],
                 "pricing": {"prompt": "0.0000002", "completion": "0.0000006"},
             }
             for model in ("acme/primary", "acme/backup")
@@ -111,6 +111,8 @@ async def test_openrouter_quickstart_prices_falls_back_and_scrubs(
     def openrouter(request: httpx2.Request) -> httpx2.Response:
         if request.url.path == "/api/v1/models":
             return httpx2.Response(200, json=listing)
+        if request.url.path.endswith("/endpoints"):
+            return httpx2.Response(200, json={"data": {"endpoints": [listing["data"][0]]}})
         body = json.loads(request.content)
         sent.append(body)
         if body["model"] == "acme/primary":
@@ -128,6 +130,7 @@ async def test_openrouter_quickstart_prices_falls_back_and_scrubs(
         response = await load("openrouter_quickstart").run(
             settings_for(scratch_database, key_prefix), ["acme/primary", "acme/backup"], client=client
         )
+    assert response is not None
     assert (response.provider, response.model) == ("openrouter", "acme/backup")
     assert [body["model"] for body in sent] == ["acme/primary", "acme/backup"]
     assert response.pii_redactions >= 1
@@ -143,7 +146,26 @@ def test_openrouter_quickstart_explains_what_it_needs(monkeypatch: pytest.Monkey
     monkeypatch.setattr("sys.argv", ["openrouter_quickstart.py"])
     with pytest.raises(SystemExit, match="usage"):
         example.main()
-    monkeypatch.setattr("sys.argv", ["openrouter_quickstart.py", "acme/primary"])
+    entry = {
+        "id": "acme/primary",
+        "architecture": {"output_modalities": ["text"]},
+        "supported_parameters": ["max_tokens"],
+        "pricing": {"prompt": "0.0000002", "completion": "0.0000006"},
+    }
+
+    def openrouter(request: httpx2.Request) -> httpx2.Response:
+        if request.url.path.endswith("/endpoints"):
+            return httpx2.Response(200, json={"data": {"endpoints": [entry]}})
+        return httpx2.Response(200, json={"data": [entry]})
+
+    real = httpx2.AsyncClient
+    monkeypatch.setattr(
+        httpx2, "AsyncClient", lambda **kw: real(transport=httpx2.MockTransport(openrouter), **kw)
+    )
     monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
-    with pytest.raises(SystemExit, match="OPENROUTER_API_KEY"):
+    monkeypatch.setattr("sys.argv", ["openrouter_quickstart.py", "acme/primary"])
+    with pytest.raises(SystemExit, match=r"set OPENROUTER_API_KEY .* to call them"):
+        example.main()
+    monkeypatch.setattr("sys.argv", ["openrouter_quickstart.py", "acme/unknown"])
+    with pytest.raises(SystemExit, match="acme/unknown: not in OpenRouter's model list"):
         example.main()

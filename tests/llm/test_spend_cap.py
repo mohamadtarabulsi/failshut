@@ -129,7 +129,7 @@ async def test_unreadable_redis_refuses(
 
 
 class FlakySource:
-    """A connection source that fails while ``down`` is set (Postgres unreachable)."""
+    """Connection source that fails while ``down`` is set."""
 
     def __init__(self, inner: SingleConnectionSource) -> None:
         self.inner = inner

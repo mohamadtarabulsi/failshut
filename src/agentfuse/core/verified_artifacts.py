@@ -1,18 +1,6 @@
 """Load an artifact only after proving its recorded digest, and catch swaps after the check.
 
-Deserializing a model, cache or checkpoint can execute code, so loading by path alone
-trusts whatever last wrote to that path. Every rule below is a refusal:
-
-* digest recorded and matching        -> load;
-* digest recorded and mismatched      -> :class:`ArtifactDigestMismatchError`;
-* no digest recorded at all           -> :class:`ArtifactUnrecordedError`;
-* bytes changed after verification    -> :class:`ArtifactSwappedError`;
-* remote revision not a pinned commit -> :class:`RevisionUnpinnedError`.
-
-:func:`load_verified` hashes and loads through ONE open file descriptor, so the bytes
-that were hashed are the bytes the loader reads even if the path is replaced mid-load.
-:class:`VerifiedFile` covers the split case (check now, read later): it re-hashes at read
-time and refuses if the content no longer matches what was checked.
+A missing, mismatched or changed digest, or an unpinned revision, is a refusal.
 """
 
 from __future__ import annotations
@@ -155,8 +143,6 @@ class VerifiedFile:
 def require_pinned_revision(revision: str | None) -> str:
     """Refuse a remote revision unless it is a full 40-hex commit sha.
 
-    Branches and tags move; a commit sha does not.
-
     Args:
         revision: The revision a caller wants to fetch.
 
@@ -164,7 +150,7 @@ def require_pinned_revision(revision: str | None) -> str:
         The revision, unchanged.
 
     Raises:
-        RevisionUnpinnedError: The revision is missing, a branch, a tag or an abbreviated sha.
+        RevisionUnpinnedError: The revision is not a full commit sha.
     """
     if revision is None or not _COMMIT_SHA.match(revision):
         raise RevisionUnpinnedError(f"refusing revision {revision!r}: pin a full 40-hex commit sha")

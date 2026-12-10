@@ -1,43 +1,6 @@
 """Lexical analysis of SQL text for the point-in-time scan.
 
-This is not a SQL parser. It splits the text into tokens (dropping comments, keeping
-quoted names and interpolation holes), nests them by parentheses and walks each query
-block: the tables it reads after ``FROM``, ``JOIN``, a comma in the ``FROM`` list,
-``USING`` in ``DELETE`` or ``MERGE``, ``TABLE`` where a query can start, or ``COPY name
-TO``, and the comparisons that are mandatory conjuncts of its ``WHERE`` and ``ON``
-conditions. A read of a point-in-time table must bound both of its time columns in the
-same block::
-
-    col <= bound    col < bound    bound >= col    bound > col    col BETWEEN a AND b
-
-When the table has an alias the bound must use it; an unqualified column counts only
-when the block reads a single source and has no ``JOIN``. A ``WHERE`` bound counts for
-the sources the statement read before it (not for those of an earlier statement that a
-missing ``;`` runs into). An ``ON`` bound counts only for the sources that condition
-filters: both sides of an inner join, the joined side of ``LEFT JOIN``, the preceding
-side of ``RIGHT JOIN``, neither side of ``FULL JOIN``, and never the ``USING`` source of
-``MERGE``.
-
-Statements are split at ``;``, at set operators, at a ``SELECT`` that follows a
-``SELECT`` or ``WHERE`` of the same level, at ``INSERT``, ``UPDATE``, ``DELETE`` or
-``MERGE`` after a ``FROM`` list or ``WHERE`` (but not in ``DO UPDATE``, ``THEN UPDATE`` or
-``FOR UPDATE``), and after the ``LOOP`` of a PL/pgSQL loop header.
-
-A table name that is interpolated is treated as a point-in-time table, because the text
-does not say which table it is. That covers ``{...}``, ``{{ ... }}``, ``${...}``, ``%s``
-and ``%(name)s``, a quoted name that contains one (``"{table}"``), a name written
-against one with no space between (``pit_{kind}``), a psql variable (``:name``), a
-``string.Template`` name (``$name``), and, in a statement that starts with ``SELECT``,
-``WITH`` or a write word, a ``FROM`` or ``JOIN`` at the end of the text, whose table is
-appended by other code.
-
-A comment that starts with ``pit: exempt <reason>`` (``-- pit: exempt ...`` or
-``/* pit: exempt ... */``) exempts the statement or subquery it is attached to: a marker
-at the end of a line attaches to the token before it, a marker on a line of its own to
-the token after it. Parentheses, ``;`` and set operators are passed over. A marker with
-no reason, or with no statement to attach to, is itself an issue. Bodies in dollar quotes
-(``$$ ... $$``) are checked as SQL too. In a script, the data rows of ``COPY ... FROM
-STDIN`` are skipped (see :func:`lex`).
+Not a parser: it tokenizes, nests by parentheses and checks the bounds of each query block.
 """
 
 from __future__ import annotations
@@ -77,7 +40,7 @@ _HOLE_INSIDE = re.compile(r"\{[^{}\n]*\}|%(?:\([^()\n]*\))?s")
 _SQL_MARKER = re.compile(r"(?:--|/\*)[\s*]*pit:\s*exempt\b(?P<reason>.*)", re.IGNORECASE | re.DOTALL)
 _PY_MARKER = re.compile(r"#\s*pit:\s*exempt\b(?P<reason>[^#]*)", re.IGNORECASE)
 
-# Token kinds that can be part of a name; one of them written against a hole joins it.
+# Token kinds that join a hole written against them.
 _NAME_KINDS = frozenset({"word", "ident", "hole", "number"})
 
 # How a token looks in the signature that ``looks_like_sql`` matches.
@@ -116,10 +79,9 @@ _SELECT_CLAUSES = frozenset(
 )
 _WRITE_WORDS = frozenset({"update", "delete", "insert", "merge"})
 _STATEMENT_STARTS = _WRITE_WORDS | {"select", "with"}
-# Words before a write word that keep it in the same statement: ``ON CONFLICT DO UPDATE``,
-# ``MERGE ... THEN UPDATE``, ``FOR [NO KEY] UPDATE`` and ``CREATE RULE ... DO INSTEAD``.
+# Words that keep a following write word in the statement (``DO UPDATE``).
 _SAME_STATEMENT = frozenset({"do", "then", "for", "key", "instead", "also"})
-# Words that end a WHERE or ON condition, or the FROM list, at the level they appear.
+# Words that end a WHERE, ON or FROM clause at their level.
 _CLAUSE_ENDS = _SELECT_CLAUSES | _WRITE_WORDS | frozenset({"returning", "into", "set", "values", "do"})
 _JOIN_WORDS = frozenset({"inner", "left", "right", "full", "cross", "natural", "outer"})
 _OUTER_JOINS = ("left", "right", "full")
@@ -131,8 +93,7 @@ _NOT_ALIAS = (
     | frozenset({"where", "join", "on", "using", "lateral", "tablesample", "from", "and", "or", "not"})
     | frozenset({"when", "else", "end", "with", "as", "only", "is", "in", "by", "loop"})
 )
-# Words that can follow a column named ``loop``; after any other word ``LOOP`` opens a
-# PL/pgSQL loop body.
+# Words that can follow a column named ``loop``; others mean a PL/pgSQL ``LOOP``.
 _AFTER_OPERAND = (
     _JOIN_WORDS
     | _SET_OPERATORS
@@ -224,8 +185,7 @@ class _Source:
 class _Block:
     """What one query block reads and how it bounds it.
 
-    ``conditions`` holds the bounds of each ``WHERE`` or ``ON`` condition with the
-    indices of the sources they filter.
+    ``conditions`` pairs each condition's bounds with the sources it filters.
     """
 
     sources: list[_Source] = field(default_factory=list)
@@ -233,14 +193,7 @@ class _Block:
     joined: bool = False
 
     def bounds_for(self, index: int) -> set[tuple[str | None, str]]:
-        """The bounds that filter the source at ``index``.
-
-        Args:
-            index: Position in ``sources``.
-
-        Returns:
-            ``(qualifier, column)`` pairs.
-        """
+        """The ``(qualifier, column)`` bounds that filter the source at ``index``."""
         found: set[tuple[str | None, str]] = set()
         for scope, bounds in self.conditions:
             if index in scope:
@@ -251,11 +204,7 @@ class _Block:
 def lex(text: str) -> tuple[list[Token], list[Comment]]:
     r"""Split SQL text into tokens and comments.
 
-    The rows that follow ``COPY ... FROM STDIN;`` (or psql's ``\copy ... from stdin``) in a
-    script are data, not SQL: from the line break that ends the statement's line, they
-    are skipped up to the end of the ``\.`` line that ends them. With no such line, or
-    when a quoted string or comment runs across that line break, the text after the
-    statement is read as SQL.
+    Data rows after ``COPY ... FROM STDIN`` are skipped up to the ``\.`` line.
 
     Args:
         text: SQL text, possibly with interpolation holes.
@@ -295,14 +244,10 @@ def lex(text: str) -> tuple[list[Token], list[Comment]]:
 
 
 def _copy_data(text: str, statement: Sequence[Token], end: int) -> tuple[int, int] | None:
-    r"""The data rows after a statement that ends at ``end``, if it has them.
-
-    That is a ``COPY ... FROM STDIN`` (psql's ``\copy`` too) followed, from the next line
-    on, by rows and a line that is ``\.``.
+    r"""The data rows after a ``COPY ... FROM STDIN`` that ends at ``end``, if any.
 
     Returns:
-        The offset of the line break before the rows and the end of the ``\.`` line;
-        None if the statement has no data rows.
+        The line break before the rows and the end of the ``\.`` line, or None.
     """
     words = statement[1:] if _is_other(_at(statement, 0), "\\") else statement
     if not _is_word(_at(words, 0), "copy"):
@@ -323,10 +268,7 @@ def _kind(kind: str, value: str) -> str:
 
 
 def _append(tokens: list[Token], token: Token, text: str) -> None:
-    """Add a token; a name part written against a hole joins it into one hole.
-
-    A keyword is not a name part: in ``{columns}FROM t`` the ``FROM`` stays a keyword.
-    """
+    """Add a token; a name part written against a hole joins it into one hole."""
     previous = tokens[-1] if tokens else None
     if (
         previous is not None
@@ -406,13 +348,7 @@ def nest(tokens: Sequence[Token]) -> list[Item]:
 def looks_like_sql(text: str) -> bool:
     """Whether a string is SQL rather than prose: what the scan checks in Python code.
 
-    After comments are removed it must start with ``SELECT``, ``(``, ``INSERT INTO``,
-    ``FROM`` or a ``JOIN``; or be ``UPDATE <name> [AS alias] SET``, ``DELETE FROM``,
-    ``MERGE INTO``, ``CREATE [OR REPLACE] [TEMP ...] VIEW|TABLE|FUNCTION|...``,
-    ``WITH [RECURSIVE] <name> [(...)] AS (``, ``TABLE <name>``, ``COPY <name> [(...)] TO``,
-    ``COPY (``, ``DO`` with a quoted or dollar-quoted body, or ``DECLARE <name> [...]
-    CURSOR [WITH HOLD] FOR``; or start with an interpolation and contain ``FROM``,
-    ``JOIN`` or ``USING``; or contain ``SELECT`` before ``FROM``.
+    It must start like a statement or a fragment, or have ``SELECT`` before ``FROM``.
 
     Args:
         text: A string from the source.
@@ -440,8 +376,7 @@ def marker_reason(comment: str) -> str | None:
 def pragma_reason(comment: str) -> str | None:
     """The reason given by a ``# pit: exempt`` pragma in a Python comment.
 
-    The pragma must start a ``#`` segment of the comment, so ``# noqa: S608 # pit:
-    exempt <reason>`` works and prose that mentions the words does not.
+    The pragma must start a ``#`` segment, so it can follow a ``# noqa``.
 
     Args:
         comment: Comment text, starting with ``#``.
@@ -466,9 +401,7 @@ def check_sql(text: str, rules: Rules, *, open_end: bool = True) -> list[Issue]:
     Args:
         text: The SQL (a folded Python string or a whole ``.sql`` file).
         rules: Tables and columns to enforce.
-        open_end: A ``FROM`` or ``JOIN`` with no table after it reads a table that other
-            code appends, which is treated as interpolated. False for a string that is
-            only ever used inside a longer one, where that table is visible.
+        open_end: Treat a trailing ``FROM`` or ``JOIN`` as an interpolated table.
 
     Returns:
         Issues in offset order.
@@ -534,10 +467,7 @@ def _span(item: Item) -> tuple[int, int]:
 
 
 def _nested(items: Sequence[Item]) -> Iterator[Group | Token]:
-    """Subqueries, data-modifying statements and dollar-quoted bodies inside ``items``.
-
-    Deeper ones (inside those) are not counted.
-    """
+    """Outermost subqueries, data-modifying statements and dollar-quoted bodies in ``items``."""
     for item in items:
         if isinstance(item, Group):
             if _is_statement(item):
@@ -551,9 +481,7 @@ def _nested(items: Sequence[Item]) -> Iterator[Group | Token]:
 def _units(items: Sequence[Item]) -> list[list[Item]]:
     """Split one level into statements and query blocks.
 
-    The split points are ``;``, ``UNION``/``INTERSECT``/``EXCEPT`` (with ``ALL`` or
-    ``DISTINCT``), a statement that starts without a ``;`` before it (see
-    :func:`_starts_statement`) and the end of a PL/pgSQL loop header (``... LOOP``).
+    Splits at ``;``, set operators, an implied new statement and a PL/pgSQL ``LOOP``.
     """
     units: list[list[Item]] = []
     current: list[Item] = []
@@ -584,10 +512,7 @@ def _units(items: Sequence[Item]) -> list[list[Item]]:
 def _starts_statement(item: Item, previous: Item | None, seen: set[str]) -> bool:
     """Whether ``item`` starts a new statement although no ``;`` came before it.
 
-    That is a ``SELECT`` after a ``SELECT`` or ``WHERE`` of the same level, and a write
-    word after a ``FROM`` list or a ``WHERE`` unless it continues the statement
-    (``DO UPDATE``, ``THEN DELETE``, ``FOR UPDATE``): files of named queries
-    without semicolons, and PL/pgSQL bodies.
+    A ``SELECT`` after ``SELECT``/``WHERE``, or a write word after ``FROM``/``WHERE``.
     """
     if _is_word(item, "select"):
         return bool(seen & {"select", "where"})
@@ -601,8 +526,7 @@ def _starts_statement(item: Item, previous: Item | None, seen: set[str]) -> bool
 def _ends_loop_header(item: Item, previous: Item | None, following: Item | None) -> bool:
     """Whether ``item`` is the ``LOOP`` that ends ``FOR ... IN <query> LOOP`` or ``WHILE ... LOOP``.
 
-    A column named ``loop`` is told apart by what is around it: a qualifier or an
-    operator before it, or an operator, punctuation or an expression word after it.
+    A column named ``loop`` is told apart by its neighbours.
     """
     if not _is_word(item, "loop") or _is_punct(previous, ".") or _is_op(previous, None):
         return False
@@ -755,10 +679,7 @@ class _BlockWalker:
         self.writer = False
         self.region: list[Item] = []
         self.scope: frozenset[int] = frozenset()
-        # Sources from ``first`` on belong to the current FROM entry (the run of joins
-        # since the last comma); sources from ``right`` on were added by its last JOIN.
-        # Sources before ``sealed`` belong to a part of the statement that a later WHERE
-        # does not filter (before a write word, or a COPY).
+        # Where the FROM entry, its last JOIN and the WHERE scope start.
         self.first = self.right = self.sealed = len(block.sources)
         self.join = ""
         self.join_words: list[str] = []
@@ -766,7 +687,7 @@ class _BlockWalker:
     def run(self) -> None:
         """Walk the items, collecting sources and conditions into the block.
 
-        ``CREATE STATISTICS ... FROM name`` names the table it describes; it reads no rows.
+        ``CREATE STATISTICS ... FROM`` reads no rows.
         """
         if _is_word(_at(self.items, 0), "create") and _is_word(_at(self.items, 1), "statistics"):
             return
@@ -833,8 +754,7 @@ class _BlockWalker:
         elif word == "on" and self.clause == "from":
             self.clause, self.scope = "on", self._on_scope()
         elif word in _JOIN_WORDS and self.clause != "where":
-            # Kept until the JOIN they qualify; any other item drops them. An ON
-            # condition before them is closed by that JOIN.
+            # Kept until the JOIN they qualify; any other item drops them.
             self.join_words = [*pending, word]
         elif word in _CLAUSE_ENDS or word == "on":
             self._end_clause(word)
@@ -852,11 +772,7 @@ class _BlockWalker:
     def _reads_table(self) -> bool:
         """Whether this ``TABLE`` starts a query.
 
-        That is after ``AS``, ``)``, an ``INSERT INTO`` target, the ``FOR`` of a cursor
-        (``DECLARE c CURSOR FOR``, PL/pgSQL ``OPEN c FOR``), the ``IN`` of a PL/pgSQL
-        ``FOR`` loop or PL/pgSQL ``RETURN QUERY``; not in ``CREATE TABLE``, ``ALTER TABLE``,
-        ``SELECT ... INTO TEMP TABLE``, ``CREATE PUBLICATION ... FOR TABLE`` and the like.
-        A ``TABLE`` that starts the block is handled by :meth:`run`.
+        After ``AS``, ``)``, ``IN``, ``QUERY``, a cursor ``FOR`` or an ``INSERT INTO`` target.
         """
         before = self.items[self.position - 1 :: -1]  # nearest first
         previous = before[0]
@@ -1015,8 +931,7 @@ def _bounds(items: Sequence[Item]) -> set[tuple[str | None, str]]:
 def _bound(items: Sequence[Item]) -> tuple[str | None, str] | None:
     """The column a single conjunct bounds from above, if it is one of the accepted shapes.
 
-    A conjunct with ``NOT`` or ``IS`` outside parentheses (``NOT x >= col``, ``col <= x
-    IS NOT TRUE``) is not a bound.
+    A conjunct with a top-level ``NOT`` or ``IS`` is not a bound.
     """
     if any(word in {"not", "is"} for _, word in _top_words(items)):
         return None

@@ -10,8 +10,7 @@ from agentfuse.llm.types import ProviderRequest, ProviderResponse
 class Provider(Protocol):
     """An LLM backend.
 
-    Implementations must raise a :class:`~agentfuse.llm.errors.ProviderError` subclass
-    for every failure, and must honour ``request.timeout_s``.
+    Raises a :class:`~agentfuse.llm.errors.ProviderError` subclass on failure; honours ``timeout_s``.
     """
 
     @property

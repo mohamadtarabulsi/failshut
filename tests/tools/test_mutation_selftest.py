@@ -14,7 +14,7 @@ from tools import mutation_selftest
 
 REPO = Path(__file__).resolve().parents[2]
 
-# Stands in for the gate: on SIGTERM it cleans up and exits 2, as the gate does.
+# Gate stand-in: on SIGTERM it cleans up and exits 2, like the gate.
 GATE_STAND_IN = textwrap.dedent(
     """\
     import os, signal, sys, time
@@ -49,8 +49,7 @@ def _wait_for(path: Path, process: subprocess.Popen[bytes] | None = None) -> int
 
 
 def test_a_gate_that_runs_out_of_time_is_stopped_with_sigterm(tmp_path: Path) -> None:
-    # Before, subprocess.run's timeout sent SIGKILL: the gate could not kill its tests or
-    # remove its scratch copy, and the TimeoutExpired escaped as a traceback (exit 1).
+    # SIGKILL would leave the gate no chance to stop its tests and clean up.
     pid_file = tmp_path / "gate.pid"
     command = [sys.executable, "-c", GATE_STAND_IN, str(pid_file)]
     started = time.monotonic()
@@ -62,8 +61,7 @@ def test_a_gate_that_runs_out_of_time_is_stopped_with_sigterm(tmp_path: Path) ->
 
 
 def test_sigterm_to_the_self_test_stops_the_gate_first(tmp_path: Path) -> None:
-    # Before, SIGTERM ended the self-test at once: the gate it had started kept running,
-    # orphaned, with its scratch copy and the self-test's clone left behind.
+    # Otherwise the gate keeps running, orphaned, with its scratch copy left behind.
     pid_file = tmp_path / "gate.pid"
     driver = textwrap.dedent(
         f"""\

@@ -1,4 +1,4 @@
-"""The four ``make demo`` scenarios. Each checks what it prints, so the demo is also a smoke test."""
+"""The four ``make demo`` scenarios; each checks what it prints."""
 
 from __future__ import annotations
 
@@ -41,4 +41,4 @@ class DemoContext:
     key_prefix: str
     clock: ManualClock
     out: Callable[[str], None]
-    app_role: str = DEFAULT_APP_ROLE  # AGENTFUSE_DB_APP_ROLE: the role tenant reads run as
+    app_role: str = DEFAULT_APP_ROLE  # role tenant reads run as (AGENTFUSE_DB_APP_ROLE)

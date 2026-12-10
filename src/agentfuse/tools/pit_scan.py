@@ -1,58 +1,6 @@
 """Fail the build when code reads a point-in-time table without bounding both time axes.
 
-Scans Python files and ``.sql`` files (suffixes in any case) under the configured paths.
-In Python it checks string expressions that are SQL: plain (``str``, or ``bytes`` that are
-UTF-8), implicitly or explicitly concatenated (``+``), f-strings, ``"...".format(...)`` and
-``"..." % ...`` templates, ``sep.join([...])`` of literals (directly or through a local
-name), and a ``sql = "..."`` followed directly by ``sql += "..."`` statements. A
-conditional part (``"FROM a" if c else "FROM b"``) is read with each branch, in every
-combination with the string's other conditional parts; a string with more combinations
-than the scan checks is reported. Other interpolated parts and format arguments become
-holes, and the strings inside them are checked on their own. A module-level string
-constant that is bound nowhere else in the module is substituted. What counts as
-SQL is decided by :func:`agentfuse.tools.pit_sql.looks_like_sql`: a string that starts
-like a statement (``SELECT``, ``WITH name AS (``, ``UPDATE name SET``, ``COPY name TO``,
-``DO $$`` and so on), like a fragment of one (``FROM``, ``JOIN``, or an interpolation
-followed later by ``FROM``, ``JOIN`` or ``USING``), or that has ``SELECT`` before
-``FROM``. Docstrings are skipped. Python is read as the interpreter reads it (a BOM or a
-coding declaration is honoured). A ``.sql`` file, UTF-8 with or without a BOM, is
-checked whole.
-
-Every query block that reads a configured table (see :mod:`agentfuse.tools.pit_sql` for
-what that means) must bound both its time columns in a ``WHERE`` or ``ON`` condition.
-A table name interpolated into the SQL is treated as a point-in-time table. Two ways
-to exempt a read that really must see every version, each with a reason:
-
-* a comment starting ``-- pit: exempt <reason>`` in the SQL: the statement or subquery
-  it is attached to;
-* ``# pit: exempt <reason>`` in a Python comment (it must start a ``#`` segment, so
-  ``# noqa: S608 # pit: exempt <reason>`` works): every statement of every string that
-  has a line on that physical line. A pragma on a line with no SQL string is reported.
-
-Settings, in ``[tool.agentfuse.pit]`` of ``pyproject.toml``:
-
-* ``tables`` (required): the point-in-time tables;
-* ``paths`` (required): files or directories to scan, relative to the repository;
-* ``exclude``: glob patterns (``fnmatch``, ``*`` also matches ``/``) against paths
-  relative to the repository; a leading ``./`` and a trailing ``/`` are dropped, and a
-  pattern that matches a directory skips all of it. Below a configured path, ``.git``,
-  ``.venv``, ``site-packages``, ``node_modules``, ``__pycache__`` and any directory
-  holding a ``pyvenv.cfg`` are always skipped, and so are ``venv``, ``build`` and
-  ``dist`` unless they hold an ``__init__.py`` (a package of that name is scanned).
-  Symlinked directories are followed, each real directory once;
-* ``event_column`` and ``knowledge_column``: the default time columns
-  (``event_time``, ``knowledge_time``);
-* ``[tool.agentfuse.pit.columns]``: per-table overrides, ``table = [event, knowledge]``.
-
-This is a lint, not a proof: it reads SQL that is visible in one string or file. A
-query assembled elsewhere, or by a query builder, is not seen. The runtime guards
-(:func:`agentfuse.pit.require_asof`, :class:`agentfuse.pit.PitStore`) and their tests
-are the real check.
-
-Usage: ``agentfuse-pit-check [--repo .] [PATH ...]``.
-Exit codes: 0 clean, 1 violations, 2 configuration error (including a directory that
-cannot be listed, a file that cannot be read or parsed or is too deeply nested to check,
-and nothing at all to scan).
+Checks SQL strings in Python files, and whole ``.sql`` files, under the configured paths.
 """
 
 from __future__ import annotations
@@ -77,16 +25,14 @@ from pathlib import Path
 from agentfuse.tools.pit_sql import Columns, Rules, check_sql, looks_like_sql, pragma_reason
 
 _ALWAYS_SKIPPED = frozenset({".git", ".venv", "site-packages", "node_modules", "__pycache__"})
-# Build output and environments, unless the directory is a package of that name.
+# Skipped unless the directory is a package of that name.
 _SKIPPED_UNLESS_PACKAGE = frozenset({"venv", "build", "dist"})
 _SUFFIXES = frozenset({".py", ".sql"})  # compared case-insensitively
 _KEYS = frozenset({"tables", "paths", "exclude", "event_column", "knowledge_column", "columns"})
 _IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_$]*")
 _SCOPES = (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
 _HOLE = "{}"
-# Combinations of conditional parts (``a if c else b``) checked for one string. A string
-# with more is reported, so no combination goes unchecked silently; a sample of
-# ``_SAMPLES`` of its combinations is still checked.
+# Max combinations per string; past it, report and check a sample.
 _MAX_VARIANTS = 256
 _SAMPLES = 16
 _FIELD_HEAD = re.compile(r"[.\[]")  # where ``name.attribute`` or ``name[index]`` starts
@@ -154,13 +100,7 @@ class Config:
 class PyString:
     """A string expression from Python source, folded to its text.
 
-    ``texts`` holds one text per combination of its conditional parts (``"FROM a" if c
-    else "FROM b"``); most strings have one. ``exact_lines`` is set when the text's
-    newlines are the source's line breaks, so an offset into the text maps to a source
-    line. ``open_end`` is cleared for a module constant that every use folds into a
-    longer string: a ``FROM`` at its end is completed, and checked, there. ``overflow``
-    is set when the string has more combinations than :data:`_MAX_VARIANTS`; ``texts``
-    then holds a sample of them.
+    ``texts`` holds one text per combination of its conditional parts.
     """
 
     line: int
@@ -173,11 +113,7 @@ class PyString:
 
 @dataclass(frozen=True)
 class _Text:
-    """A folded string expression: its texts and the parts that became holes.
-
-    ``overflow`` means what it means for :class:`PyString`; ``names`` are the module
-    constants put in.
-    """
+    """A folded string expression: its texts and the parts that became holes."""
 
     texts: tuple[str, ...]
     holes: tuple[ast.AST, ...] = ()
@@ -284,8 +220,7 @@ class _Folder:
             if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) and node.id in self.constants
         )
         self.substituted: set[ast.Name] = set()
-        # Constants put into a string with too many combinations, whose sample may leave
-        # them out: such a use does not complete the constant.
+        # Constants used in a sampled string; such a use does not complete them.
         self.unsampled: set[ast.Name] = set()
         self.folded: dict[ast.AST, _Text | None] = {}
         self.replaced: dict[ast.AST, tuple[PyString, tuple[ast.AST, ...]]] = {}
@@ -304,15 +239,14 @@ class _Folder:
             node: An expression.
 
         Returns:
-            The texts, with ``{}`` for each interpolated part, and the parts that became
-            holes (their own strings are checked separately).
+            The texts, with ``{}`` for each interpolated part, and those parts.
         """
         if node not in self.folded:
             self.folded[node] = self._fold(node)
         return self.folded[node]
 
     def _fold(self, node: ast.AST) -> _Text | None:
-        """:meth:`fold`, without the memo (a nested expression is asked about more than once)."""
+        """:meth:`fold` without the memo."""
         if isinstance(node, ast.Constant):
             text = _constant_text(node.value)
             return None if text is None else _Text((text,))
@@ -340,7 +274,7 @@ class _Folder:
         """Module constants whose every use was folded into a longer string.
 
         Returns:
-            Their names; complete only once every string of the module has been folded.
+            Their names; complete once every string is folded.
         """
         uses = Counter(node.id for node in self.substituted - self.unsampled)
         return {name for name, count in self.loads.items() if uses[name] == count}
@@ -398,10 +332,7 @@ class _Folder:
         return self._piece(node) if plain else _Text((_HOLE,), (node,))
 
     def _filled(self, template: ast.AST, pieces: Sequence[_Text], arguments: Sequence[ast.AST]) -> _Text:
-        """A format template filled in; an argument no field took is checked on its own.
-
-        ``pieces`` already took the arguments in ``arguments`` that a field names.
-        """
+        """A format template filled in; an argument no field took is checked on its own."""
         text = _joined(pieces)
         names = text.names
         if isinstance(template, ast.Name):
@@ -410,11 +341,7 @@ class _Folder:
         return self._sampled(_Text(text.texts, (*text.holes, *arguments), text.overflow, names))
 
     def _format_call(self, node: ast.Call) -> _Text | None:
-        """``"...".format(...)``, each field filled in from its argument or left a hole.
-
-        A template Python refuses when it runs (``{}`` mixed with ``{0}``, a field with
-        no argument) is filled in as far as it goes: that query never reaches the database.
-        """
+        """``"...".format(...)``, each field filled in from its argument or left a hole."""
         func = node.func
         if not isinstance(func, ast.Attribute) or func.attr != "format":
             return None
@@ -447,11 +374,7 @@ class _Folder:
         return self._filled(func.value, pieces, spare)
 
     def _percent(self, node: ast.BinOp) -> _Text | None:
-        """``"..." % values``, each conversion filled in from its value or left a hole.
-
-        As with :meth:`_format_call`, a template Python refuses is filled in as far as it
-        goes.
-        """
+        """``"..." % values``, each conversion filled in from its value or left a hole."""
         template = self._template(node.left, (str, bytes))
         if template is None:
             return None
@@ -541,9 +464,7 @@ def _constant_text(value: object) -> str | None:
 def _joined(pieces: Sequence[_Text], separator: str = "") -> _Text:
     """The texts of ``pieces`` joined, one per combination of their texts.
 
-    Past :data:`_MAX_VARIANTS` combinations the result overflows and keeps a sample of
-    :data:`_SAMPLES` texts: the first text of every piece joined, then each other text
-    of each piece in turn with the rest at their first.
+    Past :data:`_MAX_VARIANTS` combinations it overflows and keeps a sample.
     """
     holes = tuple(hole for piece in pieces for hole in piece.holes)
     names = tuple(name for piece in pieces for name in piece.names)
@@ -567,7 +488,7 @@ def _is_bytes(node: ast.AST) -> bool:
 def _sum_chain(node: ast.expr) -> tuple[list[ast.expr], list[ast.BinOp]]:
     """The operands of a chain of ``+``, left to right, and the ``+`` nodes of the chain.
 
-    Iterative, so a chain of thousands of operands does not exhaust the stack.
+    Iterative, so a long chain does not exhaust the stack.
     """
     leaves: list[ast.expr] = []
     adds: list[ast.BinOp] = []
@@ -666,11 +587,7 @@ def _module_constants(tree: ast.Module) -> tuple[dict[str, str], dict[ast.AST, s
 
 
 def _bound_names(node: ast.AST) -> list[str]:
-    """Names that ``node`` binds.
-
-    ``global`` and ``nonlocal`` bind nothing themselves: the assignment, import or
-    definition that follows them is counted where it is.
-    """
+    """Names that ``node`` binds; ``global`` and ``nonlocal`` bind nothing themselves."""
     if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store | ast.Del):
         return [node.id]
     if isinstance(node, ast.arg):
@@ -694,8 +611,7 @@ def _docstrings(tree: ast.Module) -> Iterator[ast.AST]:
 def sql_literals(tree: ast.Module) -> Iterator[PyString]:
     """Yield each outermost string expression, folded; docstrings are skipped.
 
-    The parts of a folded expression that became holes (a call's arguments, say) are
-    searched for strings of their own, which are yielded separately.
+    Holes are searched for strings of their own.
 
     Args:
         tree: Parsed module.
@@ -733,11 +649,7 @@ def sql_literals(tree: ast.Module) -> Iterator[PyString]:
 
 
 def _exact_lines(node: ast.expr, texts: Sequence[str]) -> bool:
-    """Whether the texts' newlines are the source's line breaks.
-
-    That holds for a literal that spans as many lines as it has newlines, and for such a
-    literal used as a ``.format`` or ``%`` template when what is filled in adds none.
-    """
+    """Whether the texts' newlines are the source's line breaks."""
     template: ast.AST = node
     if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "format":
         template = node.func.value
@@ -818,8 +730,7 @@ def scan_file(path: Path, config: Config) -> list[Finding]:
         Findings in line order.
 
     Raises:
-        ConfigError: The file cannot be read, parsed, or checked because it is too deeply
-            nested (a scan that skipped it would pass).
+        ConfigError: The file cannot be read, parsed or checked.
     """
     try:
         data = path.read_bytes()
@@ -872,11 +783,7 @@ def _has_suffix(path: Path) -> bool:
 
 
 def _walk(root: Path, repo: Path, exclude: Sequence[str], seen: set[Path]) -> Iterator[Path]:
-    """Files to scan below a configured directory.
-
-    Symlinked directories are followed; ``seen`` holds the real paths already walked, so
-    a link loop or a second link to the same directory is walked once.
-    """
+    """Files to scan below a configured directory; ``seen`` stops repeat walks via symlinks."""
     seen.add(root.resolve())
     for directory, subdirectories, files in os.walk(root, onerror=_unlistable, followlinks=True):
         here = Path(directory)
@@ -908,8 +815,7 @@ def source_files(repo: Path, paths: Sequence[str], exclude: Sequence[str] = ()) 
         Sorted file list.
 
     Raises:
-        ConfigError: A configured path does not exist, a configured file is neither
-            Python nor SQL, or nothing is left to scan.
+        ConfigError: A configured path is missing or not .py/.sql, or nothing is left.
     """
     repo = repo.resolve()
     files: set[Path] = set()

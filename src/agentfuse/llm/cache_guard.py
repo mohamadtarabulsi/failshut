@@ -1,47 +1,6 @@
 """Prompt-cache guard: the cached prefix is built only from declared static blocks.
 
-Prompt caching is a byte-prefix match. If a price, a timestamp or an account balance
-leaks into the cached prefix, two things go wrong at once: every call writes a new
-cache entry (the cache silently stops working and costs more), and stale live data
-gets served from cache. So:
-
-* Static blocks are declared once, by name, at start-up. Declaration refuses
-  live-data field names (``price``, ``timestamp``, ``balance`` ...), template field
-  values that read as a number, a date or a time (even ``{"retries": "3"}``: write a
-  fixed number into the text instead), live-data text, PII, and ``str.format``
-  placeholders that could be filled per call. A block whose fixed text trips a live-data
-  pattern on purpose (``US equities trade from 9:30 to 16:00 ET.``) names the kinds it
-  may hold, after review: ``declare(..., allow=("clock_time",))``. PII is never allowed.
-* A request names the blocks it wants; unknown names are refused. Free text cannot
-  enter the prefix.
-* The last static block gets ``cache_control: {"type": "ephemeral"}``.
-* The prefix is stamped with a sha256 over the block names and texts, so a changed
-  prefix shows up in telemetry as a new hash.
-
-The live-data check on text is a heuristic, not a proof: a set of patterns for some
-common ways live values are written. Among others it refuses ISO and numeric dates
-(``2026-01-15``, ``01/15/2026``, ``15.01.2026``), dates with month names
-(``Jan 15 2026``, ``15 January``), clock times (``14:30``, ``3pm``, ``at 3 PM``),
-amounts with a currency symbol or a currency code (``$12``, ``101.5 USD``, ``EUR 250``,
-``BTC 97000.50``), currency pairs with a rate (``EURUSD 1.0845``), epoch timestamps
-(``1733832000``), and market and account words with a value (``Spot: 101.5``,
-``last close 99.2``, ``bid 101``, ``NAV 101.25``, ``balance 25,000.00``,
-``trading at 101.25``, ``Positions: 300 ACME``, ``Unrealized P&L: -1,250.50``,
-``Margin used: 45,000.00``, ``VaR (95%): 125,000``, ``ACME closed at 101.25``,
-``net liquidation 125,430.12``), and a fill written with ``@`` (``300 ACME @ 101.25``).
-Plenty of live data still passes: a bare number (``101.5``), a percentage on its own, a
-ticker and a price (``ACME 101.25``), greeks, volumes and open interest
-(``Delta 0.45``), a value in words (``ninety-nine and a quarter``) or in a layout the
-patterns do not know. Some harmless text is refused too (``Ask 10.``, ``1/2/10``,
-``Fees are $0.65 per contract.``, an example fill such as ``buy 100 ACME @ 10``, which
-reads as ``market_number``); declare such a block with the kinds it may hold in
-``allow``. Margin, exposure, notional, fills, P&L and VaR after a colon count only before
-an amount (``Margin: 45,000.00``), so a rule (``Margin: 25% of the position value``) is
-not refused. The PII check cannot be allowed, so text the scrubber mistakes for PII (a
-list of strike prices that reads as a phone number, ``Secret: never share it.``) must be
-reworded; the error names the kind. Declaration guards against accidents; it does not
-prove a block is static. Keep live data in ``messages``, after the cache breakpoint,
-where it belongs.
+Declaration refuses live data and PII by heuristic; keep live data in ``messages``.
 """
 
 from __future__ import annotations
@@ -113,16 +72,13 @@ _MONTHS = (
     *("September", "October", "November", "December"),
     *("Jan", "Feb", "Mar", "Apr", "Jun", "Jul", "Aug", "Sep", "Sept", "Oct", "Nov", "Dec"),
 )
-# Title case and upper case only, so the verb "may" in an instruction is not a month. Upper
-# case MAY is left out too ("Step 2 MAY be skipped"); it counts only before a year.
+# Case-sensitive, so "may" is no month; "MAY" counts only before a year.
 _MONTH = (
     "(?:"
     + "|".join(sorted({*_MONTHS, *(m.upper() for m in _MONTHS)} - {"MAY"}, key=len, reverse=True))
     + r")\.?"
 )
-# ISO 4217 codes of widely traded currencies, and two common crypto-asset tickers
-# (illustrative, not exhaustive). TRY is also an English word, so it counts only after a
-# number.
+# Common currency codes (not exhaustive); TRY counts only after a number.
 _CURRENCY_CODES = (
     "USD",
     *("EUR", "GBP", "JPY", "CHF", "CAD", "AUD", "NZD", "CNY", "CNH", "HKD", "SGD", "SEK", "NOK"),
@@ -135,29 +91,22 @@ _CODE_AFTER_NUMBER = f"(?:{'|'.join(_CURRENCY_CODES)}|(?i:{_WORDLESS_CODES}))"  
 _CODE_BEFORE_NUMBER = f"(?:{_WORDLESS_CODES})"  # EUR 250
 _NUMBER = r"\d[\d,]*(?:\.\d+)?"
 _DAY_OR_MONTH = r"(?:0?[1-9]|[12]\d|3[01])"
-# Words that come before a quoted price or an account value. Any of them with a decimal
-# number is live data; the first group also with a whole number of two or more digits
-# ("bid 101", "Equity 125000"). "Last", "rate", "yield" and "mid" with a whole number read
-# as instructions ("the last 25 messages", "until mid 2027"). A whole number followed by a
-# percent sign is a percentage ("filled to 100%"), not a value.
+# Words before a price or account value ("bid 101", "Equity 125000").
 _PRICE_WORDS = (
     r"bid|ask|spot|close|mark|settle|price|quote|vwap|nav|equity|balance|cash|pnl|trad(?:ing|es|ed)"
     r"|(?:portfolio|market|account)\s+value"
 )
-# Account words that also head rules ("Margin: 25% of the position value", "Maximum
-# exposure: 5 positions", "Notional: 2 decimal places"): after a colon they count only
-# before an amount, not before any digit.
+# These also head rules ("Margin: 25%"): after a colon, only an amount counts.
 _ACCOUNT_WORDS = (
     r"clos(?:ed|ing)|p&l|p/l|margin|exposure|notional|fill(?:ed|s)?"
     r"|net\s+liq(?:uidation)?(?:\s+value)?|mark[\s-]+to[\s-]+market|(?-i:VaR|VAR)"
 )
 _QUOTE_WORDS = rf"{_PRICE_WORDS}|{_ACCOUNT_WORDS}"
-# An amount: a decimal, a number with thousands separators, or a whole number of two or
-# more digits that no other digit, percent sign or word follows.
+# Decimal, thousands-separated number, or bare whole number of 2+ digits.
 _AMOUNT = r"[-+]?(?:\d[\d,]*\.\d|\d{1,3}(?:,\d{3})+|\d{2,}+(?![,%]|\.\d|\s*[A-Za-z]))"
+# These need a decimal: "the last 25 messages" is no price.
 _MARKET_WORDS = rf"{_QUOTE_WORDS}|last|rate|yield|mid"
-# Between a market word and its value: a qualifier in parentheses ("VaR (95%): 125,000")
-# and filler words ("P&L today: +3,400.00", "Margin used: 45,000.00", "yield rose to 4.25").
+# Optional "(95%)" qualifier and filler words before the value.
 _QUALIFIER = r"(?:\s*\([^()\n]{1,20}\))?"
 _FILLER = r"(?:\s+(?:price|is|was|at|of|to|now|today|used|rose|fell)\b)*"
 
@@ -184,8 +133,7 @@ _LIVE_VALUE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         "clock_time",
         re.compile(
             r"\b\d{1,2}:\d{2}(?::\d{2})?\s?(?:am|pm|AM|PM|UTC|ET)?\b"
-            # An hour and am/pm with no minutes: 3pm, 9 a.m., 11AM. Upper case after a space
-            # only after a word that introduces a time ("at 3 PM", not "to 1 PM on the team").
+            # 3pm, 9 a.m., 11AM; "3 PM" only after "at", "by" and the like.
             r"|\b\d{1,2}\s?(?:am|pm|a\.m\.|p\.m\.)(?![A-Za-z])"
             r"|\b\d{1,2}(?:AM|PM)\b"
             r"|(?i:\b(?:at|by|until|till|before|after|from|around|since|between)\s+)\d{1,2}\s(?:AM|PM)\b"
@@ -207,9 +155,7 @@ _LIVE_VALUE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         ),
     ),
     (
-        # A market word and a number: "last close 99.2", "spot is 101.5", "Rate: 4.25%",
-        # "bid 101". A whole number followed by a word ("ask 2 questions") is an instruction.
-        # Also a quantity, a ticker and a price after "@" ("300 ACME @ 101.25").
+        # "spot is 101.5", "bid 101", or a fill ("300 ACME @ 101.25").
         "market_number",
         re.compile(
             rf"(?i)\b(?:(?:{_MARKET_WORDS})\b{_QUALIFIER}{_FILLER}\s*[:=]?\s*[-+]?\d[\d,]*\.\d"
@@ -224,7 +170,7 @@ _LIVE_VALUE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("epoch_timestamp", re.compile(r"(?<!\d)(?<!\d\.)1[5-9]\d{8}(?:\d{3}){0,2}(?!\d)(?!\.\d)")),
     ("format_placeholder", re.compile(r"\{[A-Za-z_][A-Za-z0-9_]*\}")),
 )
-# Every kind live_data_findings can report, and so every kind ``allow`` may name.
+# Every kind ``allow`` may name.
 LIVE_DATA_KINDS: frozenset[str] = frozenset(kind for kind, _ in _LIVE_VALUE_PATTERNS)
 # Numeric date layouts a template value might use, beyond ISO 8601.
 _DATE_FORMATS = ("%m/%d/%Y", "%d/%m/%Y", "%m/%d/%y", "%d/%m/%y", "%d.%m.%Y", "%d.%m.%y", "%Y/%m/%d")
@@ -333,20 +279,15 @@ class StaticBlockRegistry:
         Args:
             name: Block name (lower-case identifier).
             text: Block text; with ``fields`` it is a ``str.format`` template.
-            fields: Values for the template. Names are checked against live-data names;
-                a value must be a string that does not read as a number, a date or a time.
-            allow: Live-data kinds (from :data:`LIVE_DATA_KINDS`) this block's text may
-                hold, after a review that it is fixed text: ``("clock_time",)`` for
-                ``US equities trade from 9:30 to 16:00 ET.`` ``None`` allows none. Field
-                names, field values and PII are checked whatever it says.
+            fields: Template values; names and values must not look live.
+            allow: Live-data kinds this fixed text may hold, e.g. ``("clock_time",)``.
+                Never covers field checks or PII.
 
         Returns:
             The declared block.
 
         Raises:
-            CacheGuardError: The name is invalid or taken, ``allow`` is not a collection of
-                kinds or names an unknown kind, a field name or value looks live, or the
-                text holds live data that ``allow`` does not name, or PII.
+            CacheGuardError: Bad name or ``allow``, live-looking fields, or live data or PII in text.
         """
         if not _NAME_RE.match(name):
             raise CacheGuardError(f"invalid static block name {name!r}")

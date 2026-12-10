@@ -1,14 +1,6 @@
 """Decimal prices per model and exact cost arithmetic.
 
-Prices are dollars per million tokens. Every routable model must carry a price (see
-:class:`agentfuse.llm.router.ModelSpec`): a model whose worst-case cost cannot be
-bounded is never called.
-
-Some models charge more for long prompts. A :class:`ModelPrice` may carry a
-:class:`LongContextPrice`: once a call's prompt (input, cache-read and cache-write tokens
-together) exceeds its threshold, the long-context rates apply to every token of that
-call, output included. Long-context rates may not be lower than the base rates, so the
-worst-case bound can always take the dearer card without under-counting.
+Prices are USD per million tokens; long-context rates, once crossed, apply to the whole call.
 """
 
 from __future__ import annotations
@@ -48,9 +40,7 @@ class _Rates(BaseModel):
 class LongContextPrice(_Rates):
     """Rates for a call whose prompt is longer than ``above_input_tokens``.
 
-    The prompt counts input, cache-read and cache-write tokens together. Above the
-    threshold these rates apply to the whole call, output included. The threshold must be
-    a positive ``int``: text, floats and booleans are refused rather than converted.
+    The prompt counts input and cache tokens; the threshold must be a positive ``int``.
     """
 
     above_input_tokens: int = Field(gt=0, strict=True)
@@ -82,11 +72,10 @@ def cost_usd(price: ModelPrice, usage: Usage) -> Decimal:
 
     Args:
         price: The model's prices.
-        usage: Reported token counts. Input, cache-read and cache-write tokens together
-            choose between the base and the long-context rates.
+        usage: Reported token counts.
 
     Returns:
-        Cost in USD, exact (no rounding).
+        Exact cost in USD.
     """
     prompt = usage.input_tokens + usage.cache_read_tokens + usage.cache_write_tokens
     rates = _rates_for(price, prompt)
@@ -102,16 +91,11 @@ def cost_usd(price: ModelPrice, usage: Usage) -> Decimal:
 def worst_case_cost_usd(price: ModelPrice, *, input_tokens: int, max_output_tokens: int) -> Decimal:
     """Upper bound on a call's cost before it is made.
 
-    Every input token is priced at the dearest of the plain, cache-read and cache-write
-    rates, and the output is assumed to run to ``max_output_tokens``. When ``input_tokens`` is above
-    the long-context threshold the long-context rates are used, which are never lower;
-    at or below it the prompt cannot cross the threshold, because ``input_tokens``
-    bounds every prompt token, cached or not.
+    Prices every input token at the dearest input rate and assumes full output.
 
     Args:
         price: The model's prices.
-        input_tokens: Estimated input tokens (overestimate, never under), counting
-            cache-read and cache-write tokens too.
+        input_tokens: Estimated input tokens, never under, cached ones included.
         max_output_tokens: The request's output ceiling.
 
     Returns:

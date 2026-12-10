@@ -1,7 +1,6 @@
 """Runtime RSA keys and token issuing for the demo and tests.
 
-Keys are generated in memory at start-up and never written to the repository. A real
-deployment verifies tokens from its own identity provider and only needs the public key.
+Keys live in memory only and are never written to disk.
 """
 
 from __future__ import annotations

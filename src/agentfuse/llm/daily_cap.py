@@ -1,32 +1,6 @@
 """Per-provider daily spend cap: reserve worst case up front, settle to actual after.
 
-Before a call, the gateway reserves the call's worst-case cost (in integer
-micro-dollars) with one Lua check-and-increment. If the reservation would push the
-provider's counter for the UTC day past its cap, the call is refused. Because the
-check and the increment are one atomic step, concurrent callers cannot overshoot.
-
-After the call, the reservation is settled down to the actual cost. On a failure the
-provider certainly did not bill for, it is released. On a timeout (the provider may
-have billed), it is kept: the counter may over-state spend, never under-state it.
-
-Redis can lose a counter (a restart without persistence, a failover, a flush), and a new
-UTC day starts without one. Given the ledger, a missing counter is rebuilt from the day's
-ledger rows before anything is reserved against it, so losing Redis does not hand out a
-second day's budget. The gateway writes each attempt's ledger row before it reserves, so
-the rows can include attempts that have not reserved yet: the rebuilt counter records
-which (see :class:`~agentfuse.core.redis_atomic.CappedCounter`), and their reservations
-then add nothing, so each attempt is counted once however many calls are in flight.
-Settling never creates a missing counter; the next reservation rebuilds it. A counter
-whose set of counted attempts Redis dropped alone is rebuilt the same way, since its
-attempts would otherwise count twice. Without a ledger a lost counter restarts at zero,
-which the constructor's docstring states.
-
-An attempt is counted on the UTC day of its ledger row (``at``), even when its reservation
-runs a moment after midnight: the counter it reserves on, and the rebuild of that counter,
-are the row's day, so each day's counter and ledger cover the same attempts.
-
-If Redis or the ledger cannot be read the call is refused. An unknown provider has no
-budget and is refused too.
+A lost counter is rebuilt from the day's ledger rows; any read failure refuses.
 """
 
 from __future__ import annotations
@@ -49,14 +23,14 @@ from agentfuse.llm.ledger import DayPosition
 logger = structlog.get_logger(__name__)
 
 MIN_COUNTER_TTL_S = 25 * 3600
-"""A daily counter must outlive its day: a shorter TTL would hand out the budget again."""
+"""A counter must outlive its day, or the budget is handed out twice."""
 
 
 class DayTotals(Protocol):
     """The durable record a lost counter is rebuilt from (the cost ledger)."""
 
     async def day_position(self, provider: str, at: datetime) -> DayPosition:
-        """Committed spend for ``provider`` on the UTC day containing ``at``, and its attempts in flight."""
+        """Committed spend for ``provider`` on the UTC day of ``at``, plus attempts in flight."""
         ...
 
 
@@ -88,8 +62,7 @@ class DailyCap:
             caps_usd: Daily cap per provider (illustrative, not production).
             key_prefix: Redis key namespace.
             clock: Time source (selects the UTC day).
-            ledger: Rebuilds a lost counter from the day's ledger rows. Without one, a
-                counter Redis loses restarts at zero for the rest of the day.
+            ledger: Rebuilds a lost counter; without it a lost counter restarts at zero.
 
         Raises:
             ValueError: The counter's TTL is shorter than a day.
@@ -124,14 +97,8 @@ class DailyCap:
         Args:
             provider: Provider name.
             worst_case_usd: Upper bound on the call's cost.
-            attempt: The key of the call's own ledger row, already written at this worst
-                case (:attr:`~agentfuse.llm.ledger.LedgerHold.attempt`). A counter rebuilt
-                from rows that include it counts it already, so this reservation adds
-                nothing for it. A refusal takes it back out of such a counter; after any
-                other failure, release the row and call :meth:`withdraw`.
-            at: Picks the UTC day: the time of the attempt's ledger row
-                (:attr:`~agentfuse.llm.ledger.LedgerHold.occurred_at`), so that an attempt
-                written just before midnight is counted on the day its row is. Defaults to now.
+            attempt: Key of the call's ledger row, so a rebuilt counter counts it once.
+            at: Time of the attempt's ledger row; picks the UTC day. Defaults to now.
 
         Returns:
             The reservation to settle or release later.
@@ -152,7 +119,7 @@ class DailyCap:
             result = await self._counter.reserve(key, micros, cap, require_existing=rebuild, member=attempt)
             if result.missing:
                 if result.seed_lost:
-                    # Redis dropped the set but kept the counter: rebuilt, its attempts count once.
+                    # Set lost, counter kept: rebuild so attempts count once.
                     logger.warning("daily_cap.counted_set_lost", provider=provider, key=key)
                 await self._rebuild(provider, key, day)
                 result = await self._counter.reserve(key, micros, cap, require_existing=True, member=attempt)
@@ -185,10 +152,7 @@ class DailyCap:
     ) -> None:
         """Take back an attempt that will never hold a reservation, if a rebuild counted it.
 
-        Call it when :meth:`reserve` raised (or never ran) for an attempt whose ledger row
-        was written: a counter rebuilt meanwhile may count that row, and nothing else would
-        take it out again. A failure here leaves the counter higher, which only makes the
-        cap stricter, so it is logged rather than raised.
+        Failures are logged, not raised: a higher counter only makes the cap stricter.
 
         Args:
             provider: Provider name.
@@ -207,8 +171,7 @@ class DailyCap:
     async def settle(self, reservation: Reservation, actual_usd: Decimal) -> None:
         """Adjust a reservation to the call's actual cost.
 
-        A failure here leaves the counter at the reserved (higher) figure, which only
-        makes the cap stricter, so it is logged rather than raised.
+        Failures are logged, not raised: a higher counter only makes the cap stricter.
 
         Args:
             reservation: From :meth:`reserve`.
@@ -229,7 +192,7 @@ class DailyCap:
         if delta == 0:
             return
         try:
-            # A counter lost mid-call stays lost; the next reservation rebuilds it from the ledger.
+            # A lost counter stays lost; the next reserve rebuilds it.
             await self._counter.adjust(reservation.key, delta)
         except CounterUnavailableError as exc:
             logger.error(event, provider=reservation.provider, error=str(exc))
@@ -255,7 +218,7 @@ class DailyCap:
 def _log_seeded(provider: str, seed_micros: int, day: DayPosition) -> None:
     """Log a counter seeded from the ledger: routine for a new day, a warning after a loss."""
     if day.settled_rows:
-        # Calls settled today, so a counter existed: Redis lost it (flush, restart, failover).
+        # Calls settled today, so Redis lost the counter.
         logger.warning(
             "daily_cap.rebuilt_from_ledger",
             provider=provider,
@@ -263,8 +226,7 @@ def _log_seeded(provider: str, seed_micros: int, day: DayPosition) -> None:
             in_flight=len(day.in_flight),
         )
     else:
-        # The first calls of the UTC day (or the first ever): nothing was lost. Calls that
-        # started at the same moment are already in the ledger, and counted once.
+        # First calls of the UTC day: nothing was lost.
         logger.info(
             "daily_cap.counter_started",
             provider=provider,

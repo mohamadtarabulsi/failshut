@@ -1,9 +1,6 @@
 """Gateway refusals and provider failures.
 
-Refusals (:class:`GatewayRefusedError`) are the gateway saying no before or instead of
-spending money. Provider errors (:class:`ProviderError`) are the upstream failing.
-Each provider error declares whether it is retryable on another model and whether
-the provider may have billed for it.
+Each provider error says whether it is retryable and whether it may have billed.
 """
 
 from __future__ import annotations
@@ -11,6 +8,8 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, ClassVar
 
 if TYPE_CHECKING:
+    from decimal import Decimal
+
     from agentfuse.llm.types import Usage
 
 
@@ -51,10 +50,8 @@ class MonthlyCapReachedError(GatewayRefusedError):
 
         Args:
             message: What was refused.
-            cap_reached: The month's settled spend alone leaves no room for this attempt,
-                which could otherwise fit under the cap. ``False`` when it was only crowded
-                out by attempts still in flight (they may settle lower), or when its worst
-                case is larger than the whole cap (it could never run).
+            cap_reached: True if settled spend alone leaves no room. False if in-flight
+                attempts crowd it out or its worst case exceeds the whole cap.
         """
         super().__init__(message)
         self.cap_reached = cap_reached
@@ -63,8 +60,7 @@ class MonthlyCapReachedError(GatewayRefusedError):
 class DuplicateRequestError(GatewayRefusedError):
     """The request id belongs to an earlier call that billed or may have billed.
 
-    One request id is one billable request: a retry, a replayed message or a duplicate
-    delivery is refused before any provider is called. Use a new request id to ask again.
+    Use a new request id to ask again.
     """
 
     reason = "duplicate_request"
@@ -104,10 +100,7 @@ class SpendFlagUnavailableError(GatewayRefusedError):
 
 
 class GatewayClosedError(GatewayRefusedError):
-    """The gateway is shutting down (:meth:`~agentfuse.llm.gateway.Gateway.drain` was called).
-
-    It takes no new calls; calls already in flight finish, with their bookkeeping.
-    """
+    """The gateway is draining and takes no new calls; in-flight calls still finish."""
 
     reason = "gateway_closed"
 
@@ -145,8 +138,7 @@ class NoModelAvailableError(GatewayRefusedError):
 class ProviderError(Exception):
     """An upstream provider failed.
 
-    ``usage`` is set when the provider reported what it billed for the failed call (a
-    refusal that consumed tokens, for example): the gateway then records that exact cost.
+    ``usage`` is set when the provider reported billing for the failed call.
     """
 
     retryable: ClassVar[bool] = False
@@ -154,15 +146,17 @@ class ProviderError(Exception):
     billing_ambiguous: ClassVar[bool] = False
     """Whether the provider may have billed even though the call failed."""
 
-    def __init__(self, *args: object, usage: Usage | None = None) -> None:
+    def __init__(self, *args: object, usage: Usage | None = None, billed_usd: Decimal | None = None) -> None:
         """Create the error.
 
         Args:
             *args: The message, as for any exception.
             usage: What the provider reported billing for this call, if anything.
+            billed_usd: What the provider reported charging; used only with ``usage``.
         """
         super().__init__(*args)
         self.usage = usage
+        self.billed_usd = billed_usd
 
 
 class ProviderTimeoutError(ProviderError):
@@ -194,11 +188,16 @@ class ProviderValidationError(ProviderError):
     """The provider rejected the request as malformed. Says nothing about provider health."""
 
 
+class ProviderRejectedAfterStartError(ProviderValidationError):
+    """The provider rejected the request after starting, so it may have billed. Not retried."""
+
+    billing_ambiguous = True
+
+
 class ProviderRefusalError(ProviderError):
     """The model declined to answer. Says nothing about provider health.
 
-    A refusal can still be billed: an adapter that knows the usage passes it as ``usage``.
-    Without it the gateway cannot know, so the attempt is recorded at its worst case.
+    Without ``usage`` the attempt is recorded at its worst case.
     """
 
     billing_ambiguous = True

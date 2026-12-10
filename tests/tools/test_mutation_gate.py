@@ -34,7 +34,7 @@ test_command = ["python", "-m", "pytest", "-x", "-q", "-p", "no:cacheprovider"]
 mutant_timeout_s = 60
 """
 
-# No pytest pythonpath: the tests import whatever ``bank`` is first on the path.
+# No pytest pythonpath: tests import whichever bank is first on the path.
 PYPROJECT_NO_PYTHONPATH = PYPROJECT.replace('pythonpath = ["src"]\n', "")
 
 BASE = '''
@@ -105,10 +105,7 @@ def make_repo(
     extra: Mapping[str, str] | None = None,
     changed_extra: Mapping[str, str] | None = None,
 ) -> Path:
-    """A repository with a base commit and one change on ``main``.
-
-    ``extra`` files are part of the base commit; ``changed_extra`` files are added by the change.
-    """
+    """A repo with a base commit (plus extra) and one change (plus changed_extra)."""
     repo = tmp_path / "repo"
     (repo / "src").mkdir(parents=True)
     (repo / "tests").mkdir()
@@ -168,8 +165,7 @@ def test_parse_diff_reads_added_lines_of_python_files() -> None:
 
 
 def test_parse_diff_reads_quoted_spaced_and_non_ascii_paths() -> None:
-    # As git prints them with core.quotePath=false: a name with a space gets a trailing
-    # tab, and a name with a quote, a tab or a backslash is C-quoted.
+    # As git prints them with core.quotePath=false.
     diff = (
         "diff --git a/src/café.py b/src/café.py\n"
         "+++ b/src/café.py\n"
@@ -199,7 +195,7 @@ def test_parse_diff_reads_quoted_spaced_and_non_ascii_paths() -> None:
 
 
 def test_parse_diff_counts_added_lines_not_context_lines() -> None:
-    # Two hunks merged into one by a context setting: lines 3 to 6 are unchanged context lines.
+    # Two hunks merged by a context setting; lines 3 to 6 are unchanged.
     diff = textwrap.dedent(
         """\
         +++ b/src/a.py
@@ -268,8 +264,7 @@ def test_withdraw():
 def test_untouched_lines_between_changes_are_not_mutated(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, context_from: str
 ) -> None:
-    # Lines 2 and 7 change; the weakly tested guards on lines 3 to 6 do not. Before, a
-    # user's diff.interHunkContext or GIT_DIFF_OPTS made them count as added: RED.
+    # Lines 2 and 7 change; the weakly tested guards on lines 3 to 6 do not.
     repo = make_repo(tmp_path, tests=FEES_TESTS, base=FEES_BASE, change=FEES_CHANGE)
     if context_from == "config":
         _git(repo, "config", "diff.interHunkContext", "5")
@@ -315,8 +310,6 @@ def withdraw(balance: int, amount: int) -> int:
 
 
 def test_a_mutant_changes_only_the_mutated_text() -> None:
-    # Before, each mutant was the whole file run through ast.unparse: comments and
-    # formatting were gone, so a test that reads the source failed on every mutant.
     mutants = {m.description: m.source for m in gate.mutants_for("src/bank.py", SPLICED, {5, 7, 9})}
     assert mutants["`amount > balance` -> `amount >= balance`"] == SPLICED.replace(
         "> balance)", ">= balance)"
@@ -345,8 +338,7 @@ def test_a_byte_order_mark_and_crlf_line_ends_are_kept() -> None:
 
 
 def test_a_mutant_that_cannot_be_written_exactly_is_undecidable(monkeypatch: pytest.MonkeyPatch) -> None:
-    # Stands in for any source the text edit gets wrong: the edit is lost, so the written
-    # file would be the unmutated source, which the tests pass. That must never count.
+    # The edit is lost, so the mutant would equal the unmutated source.
     monkeypatch.setattr(gate, "_pass_edits", lambda *_: [])
     with pytest.raises(gate.Undecidable, match=r"cannot write the mutant src/bank\.py:4 guard"):
         gate.mutants_for("src/bank.py", textwrap.dedent(GUARDED), {4})
@@ -393,8 +385,6 @@ def refuse(amount: int) -> None:
 
 
 def test_an_added_raise_is_replaced_by_pass() -> None:
-    # Before, only comparisons and guard conditions on added lines were mutated: a change
-    # that only added these raises had 0 mutants and was green whatever the tests did.
     mutants = gate.mutants_for("src/bank.py", EXITS, {5, 9, 14, 18, 26, 31})
     assert [(m.line, m.description) for m in mutants] == [
         (5, "`raise LookupError(...)` -> `pass`"),
@@ -479,9 +469,6 @@ def not_decided(balance: int, amount: int) -> int:
 
 
 def test_an_exit_added_in_a_nested_block_counts_its_conditions_as_changed() -> None:
-    # Before, only an if whose own last statement was the added exit counted: under an
-    # inner if, a with block, a try handler or in a match case, the condition that decides
-    # the new refusal (an overdraft boundary, say) was never mutated, and green.
     added = {n for n, line in enumerate(NESTED_EXITS.splitlines(), start=1) if line.endswith("# added")}
     mutants = gate.mutants_for("src/bank.py", NESTED_EXITS, added)
     assert [(m.line, m.description) for m in mutants] == [
@@ -500,16 +487,14 @@ def test_an_exit_added_in_a_nested_block_counts_its_conditions_as_changed() -> N
         (17, "`n > balance` -> `n <= balance`"),
         (17, "`n > balance` -> `n >= balance`"),
         (18, "`raise LimitError(...)` -> `pass`"),
-        # A loop ends the path, a try body's raise can be caught by its own handler, and
-        # a return in an if with an else is one result of two: their conditions stay.
+        # Loops, caught raises and if/else returns leave their conditions alone.
         (25, "`raise LimitError(...)` -> `pass`"),
         (28, "`raise LimitError(...)` -> `pass`"),
     ]
     assert {m.lines for m in mutants if m.line == 2} == {frozenset({2})}
     for mutant in mutants:
         compile(mutant.source, "mutant", "exec")
-    # A new final `else: raise` is reached only when every condition of the elif chain is
-    # false, so each of them counts as changed, not only the last.
+    # A final `else: raise` marks every condition of the elif chain as changed.
     chain = textwrap.dedent(
         """\
         def side(kind: str) -> int:
@@ -529,8 +514,7 @@ def test_an_exit_added_in_a_nested_block_counts_its_conditions_as_changed() -> N
 
 
 def test_a_raise_that_ends_an_iteration_is_not_replaced() -> None:
-    # Before, `raise StopIteration` became `pass`: __next__ then returned None forever,
-    # the mutant ran until mutant_timeout_s, and a correct, tested iterator exited 2.
+    # As `pass`, __next__ would return None forever.
     source = textwrap.dedent(
         """\
         class Pages:
@@ -551,8 +535,7 @@ def test_a_raise_that_ends_an_iteration_is_not_replaced() -> None:
 
 
 def test_the_script_entry_check_is_not_mutated() -> None:
-    # Before: flipped, it ran main() with pytest's arguments on import (exit 2), and
-    # deleted, it survived (RED), for every module with a command line.
+    # Flipped, it would run main() on import; deleted, it would survive.
     source = textwrap.dedent(
         """\
         def main() -> int:
@@ -566,8 +549,7 @@ def test_the_script_entry_check_is_not_mutated() -> None:
         """
     )
     assert gate.mutants_for("src/cli.py", source, set(range(1, 9))) == []
-    # Only that check is left alone: another test of __name__, and a guard whose condition
-    # is not a comparison, are mutated as usual.
+    # Other __name__ checks and non-comparison guards are still mutated.
     other = textwrap.dedent(
         """\
         def f(flag: bool) -> None:
@@ -585,8 +567,7 @@ def test_the_script_entry_check_is_not_mutated() -> None:
 
 
 def test_a_self_documenting_f_string_is_not_mutated() -> None:
-    # Python copies the text of `amount > balance` into a string constant for the `=`
-    # form. Before, the mutant could not be written and the whole gate exited 2.
+    # The `=` form copies the expression's text into a string constant.
     source = textwrap.dedent(
         """\
         def withdraw(balance: int, amount: int) -> int:
@@ -610,8 +591,7 @@ def test_a_self_documenting_f_string_is_not_mutated() -> None:
 
 
 def test_a_parenthesised_self_documenting_field_is_not_mutated() -> None:
-    # The closing bracket stands between the expression and the `=`. Before, the field
-    # was mutated, the mutant could not be written exactly and the whole gate exited 2.
+    # The closing bracket sits between the expression and the `=`.
     source = textwrap.dedent(
         """\
         def withdraw(balance: int, amount: int) -> int:
@@ -625,10 +605,7 @@ def test_a_parenthesised_self_documenting_field_is_not_mutated() -> None:
 
 
 def test_a_template_string_field_is_not_mutated(monkeypatch: pytest.MonkeyPatch) -> None:
-    # Python 3.14 copies the text of each t-string field into its `str`, so a mutant of
-    # the expression cannot be written exactly: before, `t"{amount > balance}"` made the
-    # whole gate exit 2. On Python 3.12 the f-string field stands in for the t-string
-    # field, which this version cannot parse.
+    # 3.14 copies t-string field text into its str; f-strings stand in on 3.12.
     source = 'def entry(balance: int, amount: int) -> str:\n    return f"refused={amount > balance}"\n'
     assert len(gate.mutants_for("src/bank.py", source, {2})) == 2
     monkeypatch.setattr(gate, "_TEMPLATE_FIELD", ast.FormattedValue)
@@ -636,8 +613,7 @@ def test_a_template_string_field_is_not_mutated(monkeypatch: pytest.MonkeyPatch)
 
 
 def test_a_lone_carriage_return_does_not_shift_the_changed_lines() -> None:
-    # git ends lines at \n only; Python also at a \r that no \n follows. git numbers the
-    # added guard 3, Python 4. Before, line 3 (the def) was searched: 0 mutants, green.
+    # A lone \r ends a line for Python, not git: git's line 3 is Python's 4.
     source = "x = 1\r\r\ndef f(a: int) -> int:\r\n    if a > 1: raise ValueError\r\n    return a\r\n"
     assert source.split("\n")[2] == "    if a > 1: raise ValueError\r", "git's line 3"
     mutants = gate.mutants_for("src/f.py", source, {3})
@@ -648,8 +624,7 @@ def test_a_lone_carriage_return_does_not_shift_the_changed_lines() -> None:
         (4, "`a > 1` -> `a >= 1`"),
         (4, "guard `if a > 1:` deleted"),
     ]
-    # A git line that holds a lone \r covers two Python lines; the last line maps too,
-    # and a line past the end maps to nothing.
+    # A git line with a lone \r covers two Python lines.
     assert gate._Text(source).python_lines({1}) == {1, 2}
     assert gate._Text(source).python_lines({4, 5}) == {5}
 
@@ -665,7 +640,7 @@ VALID_SECTION = {
 
 
 def settings_dir(tmp_path: Path, **overrides: str | None) -> Path:
-    """A directory with src/, tests/test_x.py, lib/ and the given section (``None`` drops a key)."""
+    """A project dir with the given settings section; None drops a key."""
     for name in ("src/bank", "tests", "lib"):
         (tmp_path / name).mkdir(parents=True, exist_ok=True)
     (tmp_path / "src" / "bank" / "__init__.py").write_text("")
@@ -679,7 +654,7 @@ def settings_dir(tmp_path: Path, **overrides: str | None) -> Path:
 @pytest.mark.parametrize(
     ("key", "value", "named"),
     [
-        ("src_paths", '["src/Bank"]', "src_paths"),  # wrong case: green forever before
+        ("src_paths", '["src/Bank"]', "src_paths"),  # wrong case
         ("src_paths", '["src/nowhere"]', "src_paths"),
         ("src_paths", '"src"', "src_paths"),
         ("src_paths", "[]", "src_paths"),
@@ -864,8 +839,7 @@ def test_capped():
     assert capped(10, 3) == 7
 """
 
-# Each change turns a logged or silent fallback into a refusal, the usual way to make
-# code fail closed, and the tests above check none of the refusals.
+# Each change turns a logged or silent fallback into an unchecked refusal.
 FAIL_CLOSED_CHANGES = {
     "guard body": (
         'log.warning("overdraft")',
@@ -889,7 +863,6 @@ FAIL_CLOSED_CHANGES = {
 def test_a_new_refusal_no_test_checks_is_red(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], where: str
 ) -> None:
-    # Before, each of these changes gave 0 mutants and exit 0.
     old, new, expected = FAIL_CLOSED_CHANGES[where]
     assert old in LEDGER_BASE
     change = LEDGER_BASE.replace(old, new)
@@ -982,8 +955,7 @@ def test_place():
 def test_a_new_refusal_in_a_nested_block_checks_the_boundary_above_it(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    # The tests check a far overdraft and never the boundary (withdraw(10, 10)). Before,
-    # only the inner `if STRICT:` and the raises were mutated: all killed, green (exit 0).
+    # The tests check a far overdraft, never the boundary withdraw(10, 10).
     change = NESTED_BASE.replace('log.warning("overdraft")', 'raise LimitError("overdraft")').replace(
         'log.warning("too big")', 'raise LimitError("too big")'
     )
@@ -1004,8 +976,7 @@ def test_a_failing_baseline_is_undecidable(tmp_path: Path, capsys: pytest.Captur
 def test_a_test_file_pytest_never_collects_is_named_with_the_fix(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    # Sample input shaped like a test file, which the project's own run skips through
-    # collect_ignore. The gate passes files by name, so pytest runs it anyway.
+    # Sample input skipped by collect_ignore; the gate runs it by name anyway.
     extra = {
         "tests/conftest.py": 'collect_ignore = ["data"]\n',
         "tests/data/test_sample_input.py": "def test_sample():\n    assert False\n",
@@ -1033,15 +1004,14 @@ def test_a_change_with_nothing_to_mutate_is_green(tmp_path: Path, capsys: pytest
     code, out = run_gate(make_repo(tmp_path, tests=PINNED_TESTS, change=renamed), capsys)
     assert code == 0, out
     assert "0 mutant(s)" in out
-    # Green, but not silently: the adopter is told that nothing was checked.
+    # Green, but the adopter is told nothing was checked.
     assert "note: the change adds 1 Python line(s) under src_paths and none holds a comparison" in out
 
 
 def test_a_kill_that_does_not_repeat_on_clean_source_is_undecidable(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    # The extra test passes on its first run and fails on every later one, as a test that
-    # leaves a row in a shared database would. Before, it turned the survivor into a kill.
+    # Passes once, then fails, like a test that leaves a row in a shared DB.
     marker = tmp_path / "left-behind"
     leaky = WEAK_TESTS + textwrap.dedent(
         f"""
@@ -1060,9 +1030,7 @@ def test_a_kill_that_does_not_repeat_on_clean_source_is_undecidable(
 
 
 def test_a_kill_that_happens_once_is_undecidable(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    # The extra test fails on its second run only, as a one-off timeout or race would.
-    # That run is the surviving mutant's (`>=`); the others stop at an earlier failure.
-    # Before, the one failure counted as a kill and the clean re-run passed: green.
+    # Fails on its second run only (the `>=` mutant's), like a one-off race.
     counter = tmp_path / "runs"
     flaky = WEAK_TESTS + textwrap.dedent(
         f"""
@@ -1106,9 +1074,7 @@ def test_a_test_that_reads_the_source_cannot_fake_a_kill(
 def test_a_git_ignored_file_the_tests_need_is_named_as_the_cause(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    # A generated, git-ignored module (a build-time version file) exists in the working
-    # tree only. The copy holds tracked files only, so the baseline fails; the message
-    # must say so rather than only blame the suite.
+    # A generated, git-ignored module exists only in the working tree.
     change = "from _version import VERSION\n" + GUARDED
     repo = make_repo(tmp_path, change=change, extra={".gitignore": "src/_version.py\n"})
     (repo / "src" / "_version.py").write_text('VERSION = "0.0.0"\n')
@@ -1142,7 +1108,7 @@ def test_tests_import_the_copy_even_when_the_package_is_installed(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     repo = make_repo(tmp_path, pyproject=PYPROJECT_NO_PYTHONPATH)
-    # Stands in for an installed package (editable or not): the original source is importable.
+    # Stands in for an installed package: the original source is importable.
     monkeypatch.setenv("PYTHONPATH", str(repo / "src"))
     code, out = run_gate(repo, capsys)
     assert code == 0, out
@@ -1169,8 +1135,7 @@ def test_a_bare_pytest_command_runs_under_the_gates_interpreter(
     assert out.count("killed") == 3
 
 
-# What pytest-cov does when addopts enables it: start its own coverage measurement, which
-# replaces the gate's. The real plugin is not a dependency of this project.
+# Stand-in for pytest-cov: starts its own coverage, replacing the gate's.
 PYTEST_COV_STAND_IN = """
 import coverage
 
@@ -1210,17 +1175,14 @@ def test_pytest_cov_in_addopts_does_not_hide_coverage(
 def test_pytest_cov_installed_but_not_loaded_gets_no_extra_option(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    # The plugin is importable but pytest does not load it (as with -p no:pytest_cov or
-    # PYTEST_DISABLE_PLUGIN_AUTOLOAD). Before, --no-cov was passed anyway and pytest
-    # refused it: every run was undecidable.
+    # Importable, but pytest does not load it (e.g. -p no:pytest_cov).
     repo = make_repo(tmp_path, extra={"pytest_cov.py": PYTEST_COV_STAND_IN})
     code, out = run_gate(repo, capsys)
     assert code == 0, out
     assert out.count("killed") == 3
 
 
-# What pytest-xdist does with -n N: run the tests in worker processes, which the gate's
-# coverage measurement does not see. The real plugin is not a dependency of this project.
+# Stand-in for pytest-xdist: tests run in a separate worker process.
 XDIST_STAND_IN = """
 import subprocess
 import sys
@@ -1258,7 +1220,7 @@ def test_missing_coverage_is_undecidable(
     code, out = run_gate(repo, capsys)
     assert code == 2, out
     assert "UNDECIDABLE: coverage is not importable" in out
-    # agentfuse is not on PyPI: the hint names coverage itself, never agentfuse[gate].
+    # agentfuse is not on PyPI, so the hint names coverage itself.
     assert "pip install 'coverage[toml]>=7.5'" in out
     assert "agentfuse[gate]" not in out
 
@@ -1288,8 +1250,7 @@ def test_an_unexpected_error_is_undecidable(
 def test_an_output_encoding_without_the_characters_still_reports(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # As with PYTHONIOENCODING=ascii or a C locale on some systems. Before, printing the
-    # first result raised UnicodeEncodeError after the whole run: exit 1, read as red.
+    # As with PYTHONIOENCODING=ascii or a C locale.
     mutant = gate.Mutant("src/fx.py", 3, frozenset({3}), "`currency == '€'` -> `currency != '€'`", "")
     monkeypatch.setattr(
         gate, "gate", lambda *_: gate.Report([(mutant, gate.Status.KILLED, "1 test file(s)")])
@@ -1304,8 +1265,7 @@ def test_an_output_encoding_without_the_characters_still_reports(
 def test_a_report_nobody_reads_is_undecidable(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # As with `agentfuse-mutation-gate | head -0`. Before, printing the first result
-    # raised BrokenPipeError: a green run exited 1, which the contract reads as red.
+    # As with `agentfuse-mutation-gate | head -0`.
     class ClosedPipe(io.StringIO):
         def write(self, _: str) -> int:
             raise BrokenPipeError(32, "Broken pipe")
@@ -1320,8 +1280,7 @@ def test_a_report_nobody_reads_is_undecidable(
 
 
 def test_the_gate_imports_only_the_standard_library() -> None:
-    # The documented install is `pip install --no-deps` beside coverage, so the gate must
-    # not need any of the package's runtime dependencies.
+    # The documented install is `pip install --no-deps` beside coverage.
     probe = (
         "import sys\n"
         "before = set(sys.modules)\n"
@@ -1354,7 +1313,7 @@ def countdown(n: int) -> int:
 
 
 def _alive(pid: int) -> bool:
-    """Whether ``pid`` is running; a killed process not yet reaped (a zombie) is not."""
+    """Whether pid is running; a zombie counts as dead."""
     if Path("/proc/self").exists():
         try:
             return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] not in {"Z", "X"}
@@ -1368,12 +1327,7 @@ def _alive(pid: int) -> bool:
 
 
 def _survivors(pid_dir: Path, wait_s: float = 10) -> list[int]:
-    """The processes recorded in ``pid_dir`` that are still running after up to ``wait_s``.
-
-    SIGKILL is queued, not instant: under load, a process killed a moment before the gate
-    returned can still be finishing a system call. One that was never killed stays
-    running for the whole wait and is returned.
-    """
+    """Pids in pid_dir still running after up to wait_s (SIGKILL is not instant)."""
     pids = [int(p.name) for p in pid_dir.iterdir()]
     deadline = time.monotonic() + wait_s
     while (alive := [pid for pid in pids if _alive(pid)]) and time.monotonic() < deadline:
@@ -1394,8 +1348,7 @@ def pid_dir(tmp_path: Path) -> Iterator[Path]:
 def test_a_timed_out_mutant_leaves_no_process_behind(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], pid_dir: Path
 ) -> None:
-    # Every run starts a helper (as a test that starts a local server would) and the
-    # mutant that deletes the guard loops forever.
+    # Each run starts a helper; the guard-deleted mutant loops forever.
     tests = textwrap.dedent(
         f"""
         import subprocess
@@ -1422,9 +1375,7 @@ def test_a_timed_out_mutant_leaves_no_process_behind(
 
 
 def test_sigterm_kills_the_running_tests_and_removes_the_copy(tmp_path: Path, pid_dir: Path) -> None:
-    # SIGTERM is what timeout, docker stop and CI cancellation send. Before, it ended the
-    # gate at once: the test run, which leads its own session, and the scratch copy
-    # outlived it.
+    # SIGTERM is what timeout, docker stop and CI cancellation send.
     tests = PINNED_TESTS + textwrap.dedent(
         f"""
         import os
@@ -1471,9 +1422,7 @@ def test_sigterm_kills_the_running_tests_and_removes_the_copy(tmp_path: Path, pi
 def test_sigterm_while_the_copy_is_removed_still_removes_it(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # SIGTERM can land while the scratch copy is being removed, which takes seconds for a
-    # repository of many files. Before, it stopped the removal half way: the copy stayed
-    # behind, and the message said it had been removed.
+    # SIGTERM can land while the scratch copy is being removed.
     repo = make_repo(tmp_path, change=BASE.replace("Take amount", "Subtract amount"))
     scratch = tmp_path / "tmp"
     scratch.mkdir()
@@ -1513,7 +1462,7 @@ def test_the_first_sigterm_raises_and_later_ones_are_ignored() -> None:
 
 
 def test_sigterm_handling_is_skipped_outside_the_main_thread() -> None:
-    # signal.signal refuses to run there; main() called from a worker thread must still work.
+    # signal.signal fails off the main thread; main() must still work there.
     errors: list[BaseException] = []
 
     def enter() -> None:
@@ -1530,8 +1479,7 @@ def test_sigterm_handling_is_skipped_outside_the_main_thread() -> None:
 
 
 def test_a_run_cut_short_kills_its_group_and_stops_the_container(tmp_path: Path, pid_dir: Path) -> None:
-    # Killing the docker client does not stop its container, so a run cut short must
-    # call on_stop (docker kill) as a timeout does. Before, only a timeout called it.
+    # Killing the docker client leaves its container, so on_stop must run.
     stopped: list[bool] = []
 
     class CutShort(Exception):
@@ -1577,10 +1525,7 @@ def test_runner_image_wraps_each_command_in_docker(tmp_path: Path, monkeypatch: 
     assert "postgresql://localhost/x" not in command, "values come from the environment, not argv"
 
 
-# Stands in for the docker CLI. `docker run` is emulated with a copy for the bind mount
-# (copied in before the run and back afterwards), a working directory, and an
-# environment holding only PATH and the -e variables, so coverage in the "container"
-# records paths under the container root, as a real container would.
+# Docker CLI stand-in: copies the bind mount and keeps only -e variables.
 DOCKER_SHIM = """\
 #!{python}
 import json, os, shutil, subprocess, sys
@@ -1630,8 +1575,7 @@ def test_runner_image_runs_every_command_in_the_container(
     monkeypatch.setattr(gate, "CONTAINER_ROOT", str(container_root))
     monkeypatch.setenv("AGENTFUSE_GATE_SAMPLE", "forwarded")
     monkeypatch.setenv("UNRELATED_SAMPLE", "kept out")
-    # The tests prove what reached the container: the forwarded variable, nothing else of
-    # the gate's environment, and the copy (not the host path) first on the import path.
+    # The tests check what reached the container.
     tests = PINNED_TESTS + textwrap.dedent(
         f"""
         import os

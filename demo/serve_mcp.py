@@ -1,8 +1,12 @@
-"""Serve the locked-down MCP server over synthetic data: ``python -m demo.serve_mcp``.
+"""Serve the locked-down MCP server over synthetic data.
 
-Needs ``AGENTFUSE_MCP_PUBLIC_KEY_FILE`` (``python -m demo.keys init DIR`` writes one) or
-``AGENTFUSE_MCP_JWKS_URL``, a migrated database and Redis. Every limit comes from
-settings and is illustrative.
+Run::
+
+    python -m demo.keys init DIR
+    export AGENTFUSE_MCP_PUBLIC_KEY_FILE=DIR/issuer.pub.pem
+    python -m demo.serve_mcp
+
+Needs a migrated database and Redis. ``AGENTFUSE_MCP_JWKS_URL`` can replace the key file.
 """
 
 from __future__ import annotations

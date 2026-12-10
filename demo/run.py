@@ -1,8 +1,9 @@
-"""``make demo``: four scenarios against real Postgres and Redis (``--logs`` adds the alert lines).
+"""Run the four demo scenarios against real Postgres and Redis.
 
-Each scenario runs inside one transaction that is rolled back afterwards, under a Redis
-key prefix that is deleted afterwards, so the demo leaves nothing behind and can be
-rerun. Each scenario also checks what it prints: exit code 1 means a claim failed.
+Run::
+
+    make demo
+    make demo-logs
 """
 
 from __future__ import annotations
@@ -79,7 +80,6 @@ def main() -> int:
     Returns:
         0 when every scenario held, 1 when one did not, 2 when infrastructure is missing.
     """
-    # Alerts the rails raise (spend flag engaged, kill switch engaged) are shown with --logs.
     show_logs = "--logs" in sys.argv[1:]
     configure_logging(json=False, level=logging.WARNING, silent=not show_logs)
     try:

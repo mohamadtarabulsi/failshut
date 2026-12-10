@@ -41,7 +41,7 @@ MODELS = (
     ModelSpec(name="model-small", provider="provider-b", price=SMALL),
 )
 TIERS = {"standard": ["model-large", "model-small"]}
-# The demo trips its breaker after three failures (illustrative, not production).
+# Demo limits (illustrative, not production).
 DEMO_LIMITS = GatewayLimits(breaker_failure_threshold=3, provider_timeout_s=5.0)
 
 
@@ -76,7 +76,7 @@ def build_gateway(
     limits: GatewayLimits = DEMO_LIMITS,
     transitions: TransitionSink | None = None,
 ) -> DemoGateway:
-    """Wire the full gateway over two fake providers, one fallback tier, every rail on.
+    """Build the gateway over two fake providers with every rail on.
 
     Args:
         db: Postgres source (ledger, spend flag).

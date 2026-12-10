@@ -1,9 +1,6 @@
 """Postgres plumbing: connection sources, explicit timeouts, and a migration runner.
 
-Components never hold a pool directly. They take a :class:`ConnectionSource` and
-borrow a connection for one unit of work. Production passes :class:`PoolSource`;
-tests pass :class:`SingleConnectionSource`, wrapping one connection inside a
-transaction that is rolled back after the test.
+Components borrow connections from a :class:`ConnectionSource`, never a pool directly.
 """
 
 from __future__ import annotations
@@ -28,7 +25,7 @@ DB_ERRORS: tuple[type[Exception], ...] = (
     OSError,
     TimeoutError,
 )
-"""Errors that mean "the database could not answer". Callers that fail closed catch these."""
+"""Errors that mean the database could not answer."""
 
 
 class ConnectionSource(Protocol):
@@ -65,11 +62,7 @@ class PoolSource:
 
 
 class SingleConnectionSource:
-    """Lends one connection, serializing borrowers with a lock.
-
-    asyncpg runs one statement per connection at a time; the lock lets several
-    tasks share the connection safely. Borrowing is not re-entrant.
-    """
+    """Lends one connection, serializing borrowers with a lock. Not re-entrant."""
 
     def __init__(self, conn: asyncpg.Connection) -> None:
         """Wrap a connection.
@@ -92,11 +85,7 @@ class SingleConnectionSource:
 
 
 class DirectSource:
-    """Opens a fresh connection per borrow: for short-lived commands, not servers.
-
-    Nothing connects until a statement is needed, so a command that writes Redis first
-    can still do so while Postgres is down.
-    """
+    """Opens a fresh connection per borrow: for short-lived commands, not servers."""
 
     def __init__(self, dsn: str, *, connect_timeout_s: float, statement_timeout_s: float) -> None:
         """Remember how to connect.
@@ -165,20 +154,16 @@ async def create_pool(
     return pool
 
 
-# Named for this package so it cannot collide with a host project's own migration table.
+# Package-specific name so it cannot clash with the host's own table.
 MIGRATIONS_TABLE = "agentfuse_schema_migrations"
 MIGRATIONS_TABLE_DDL = f"""CREATE TABLE IF NOT EXISTS {MIGRATIONS_TABLE} (
     version    text PRIMARY KEY,
     applied_at timestamptz NOT NULL DEFAULT now()
 )"""
-"""Creates the table that records applied versions (``agentfuse-migrate --print-sql`` prints it)."""
+"""Creates the table that records applied versions."""
 _MIGRATION_LOCK_KEY = 0x6661696C  # arbitrary constant for pg_advisory_xact_lock
 
-# Every migration creates its tables in the first schema on the search_path, which needs
-# USAGE and CREATE there even when the tables exist. Without them Postgres says only
-# "permission denied for schema", so this names the role and the statement a DBA runs.
-# A schema the role may not use is not its current_schema(), so the search_path is read
-# for the first schema that exists.
+# Fail early, naming the GRANT needed, if the schema is not writable.
 _SCHEMA_CHECK = """
 DO $check$
 DECLARE
@@ -237,8 +222,7 @@ def load_migrations(directory: Path | None = None) -> list[tuple[str, str]]:
         ``(version, sql)`` pairs.
 
     Raises:
-        MigrationsNotFoundError: The folder is missing or empty. An empty migration run
-            must not look like success.
+        MigrationsNotFoundError: The folder is missing or empty.
     """
     folder = packaged_migrations() if directory is None else directory
     paths = sorted(folder.glob("*.sql")) if folder.is_dir() else []
@@ -256,19 +240,13 @@ async def apply_migrations(
 ) -> list[str]:
     """Apply every migration that has not been applied yet.
 
-    Files run in name order, each in its own transaction, under an advisory lock so
-    two processes starting together do not race; the bookkeeping table is created under
-    the same lock. Applied versions are recorded in ``agentfuse_schema_migrations``. A
-    failing migration's error carries a note naming its version. First, the schema the
-    tables go to (the first on the search_path) must exist and the role must hold USAGE
-    and CREATE on it; otherwise the error's hint names the ``GRANT`` a DBA runs.
+    Each file runs in name order, in its own transaction, under an advisory lock.
 
     Args:
         conn: A connection with DDL rights.
         directory: Folder holding ``NNNN_name.sql`` files; the packaged migrations by default.
         timeout_s: Timeout per statement batch.
-        app_role: The role tenant reads run as (``AGENTFUSE_DB_APP_ROLE``), passed to the
-            migrations in the session setting ``agentfuse.app_role``.
+        app_role: The tenant-read role, passed as the ``agentfuse.app_role`` setting.
 
     Returns:
         The versions applied by this call.
@@ -281,7 +259,7 @@ async def apply_migrations(
     await conn.execute(_SCHEMA_CHECK, timeout=timeout_s)
     await conn.execute("SELECT set_config('agentfuse.app_role', $1, false)", app_role, timeout=timeout_s)
     async with conn.transaction():
-        # Two first runs at once would otherwise both try to create the table, and one fails.
+        # Lock so two first runs do not both create the table.
         await conn.execute("SELECT pg_advisory_xact_lock($1)", _MIGRATION_LOCK_KEY, timeout=timeout_s)
         await conn.execute(MIGRATIONS_TABLE_DDL, timeout=timeout_s)
     applied: list[str] = []

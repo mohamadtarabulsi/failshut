@@ -1,8 +1,6 @@
 name: release
 
-# Publishes to PyPI when a version tag such as v0.1.0 is pushed. PyPI trusts this workflow
-# through trusted publishing (OpenID Connect), so no API token is stored anywhere. The
-# one-time setup on pypi.org is in docs/releasing.md.
+# Publish to PyPI on a v* tag via trusted publishing; see docs/releasing.md.
 on:
   push:
     tags: ["v*"]
@@ -50,8 +48,7 @@ jobs:
     needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 10
-    # The environment PyPI's trusted publisher names; add required reviewers to it in the
-    # repository settings to approve each release by hand.
+    # Add required reviewers to this environment to approve releases by hand.
     environment:
       name: pypi
       url: https://pypi.org/project/agentfuse/

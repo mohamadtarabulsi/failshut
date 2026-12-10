@@ -1,8 +1,6 @@
 """LLM providers: the interface and a scriptable fake.
 
-The adapters for real backends are imported from their modules, so importing the gateway
-pulls in no vendor SDK: ``agentfuse.llm.providers.openrouter`` (any model OpenRouter lists)
-and ``agentfuse.llm.providers.anthropic`` (needs the ``anthropic`` extra).
+Real adapters (``openrouter``, ``anthropic``) are imported from their own modules.
 """
 
 from agentfuse.llm.providers.base import Provider

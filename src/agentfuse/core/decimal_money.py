@@ -1,13 +1,6 @@
 """Decimal money: exact, finite, and never computed through float arithmetic.
 
-Every amount that can become a dollar figure enters the system through
-:func:`to_money`. It accepts ``Decimal``, ``int``, ``str`` and (reluctantly) ``float``,
-and refuses NaN and infinity from every one of them. A float is converted through its
-shortest ``repr`` so ``0.1`` becomes ``Decimal("0.1")`` rather than the binary
-expansion; after that boundary nothing touches float again.
-
-Redis counters store integer micro-dollars. :func:`usd_to_micros` rounds *up* so a
-counter can over-state spend by at most one micro-dollar per call, never under-state it.
+Amounts enter through :func:`to_money`; :func:`usd_to_micros` rounds up, never under-stating spend.
 """
 
 from __future__ import annotations

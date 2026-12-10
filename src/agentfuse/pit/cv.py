@@ -1,9 +1,6 @@
 """Purged k-fold cross-validation with an embargo.
 
-Each sample's label is observed over ``[start, end]``. A training sample whose label
-window overlaps the test fold's span is purged (its label saw test-period prices),
-and samples starting within ``embargo`` after the test span are dropped too (serial
-correlation leaks forward). Folds are contiguous in time; samples must be sorted.
+Training samples that overlap a test span, or start within the embargo after it, are dropped.
 """
 
 from __future__ import annotations

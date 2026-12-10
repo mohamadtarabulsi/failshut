@@ -1,11 +1,11 @@
-"""Serve the LLM gateway over HTTP with scriptable providers: ``python -m demo.serve_gateway``.
+"""Serve the LLM gateway over HTTP with two scriptable providers.
 
-``POST /v1/complete`` with ``{"prompt": "...", "max_output_tokens": 200}`` returns the
-served model, the cost and the fallback trail; a refusal is a 503 carrying a stable
-reason code. ``GET /healthz`` reports liveness. The bind address comes from
-``AGENTFUSE_GATEWAY_HOST`` and ``AGENTFUSE_GATEWAY_PORT``; limits come from settings
-and are illustrative, not production. The gateway itself is the library's
-``create_gateway``; only the two scripted providers are demo parts.
+Run::
+
+    python -m demo.serve_gateway
+
+Binds to ``AGENTFUSE_GATEWAY_HOST`` and ``AGENTFUSE_GATEWAY_PORT``.
+Limits come from settings and are illustrative, not production.
 """
 
 from __future__ import annotations
@@ -113,7 +113,7 @@ async def serve(settings: Settings) -> None:
 
 
 def main() -> None:
-    """Entry point: ``python -m demo.serve_gateway``."""
+    """Entry point."""
     configure_logging()
     asyncio.run(serve(Settings.from_env()))
 

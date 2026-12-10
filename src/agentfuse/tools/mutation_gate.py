@@ -1,91 +1,6 @@
 """Diff-scoped mutation gate: the tests must notice when a changed guard is broken.
 
-For every line a change adds under the source paths, the gate breaks guards the way
-bugs usually do and runs the tests that execute that line:
-
-* flipped comparisons (``<`` becomes ``>=``, ``==`` becomes ``!=``, ``in`` becomes ``not in``);
-* boundary shifts (``<`` becomes ``<=``) and integer constants in comparisons moved by one;
-* deleted guard branches (an ``if`` with no ``else`` whose body ends in ``raise`` or
-  ``return`` is removed);
-* added ``raise`` statements replaced by ``pass`` (one that ends a guard is covered by
-  the guard's deletion; ``NotImplementedError``, ``StopIteration`` and
-  ``StopAsyncIteration`` are left alone).
-
-When a change adds the ``raise`` that ends a branch of an ``if``, or the ``return`` that
-ends a guard, the ``if`` counts as changed: its condition is mutated as if its line had
-been added. So does every ``if`` and ``case`` guard above it whose branch the exit also
-ends, through inner ``if`` branches, ``with`` blocks, ``try`` handlers and ``match``
-cases. The script entry check ``if __name__ == "__main__":`` (not the code under it),
-comparisons inside a self-documenting f-string (``f"{a > b=}"``, whose text is also a
-string constant) and inside a t-string field are not mutated. Line numbers are Python's:
-a carriage return that no line feed follows ends a line for Python but not for git, and
-the gate translates between the two.
-
-Nothing else is mutated: caps written as ``min``/``max``, ``and``/``or``/``not``,
-arithmetic, an ``if`` that clamps a value without ``raise`` or ``return``, deleted lines,
-and files outside ``src_paths`` are not checked. A change that adds nothing the gate
-mutates is green with 0 mutants; if it adds Python lines under ``src_paths``, the gate
-prints a note that nothing on them was checked.
-
-A mutant the covering tests still pass on is a SURVIVOR. A changed guard that no test
-executes is UNTESTED. Either fails the gate (exit 1). A mutant is KILLED only if its
-covering tests fail on it twice in a row (exit 1 both times) and pass again on the
-unmutated source when they are re-run after every mutant has run. A test that leaves
-state behind therefore cannot fake a kill; a test that fails only now and then can, but
-only if it fails on both runs of the same mutant. When the answer cannot be trusted the
-gate exits 2: the settings or the diff cannot be read, the unmutated tests fail, coverage
-recorded nothing under ``src_paths``, a run errors or times out, a kill does not repeat,
-or the gate itself fails. An undecidable result is never reported as green.
-
-The gate checks the commit ``--head``, never the working tree: it diffs ``--head``
-against its merge base with ``--base`` and runs every test in a scratch copy of that
-commit, so uncommitted edits are ignored and the repository is left untouched. The copy
-holds the files tracked in that commit only. Covering tests are found per test file:
-each test file runs once under coverage, and a mutant is checked against every test file
-that executed its line. A mutant changes only the text of the mutated operator, constant
-or guard, so comments, formatting and line numbers stay as they are. Each run is a fresh
-process that leads its own process group; the group is killed when the run ends or times
-out. A process that leaves the group (``setsid``, ``start_new_session=True``, a daemon)
-is not stopped. A line can opt out with ``# mutation: skip <reason>`` (for an equivalent
-mutant).
-
-Settings live in ``[tool.agentfuse.mutation]`` in pyproject.toml at ``--head``:
-
-* ``src_paths`` (required): directories whose changed lines are mutated.
-* ``test_paths`` (required): directories searched for test files.
-* ``test_command`` (required): ``["python", "-m", "pytest", ...]``. ``python3`` and
-  ``pythonX.Y`` are accepted and a bare ``pytest`` means ``python -m pytest``. It always
-  runs under the gate's own interpreter (``python`` inside ``runner_image``), so run the
-  gate in the project's test environment, with ``coverage`` installed. For pytest the
-  gate asks ``pytest --help`` which plugins are loaded, and adds ``--no-cov`` when
-  pytest-cov is loaded and ``-n 0`` when pytest-xdist is, so that its own coverage
-  measurement sees every test.
-* ``mutant_timeout_s`` (required): time limit for each run, in seconds.
-* ``test_globs``: test file names, default ``["test_*.py", "*_test.py"]``.
-* ``exclude_tests``: globs of repository-relative test files that are never run; may be
-  empty. Each test file is passed to the test command by name, which bypasses pytest's
-  ``collect_ignore`` and ``norecursedirs``, so files the project's pytest configuration
-  never collects must be listed here.
-* ``import_roots``: directories put first on ``PYTHONPATH`` so that the tests import the
-  scratch copy, not an installed package. Default: the directory that holds the top-level
-  package of each ``src_paths`` entry (``src`` for ``src/agentfuse``). A namespace
-  package has no ``__init__.py`` to find it by, so set this (or pytest's ``pythonpath``).
-* ``runner_image``: empty to run on the host; an image name to run each command in
-  ``docker run`` on the host network, as the gate's user, with the scratch copy mounted
-  at ``/work`` and the ``AGENTFUSE_*`` variables of the gate's environment passed
-  through. Build one from this repository's Dockerfile with
-  ``docker build --target test -t agentfuse-test:local .``; host networking needs Docker
-  Engine on Linux.
-
-Unknown keys, wrong types, empty lists (other than ``exclude_tests``) and paths missing
-from the commit are refused.
-
-Usage: ``agentfuse-mutation-gate [--repo .] [--base origin/main] [--head HEAD]``, from the
-repository's top level. The gate imports only the standard library and ``coverage``, so
-``pip install --no-deps`` of this package next to ``coverage[toml]>=7.5`` is enough.
-Exit codes: 0 every mutant killed (or nothing to mutate), 1 survivor or untested guard,
-2 undecidable, also when SIGTERM stops the gate or the report cannot be written; on
-SIGTERM it kills the running tests and removes its scratch copy first.
+Breaks comparisons, guards and raises on added lines and runs the tests that cover them.
 """
 
 from __future__ import annotations
@@ -138,27 +53,26 @@ _REQUIRED_KEYS = ("src_paths", "test_paths", "test_command", "mutant_timeout_s")
 _OPTIONAL_KEYS = ("test_globs", "exclude_tests", "import_roots", "runner_image")
 # Where ``runner_image`` containers see the scratch copy.
 CONTAINER_ROOT = "/work"
-# Environment variables passed into ``runner_image`` containers.
+# Prefix of variables passed into ``runner_image`` containers.
 PASSED_ENV_PREFIX = "AGENTFUSE_"
 _RCFILE = ".mutation-coveragerc"
 _NO_TESTS_COLLECTED = 5  # pytest's exit code when a file holds no tests
 _TAIL_LINES = 15
-# Options in ``pytest --help`` that show pytest-cov and pytest-xdist are loaded.
+# Signs of pytest-cov and pytest-xdist in ``pytest --help``.
 _PYTEST_COV_LOADED = re.compile(r"^\s*--no-cov\b", re.MULTILINE)
 _XDIST_LOADED = re.compile(r"--numprocesses\b")
-# Lines as Python's tokenizer splits them: a form feed or other Unicode break is not a line end.
+# Lines as Python splits them: only CR, LF and CRLF end a line.
 _LINE = re.compile(r"[^\r\n]*(?:\r\n|\r|\n)|[^\r\n]+\Z")
 _LINE_BREAK = re.compile(r"\r\n|\r|\n")
 _OPERATOR_WORD = re.compile(r"[<>=!]+|[A-Za-z]+")
-# What follows the expression of a self-documenting f-string field: ``{a > b=}``, ``{a > b = }``,
-# ``{(a > b)=}`` (the closing brackets of a parenthesised expression are part of its text).
+# The ``=`` after a self-documenting f-string field (``{a > b=}``).
 _SELF_DOCUMENTING = re.compile(r"[ \t\f\r\n)]*=")
-# A t-string field (Python 3.14 and later), whose ``str`` holds the text of its expression.
+# A t-string field (Python 3.14+); its ``str`` holds the expression's text.
 _TEMPLATE_FIELD: type[ast.AST] | None = getattr(ast, "Interpolation", None)
-# Raised exceptions that are not refusals: a stub, and the end of an iteration.
+# Raises that are not refusals: stubs and iteration ends.
 _NOT_REFUSALS = frozenset({"NotImplementedError", "StopIteration", "StopAsyncIteration"})
 _BOM = "\ufeff"
-# Environment variables that change git diff's output whatever its options say.
+# Variables that change git diff's output despite its options.
 _GIT_DIFF_ENV = frozenset({"GIT_DIFF_OPTS", "GIT_EXTERNAL_DIFF"})
 
 _OPERATOR_TEXT: Mapping[type[ast.cmpop], str] = {
@@ -257,13 +171,13 @@ def load_settings(repo: Path) -> Settings:
     """Read and validate the gate's settings.
 
     Args:
-        repo: Directory holding pyproject.toml (the scratch copy of the commit under test).
+        repo: Directory holding pyproject.toml.
 
     Returns:
-        Settings, with ``test_command`` normalised to start with ``python``.
+        Settings, with ``test_command`` starting with ``python``.
 
     Raises:
-        Undecidable: The section is missing or malformed; the message names the key.
+        Undecidable: The section is missing or malformed.
     """
     try:
         data = tomllib.loads((repo / "pyproject.toml").read_text(encoding="utf-8"))
@@ -341,7 +255,7 @@ def _repo_dirs(repo: Path, key: str, paths: Sequence[str]) -> tuple[str, ...]:
 
 
 def _is_dir_exactly(repo: Path, relative: PurePosixPath) -> bool:
-    """Whether ``relative`` is a directory inside ``repo``, matching the case of every name."""
+    """Whether ``relative`` is a directory in ``repo``, case-sensitively."""
     current = repo
     for part in relative.parts:
         try:
@@ -410,8 +324,7 @@ def test_files(workspace: Path, settings: Settings) -> list[str]:
 def default_import_roots(workspace: Path, src_paths: Sequence[str]) -> tuple[str, ...]:
     """The directory that holds the top-level package of each source path.
 
-    ``src/agentfuse`` (a package) gives ``src``; ``src`` (a directory of modules) gives
-    ``src``; ``bank`` (a package at the top level) gives ``.``.
+    ``src/agentfuse`` gives ``src``; a top-level package gives ``.``.
 
     Args:
         workspace: Repository copy.
@@ -469,7 +382,7 @@ def resolve_commit(repo: Path, head: str) -> str:
         The full commit id.
 
     Raises:
-        Undecidable: ``repo`` is not the top level of a repository, or ``head`` is not a commit.
+        Undecidable: ``repo`` is not a repository top level, or ``head`` is not a commit.
     """
     _check_revision("--head", head)
     top = _git(repo, "rev-parse", "--show-toplevel").strip()
@@ -484,10 +397,7 @@ def resolve_commit(repo: Path, head: str) -> str:
 def materialize(repo: Path, commit: str, workspace: Path) -> None:
     """Write the files tracked in ``commit`` to ``workspace``.
 
-    A throwaway index is used, so the repository's own index, working tree and worktree
-    list are not touched. Hooks and the file system monitor are switched off for these
-    commands, so no repository hook runs. Submodules and files git ignores are not
-    written.
+    Uses a throwaway index with hooks off, so the repository is untouched.
 
     Args:
         repo: Repository root.
@@ -543,9 +453,7 @@ def _diff_target(line: str) -> str | None:
 def parse_diff(diff: str) -> dict[str, set[int]]:
     """Added line numbers per Python file from ``git diff`` output.
 
-    Only lines that start with ``+`` count; context lines, which a merged hunk or a
-    nonzero context setting adds, do not. Hunk bodies are read by their line counts, so
-    an added line that starts with ``++`` is never mistaken for a file header.
+    Only ``+`` lines count; hunk bodies are read by their line counts.
 
     Args:
         diff: Diff text, with ``a/`` and ``b/`` prefixes.
@@ -559,7 +467,7 @@ def parse_diff(diff: str) -> dict[str, set[int]]:
     changed: dict[str, set[int]] = {}
     current: str | None = None
     old_left = new_left = 0  # lines of the current hunk body still to read
-    new_line = 0  # line number, in the new file, of the next added or context line
+    new_line = 0  # new-file line number of the next line
     for line in diff.split("\n"):
         if old_left or new_left:
             old_left, new_left, added = _hunk_line(line, old_left, new_left)
@@ -583,10 +491,10 @@ def parse_diff(diff: str) -> dict[str, set[int]]:
 
 
 def _hunk_line(line: str, old_left: int, new_left: int) -> tuple[int, int, bool]:
-    """Count one line of a hunk body against the lines its header announced.
+    """Count one hunk body line against its header.
 
     Returns:
-        The old and new line counts still to read, and whether the line was added.
+        Old and new lines still to read, and whether the line was added.
     """
     if line.startswith("\\"):  # "\ No newline at end of file"
         return old_left, new_left, False
@@ -610,15 +518,11 @@ def changed_lines(repo: Path, base: str, head: str, src_paths: Sequence[str]) ->
         ``{path: {line, ...}}``.
 
     Raises:
-        Undecidable: git failed (unknown revision, no merge base, not a repository) or
-            its output cannot be read.
+        Undecidable: git failed or its output cannot be read.
     """
     _check_revision("--base", base)
     _check_revision("--head", head)
-    # Pinned against user configuration and the environment: path prefixes and quoting,
-    # relative paths, context and hunk merging, blank context lines, the diff algorithm,
-    # rename detection, external and textconv drivers, colour and binary detection.
-    # parse_diff also reads only lines that start with "+", so context lines never count.
+    # Pin every option that user config or the environment could change.
     args = ["diff", "--unified=0", "--inter-hunk-context=0", "--no-color", "--no-ext-diff"]
     args += [
         "--no-textconv",
@@ -652,11 +556,9 @@ def _is_guard(node: ast.If) -> bool:
 
 
 def _is_main_check(node: ast.expr) -> bool:
-    """Whether ``node`` is the script entry check ``__name__ == "__main__"``, either way round.
+    """Whether ``node`` is ``__name__ == "__main__"``, either way round.
 
-    Its mutants say nothing about the code: imported by the tests, a flipped check runs
-    the entry point with the test runner's arguments, and deleting it changes nothing
-    the tests can see.
+    Its mutants say nothing about the code.
     """
     if not (isinstance(node, ast.Compare) and len(node.ops) == 1 and isinstance(node.ops[0], ast.Eq)):
         return False
@@ -667,12 +569,7 @@ def _is_main_check(node: ast.expr) -> bool:
 
 
 def _raises_no_refusal(node: ast.Raise) -> bool:
-    """Whether ``node`` raises an exception that marks a stub or ends an iteration, not a refusal.
-
-    ``NotImplementedError`` marks a stub. ``StopIteration`` and ``StopAsyncIteration`` end
-    an iteration; replaced by ``pass``, ``__next__`` returns ``None`` instead, and a loop
-    over it never ends, so the mutant could only time out.
-    """
+    """Whether ``node`` raises a stub or iteration-end exception, not a refusal."""
     raised = node.exc.func if isinstance(node.exc, ast.Call) else node.exc
     return isinstance(raised, ast.Name) and raised.id in _NOT_REFUSALS
 
@@ -690,7 +587,7 @@ def _int_constant(node: ast.expr) -> bool:
     return isinstance(node, ast.Constant) and type(node.value) is int
 
 
-# A change to one comparison: a new operator class, or a step added to an int constant.
+# A new operator class, or a step added to an int constant.
 _Change = type[ast.cmpop] | int
 # A text edit: replace ``text[start:end]`` with the string.
 _Edit = tuple[int, int, str]
@@ -705,14 +602,7 @@ class _Text:
         self._starts = list(itertools.accumulate(map(len, self.lines), initial=0))
 
     def offset(self, line: int | None, column: int | None) -> int:
-        """The index in :attr:`text` of an AST position.
-
-        Args:
-            line: 1-based line number.
-            column: UTF-8 byte offset within the line.
-
-        Returns:
-            The character index.
+        """The index in :attr:`text` of a (1-based line, UTF-8 byte column) position.
 
         Raises:
             Undecidable: The position is missing or outside the text.
@@ -725,39 +615,17 @@ class _Text:
         return self._starts[line - 1] + len(encoded[:column].decode("utf-8", "surrogateescape"))
 
     def start(self, node: ast.expr | ast.stmt) -> int:
-        """Where ``node`` starts in :attr:`text`.
-
-        Args:
-            node: A node of the tree parsed from :attr:`text`.
-
-        Returns:
-            The character index.
-        """
+        """Where ``node`` starts in :attr:`text`."""
         return self.offset(node.lineno, node.col_offset)
 
     def end(self, node: ast.expr | ast.stmt) -> int:
-        """Where ``node`` ends in :attr:`text` (exclusive).
-
-        Args:
-            node: A node of the tree parsed from :attr:`text`.
-
-        Returns:
-            The character index.
-        """
+        """Where ``node`` ends in :attr:`text` (exclusive)."""
         return self.offset(node.end_lineno, node.end_col_offset)
 
     def python_lines(self, git_lines: Collection[int]) -> set[int]:
         r"""Python's numbers for the lines that git numbers ``git_lines``.
 
-        git ends a line at ``\n`` only. Python, and so the AST and coverage, also ends one
-        at a ``\r`` that no ``\n`` follows, so after such a ``\r`` the two numberings
-        differ, and a git line that holds one covers more than one Python line.
-
-        Args:
-            git_lines: 1-based line numbers as ``git diff`` gives them.
-
-        Returns:
-            Every Python line that holds part of one of those lines.
+        git ends a line at ``\n`` only; Python also at a lone ``\r``.
         """
         found: set[int] = set()
         start = 0
@@ -785,9 +653,7 @@ def _compare_edits(node: ast.Compare) -> Iterator[tuple[int, _Change]]:
 def _operator_edits(text: _Text, node: ast.Compare, position: int, new: type[ast.cmpop]) -> list[_Edit]:
     """Text edits that turn the operator at ``position`` into ``new``.
 
-    Between two operands there can only be the operator, brackets, white space, line
-    continuations and comments, so the words left after skipping those must spell the
-    operator. Line breaks between the words of ``not in`` or ``is not`` are kept.
+    Skips brackets, spaces and comments between the operands.
     """
     operands = [node.left, *node.comparators]
     index, end = text.end(operands[position]), text.start(operands[position + 1])
@@ -822,7 +688,7 @@ def _apply_compare(
     if type(value) is not int:
         raise Undecidable(f"`{ast.unparse(node)}` on line {node.lineno} has no int constant to change")
     value += change
-    # A negative literal is a unary minus applied to a constant, both in the tree and in text.
+    # A negative literal is a unary minus on a constant.
     new: ast.expr = ast.Constant(value) if value >= 0 else ast.UnaryOp(ast.USub(), ast.Constant(-value))
     if position == 0:
         target.left = new
@@ -834,8 +700,7 @@ def _apply_compare(
 def _pass_edits(text: _Text, node: ast.stmt) -> list[_Edit]:
     """Text edits that replace a statement with ``pass`` and keep every line break.
 
-    The guard of an ``elif`` becomes ``else: pass``, which is what the tree holds once
-    the branch is removed.
+    An ``elif`` guard becomes ``else: pass``.
     """
     start, end = text.start(node), text.end(node)
     statement = "else: pass" if text.text.startswith("elif", start) else "pass"
@@ -852,11 +717,10 @@ def _replace_statement(tree: ast.AST, target: ast.AST) -> None:
 
 
 def _mutant_text(text: _Text, edits: Sequence[_Edit], mutated: ast.Module, *, label: str) -> str:
-    """Apply ``edits`` to the file's text and check the result is exactly the mutated tree.
+    """Apply ``edits`` and check the result parses to exactly ``mutated``.
 
     Raises:
-        Undecidable: The edited text does not parse to ``mutated`` or has a different
-            number of lines.
+        Undecidable: The text does not match ``mutated`` or changes the line count.
     """
     edited = text.text
     for start, end, replacement in sorted(edits, reverse=True):
@@ -881,20 +745,12 @@ class _Source:
     text: _Text
     tree: ast.Module
     bom: str
-    # Python line numbers: the lines the change adds, and those plus the condition of each
-    # ``if`` whose exit it adds.
+    # Added lines, and added lines plus the conditions of new exits.
     added: frozenset[int]
     touched: frozenset[int]
 
     def skipped(self, lines: frozenset[int]) -> bool:
-        """Whether any of ``lines`` carries the skip pragma.
-
-        Args:
-            lines: Line numbers of a node of :attr:`tree`.
-
-        Returns:
-            Whether the mutants on those lines are skipped.
-        """
+        """Whether any of ``lines`` carries the skip pragma."""
         return any(_SKIP.search(self.text.lines[n - 1]) for n in lines)
 
     def mutant(
@@ -907,32 +763,14 @@ class _Source:
     ) -> Mutant:
         """Write one mutant, checking that its text parses to exactly ``mutated``.
 
-        Args:
-            node: The mutated node, in the original tree.
-            lines: Lines whose covering tests judge the mutant.
-            description: What was changed.
-            edits: Text edits that make the change.
-            mutated: The expected tree.
-
-        Returns:
-            The mutant.
+        ``lines`` are the lines whose covering tests judge it.
         """
         label = f"{self.path}:{node.lineno} {description}"
         edited = _mutant_text(self.text, edits, mutated, label=label)
         return Mutant(self.path, node.lineno, lines, description, self.bom + edited)
 
     def without(self, index: int, node: ast.stmt, lines: frozenset[int], description: str) -> Mutant:
-        """The mutant that replaces the statement ``node`` with ``pass``.
-
-        Args:
-            index: Position of ``node`` in :func:`_nodes` order.
-            node: The statement, in the original tree.
-            lines: Lines whose covering tests judge the mutant.
-            description: What was changed.
-
-        Returns:
-            The mutant.
-        """
+        """The mutant that replaces the statement ``node`` with ``pass``."""
         mutated = copy.deepcopy(self.tree)
         _replace_statement(mutated, _nodes(mutated)[index])
         return self.mutant(node, lines, description, _pass_edits(self.text, node), mutated)
@@ -976,7 +814,7 @@ _RETURN = "return"
 
 
 class _NewExits:
-    """Finds the conditions that decide an exit the change adds; see :func:`_conditions_of_new_exits`."""
+    """Finds the conditions that decide an exit the change adds."""
 
     def __init__(self, added: frozenset[int]) -> None:
         self.added = added
@@ -984,25 +822,11 @@ class _NewExits:
         self._ends: dict[int, str | None] = {}
 
     def block(self, block: Sequence[ast.stmt]) -> str | None:
-        """How ``block`` ends: ``"raise"`` or ``"return"`` if its last statement leads to an added exit.
-
-        Args:
-            block: A list of statements.
-
-        Returns:
-            The kind of exit, or ``None``.
-        """
+        """How ``block`` ends: ``"raise"`` or ``"return"`` at an added exit, else ``None``."""
         return self.statement(block[-1]) if block else None
 
     def statement(self, node: ast.stmt) -> str | None:
-        """How ``node`` ends, as :meth:`block` says; each statement is looked at once.
-
-        Args:
-            node: A statement.
-
-        Returns:
-            The kind of exit, or ``None``.
-        """
+        """How ``node`` ends, as :meth:`block` says; memoised."""
         if id(node) not in self._ends:
             self._ends[id(node)] = self._end(node)
         return self._ends[id(node)]
@@ -1029,7 +853,7 @@ class _NewExits:
         if _RAISE in (body, orelse):
             self.lines |= _span(node.test)
             return _RAISE
-        # A return decides as a guard only: in an if with an else it is one result of two.
+        # A return only counts in a guard (an if with no else).
         if body == _RETURN and not node.orelse:
             self.lines |= _span(node.test)
             return _RETURN
@@ -1048,15 +872,7 @@ class _NewExits:
 def _conditions_of_new_exits(nodes: Sequence[ast.AST], added: frozenset[int]) -> set[int]:
     """Lines of each ``if`` condition and ``case`` guard that decides an exit the change adds.
 
-    The exit is an added ``raise``, or an added ``return`` that ends a guard (an ``if``
-    with no ``else``). Turning a logged warning into a ``raise`` changes what the
-    condition decides even when its own line is untouched, so the condition is mutated
-    too. A statement that ends a block also ends the blocks around it that it is the last
-    statement of: an ``if`` branch, a ``with`` body, a ``try`` handler, ``else`` or
-    ``finally`` (or the body of a ``try`` with no handlers), and a ``match`` case. Every
-    ``if`` condition and ``case`` guard on that path decides whether the exit is reached,
-    so ``if amount > balance:`` counts as changed when the added ``raise`` sits under an
-    inner ``if`` or a ``with`` block. Loops and nested functions end the path.
+    The exit is an added ``raise``, or an added ``return`` that ends a guard.
     """
     finder = _NewExits(added)
     for node in nodes:
@@ -1068,11 +884,7 @@ def _conditions_of_new_exits(nodes: Sequence[ast.AST], added: frozenset[int]) ->
 def _self_documented(text: _Text, nodes: Sequence[ast.AST], touched: frozenset[int]) -> set[int]:
     """Ids of the nodes inside a self-documenting f-string field or a t-string field.
 
-    Python copies the source text of a self-documenting f-string field (``f"{a > b=}"``)
-    into a string constant, and of every t-string field (``t"{a > b}"``, Python 3.14) into
-    the field's ``str``. A mutant of the expression would have to change that text too,
-    which a text edit of the expression cannot do. These expressions are logging and
-    templates, not guards: they are not mutated.
+    Python copies their source text into a string, so a text edit cannot mutate them.
     """
     hidden: set[int] = set()
     for node in nodes:
@@ -1089,10 +901,6 @@ def _self_documented(text: _Text, nodes: Sequence[ast.AST], touched: frozenset[i
 
 def mutants_for(path: str, source: str, changed: set[int]) -> list[Mutant]:
     """Every mutant of ``source`` that touches a changed line.
-
-    A mutant's source is the original text with only the mutated operator, constant or
-    statement rewritten, so comments, formatting and line numbers are unchanged; each is
-    checked to parse to exactly the intended tree.
 
     Args:
         path: Repository-relative path (for reporting).
@@ -1154,9 +962,7 @@ def build_command(
 ) -> list[str]:
     """The argv for one run, on the host or inside ``runner_image``.
 
-    On the host, ``import_roots`` reach the run through ``PYTHONPATH`` in its environment
-    (see :meth:`Runner.environment`). In a container they are set with ``-e``, as paths
-    under :data:`CONTAINER_ROOT`, and ``args`` must hold no host paths.
+    In a container, ``args`` must hold no host paths.
 
     Args:
         settings: Gate settings.
@@ -1181,8 +987,7 @@ def build_command(
     if import_roots:
         roots = ":".join(str(PurePosixPath(CONTAINER_ROOT, root)) for root in import_roots)
         docker += ["-e", f"PYTHONPATH={roots}"]
-    # Names only: docker copies each value from this process's environment, so the
-    # tests in the container reach the same databases as the gate's caller.
+    # Pass names only; docker copies the values from this environment.
     for variable in sorted(n for n in os.environ if n.startswith(PASSED_ENV_PREFIX)):
         docker += ["-e", variable]
     return [*docker, settings.runner_image, "python", *args]
@@ -1216,13 +1021,7 @@ def _run(
 ) -> tuple[int | None, str]:
     """Run once; return the exit code (``None`` on timeout) and the whole output.
 
-    The command starts a new session and leads its process group. When it exits, times
-    out or is cut short (SIGTERM or Ctrl-C to the gate), every process left in that group
-    is killed, so a server a test started cannot outlive the run and disturb the next
-    one. ``on_stop`` is called first when the run times out or is cut short. A process
-    that leaves the group (``setsid``, ``start_new_session=True``, a daemon that
-    detaches) is not stopped. Output goes to a file, not a pipe, so a leftover process
-    that holds the output open cannot stall the gate.
+    Kills the run's process group at the end; ``on_stop`` runs first if it is cut short.
     """
     with tempfile.TemporaryFile() as output:
         try:
@@ -1277,8 +1076,7 @@ class Runner:
     def environment(self) -> dict[str, str]:
         """The run's environment: the gate's own, without bytecode caching, copy first on the path.
 
-        Bytecode caching is off: a mutant the same size as the original, written within
-        the same second, would otherwise be served from the original's cached bytecode.
+        No bytecode cache, so a same-size mutant is never served stale bytecode.
 
         Returns:
             Environment variables.
@@ -1320,7 +1118,7 @@ class Runner:
         """Map a file name that coverage recorded back to a repository-relative path.
 
         Args:
-            measured: Absolute path as the run saw it (under :data:`CONTAINER_ROOT` in a container).
+            measured: Absolute path as the run saw it.
 
         Returns:
             The path relative to the copy, or ``None`` for a file outside it.
@@ -1336,12 +1134,7 @@ class Runner:
 def prepare_runner(settings: Settings, workspace: Path) -> Runner:
     """A runner for ``workspace``, with plugins that hide tests from coverage switched off.
 
-    pytest-cov started from ``addopts`` replaces the gate's own coverage measurement, and
-    pytest-xdist runs the tests in worker processes the measurement does not see; either
-    would leave every line looking unexecuted. ``pytest --help``, run once with the test
-    command's own options and configuration, says which plugins pytest loads: ``--no-cov``
-    is passed when pytest-cov is loaded and ``-n 0`` when pytest-xdist is, and neither
-    otherwise, since pytest refuses an option no loaded plugin defines.
+    Adds ``--no-cov`` or ``-n 0`` when ``pytest --help`` shows pytest-cov or pytest-xdist.
 
     Args:
         settings: Gate settings.
@@ -1358,7 +1151,7 @@ def prepare_runner(settings: Settings, workspace: Path) -> Runner:
     args = _test_args(settings)
     if args[:2] != ["-m", "pytest"]:
         return runner
-    # The test paths make pytest load their conftest files, as the real runs do.
+    # Pass the test paths so pytest loads their conftest files.
     code, output = runner.run([*args, "--help", *settings.test_paths])
     if code != 0:
         why = "timed out" if code is None else f"exit {code}"
@@ -1387,10 +1180,7 @@ def coverage_map(runner: Runner, wanted: Mapping[str, set[int]]) -> dict[tuple[s
         ``{(path, line): {test_file, ...}}``.
 
     Raises:
-        Undecidable: A test file fails, errors or times out before any mutation, or no
-            test file executed any line under ``src_paths`` (the tests import an
-            installed copy of the package rather than the scratch copy, or the code runs
-            in processes the measurement does not see).
+        Undecidable: A baseline run does not pass, or nothing under ``src_paths`` ran.
     """
     import coverage  # noqa: PLC0415 - only needed when there is something to map
 
@@ -1441,14 +1231,12 @@ def coverage_map(runner: Runner, wanted: Mapping[str, set[int]]) -> dict[tuple[s
 def judge(mutant: Mutant, covering: set[str], runner: Runner) -> tuple[Status, str]:
     """Run one mutant against its covering tests.
 
-    A run that fails is repeated once on the same mutant, so a single intermittent
-    failure cannot pass for a kill; both runs must fail. Even then it is only a
-    candidate kill: :func:`confirm_kills` decides whether it counts.
+    A failing run is repeated; both must fail for a candidate kill.
 
     Args:
         mutant: The mutant.
         covering: Test files that execute its line.
-        runner: Runner for the copy (the file is restored afterwards).
+        runner: Runner for the copy; the file is restored afterwards.
 
     Returns:
         Status and a short note.
@@ -1485,12 +1273,10 @@ def confirm_kills(
 ) -> list[tuple[Mutant, Status, str]]:
     """Re-run, on the unmutated source, each set of test files that killed a mutant.
 
-    A kill counts only if the same tests pass again afterwards. If they fail, the
-    failure was not the mutant's doing (state left behind, a flaky test), and every kill
-    that relied on them becomes undecidable.
+    If they fail again, the kills that relied on them become undecidable.
 
     Args:
-        outcomes: ``(mutant, covering test files, status, note)`` per mutant, after it ran.
+        outcomes: ``(mutant, covering test files, status, note)`` per mutant.
         runner: Runner for the copy, now holding the unmutated source.
 
     Returns:
@@ -1519,8 +1305,7 @@ def _require_coverage() -> None:
     try:
         import coverage  # noqa: F401, PLC0415 - fail before any work, with a clear message
     except ImportError as exc:
-        # Not "pip install 'agentfuse[gate]'": agentfuse is not on PyPI, and a project
-        # there under that name would not be this one.
+        # Not 'agentfuse[gate]': a PyPI project of that name is not this one.
         raise Undecidable(
             f"coverage is not importable by {sys.executable}: install it in the project's test "
             "environment (pip install 'coverage[toml]>=7.5')"
@@ -1546,12 +1331,10 @@ class _Stopped(BaseException):
 def _uninterrupted(action: Callable[[], None]) -> BaseException | None:
     """Run ``action`` to the end even if SIGTERM or Ctrl-C lands while it runs.
 
-    An interrupted ``action`` is run again until it completes, so it must be safe to
-    repeat.
+    An interrupted ``action`` is run again, so it must be safe to repeat.
 
     Returns:
-        The first interruption (:class:`_Stopped` or ``KeyboardInterrupt``), for the caller
-        to raise once it has finished, or ``None``.
+        The first interruption, for the caller to raise, or ``None``.
     """
     interrupted: BaseException | None = None
     while True:
@@ -1567,8 +1350,7 @@ def _uninterrupted(action: Callable[[], None]) -> BaseException | None:
 def _scratch_directory() -> Iterator[Path]:
     """A temporary directory that is removed on every way out.
 
-    SIGTERM or Ctrl-C during the removal does not stop it. If the directory cannot be
-    removed (a file the tests left without permissions, say), its path is printed.
+    Its path is printed if it cannot be removed.
     """
     scratch = tempfile.TemporaryDirectory(prefix="mutation-", ignore_cleanup_errors=True)
     try:
@@ -1586,7 +1368,7 @@ def gate(repo: Path, base: str, head: str) -> Report:
     """Run the whole gate on the commit ``head``.
 
     Args:
-        repo: Repository root (its working tree is neither read nor modified).
+        repo: Repository root; its working tree is not touched.
         base: Base revision.
         head: Head revision; it need not be checked out.
 
@@ -1625,11 +1407,7 @@ def gate(repo: Path, base: str, head: str) -> Report:
 def _stop_on_sigterm() -> Iterator[None]:
     """Turn the first SIGTERM into :class:`_Stopped` while the block runs.
 
-    The default action ends the process at once: the running tests, which lead their own
-    session, and the scratch copy would be left behind. Raised instead, the exception
-    unwinds through the clean-up that kills the run's process group and removes the
-    copy. Later SIGTERMs are ignored so that the clean-up can finish. Outside the main
-    thread, where no handler can be set, nothing changes.
+    Clean-up then still kills the tests and removes the scratch copy.
     """
     if threading.current_thread() is not threading.main_thread():
         yield
@@ -1676,7 +1454,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         argv: Arguments.
 
     Returns:
-        0, 1 or 2 (see the module docstring).
+        0 all killed, 1 survivor or untested guard, 2 undecidable.
     """
     parser = argparse.ArgumentParser(prog="agentfuse-mutation-gate", description=__doc__.split("\n\n")[0])
     parser.add_argument(
@@ -1719,7 +1497,7 @@ def _run_and_report(repo: Path, base: str, head: str) -> int:
             print(f"{status.value:<11} {mutant.path}:{mutant.line} {mutant.description} ({note})")
         sys.stdout.flush()
     except OSError as exc:
-        # A reader that went away (``| head``) must not turn the result into exit 1, red.
+        # A closed pipe (``| head``) must not turn the result red.
         _discard_stdout()
         print(
             f"mutation gate: UNDECIDABLE: cannot write the report to standard output: {exc}", file=sys.stderr

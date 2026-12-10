@@ -65,7 +65,7 @@ def _run(
     stdin: str | bytes = "",
 ) -> tuple[int, str]:
     raw = stdin.encode("utf-8") if isinstance(stdin, str) else stdin
-    # As standard input reads on POSIX: no newline translation, and undecodable bytes kept.
+    # Like POSIX stdin: no newline translation, undecodable bytes kept.
     monkeypatch.setattr(
         "sys.stdin",
         io.TextIOWrapper(io.BytesIO(raw), encoding="utf-8", errors="surrogateescape", newline="\n"),

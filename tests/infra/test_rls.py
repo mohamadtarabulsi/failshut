@@ -1,9 +1,4 @@
-"""Row-level security, proven from a login that is not a superuser and cannot bypass RLS.
-
-The probe role is created for the run with a random password, logs in on its own
-connection, and is dropped afterwards. Its rows are committed (another connection has
-to see them) under random tenant ids and deleted afterwards.
-"""
+"""Row-level security, checked from a login that cannot bypass RLS."""
 
 from __future__ import annotations
 

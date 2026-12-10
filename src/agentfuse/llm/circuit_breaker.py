@@ -1,23 +1,6 @@
 """A circuit breaker per model: sliding-window failure count, single half-open probe.
 
-Semantics:
-
-* CLOSED: calls pass. Each failure is timestamped; failures older than ``window_s``
-  expire. When ``failure_threshold`` failures sit inside the window, the breaker OPENS.
-  A success does not reset the count, so a flapping upstream (fail, ok, fail, ok, ...)
-  still trips it. A consecutive-failure counter never would.
-* OPEN: calls are refused at once, with no network I/O.
-* After ``cooldown_s`` the next caller becomes the single HALF_OPEN probe. While the
-  probe is in flight every other caller is refused fast. Probe success closes the
-  breaker; probe failure re-opens it with a fresh cooldown.
-* Exceptions listed in ``ignored_exceptions`` count as neither success nor failure (a
-  malformed request says nothing about upstream health). An ignored or cancelled probe
-  releases the probe slot and leaves the breaker HALF_OPEN for the next caller.
-
-State changes go to a non-blocking :class:`TransitionSink`. The breaker never awaits it.
-
-The permit methods are synchronous: asyncio switches tasks only at ``await``, so the
-check-and-claim of the probe slot is atomic without a lock.
+A success does not reset the window, so a flapping upstream still trips it.
 """
 
 from __future__ import annotations
@@ -164,6 +147,7 @@ class CircuitBreaker:
             if now - bucket.opened_at < self._config.cooldown_s:
                 raise BreakerOpenError(self._key)
             self._transition(BreakerState.HALF_OPEN, "cooldown_elapsed")
+        # No await here, so claiming the probe slot is atomic.
         if bucket.probe_in_flight:
             raise BreakerOpenError(self._key)
         bucket.probe_in_flight = True

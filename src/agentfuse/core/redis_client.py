@@ -10,9 +10,7 @@ def make_redis(
 ) -> aioredis.Redis:
     """Build an asyncio Redis client whose every command has a timeout.
 
-    The pool is bounded and blocking: under a burst, callers wait (at most
-    ``connect_timeout_s``) for a free connection instead of opening unbounded sockets
-    or failing at once.
+    The pool is bounded: when full, callers wait for a free connection.
 
     Args:
         url: ``redis://host:port/db``.

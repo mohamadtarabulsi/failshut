@@ -1,28 +1,6 @@
 """Global spend cap: sum the durable ledger, set a kill flag, refuse every call while it is set.
 
-The flag lives in two places:
-
-* Redis, read on every call (fast path). Engaging writes Redis FIRST so the refusal
-  takes effect everywhere at once.
-* Postgres (``spend_cap_flags`` plus an append-only ``spend_cap_events`` log), the durable
-  record. If Redis loses the key (flush, restart, failover), the next read falls back to
-  the durable row, so losing Redis cannot silently clear the flag. The gateway also reads
-  the durable row in the transaction that writes each call's ledger row, so a Redis key
-  that reads clear while the durable row reads engaged (an engage whose Redis write
-  failed, or one written under another key prefix) still refuses every call.
-
-Only an operator clears it (``agentfuse-spend-cap clear``). :meth:`evaluate` can engage
-the flag but never clears it, even when spend falls back under the cap (for example after
-a month rollover). Clearing writes the durable row first and Redis last, so the system
-resumes only after the operator's action is on record. A refused clear is recorded too.
-
-If the durable write fails when the flag is engaged (Postgres down), this process keeps
-refusing on its own and retries the write on every check until it lands, so a Redis
-restart in the meantime cannot quietly resume it. Spend itself cannot go unrecorded: the
-gateway writes each attempt's ledger row before calling a provider, and the monthly cap is
-checked in that same transaction, so the flag is the operator's stop, not the cap's only guard.
-
-Unreadable state refuses: a Redis error, a durable-read error, or an unknown flag value.
+Flag lives in Redis (fast) and Postgres (durable); only an operator clears it.
 """
 
 from __future__ import annotations
@@ -98,7 +76,7 @@ class SpendCapGuard:
         self._scope = scope
         self._key = f"{key_prefix}:spendcap:{scope}"
         self._clock = clock or SystemClock()
-        # (reason, actor) of an engage whose durable write has not landed yet.
+        # (reason, actor) of an engage not yet written to Postgres.
         self._durable_pending: tuple[str, str] | None = None
 
     @property
@@ -172,22 +150,20 @@ class SpendCapGuard:
     async def engage(self, *, reason: str, actor: str) -> tuple[str, ...]:
         """Set the flag: Redis first, then the durable row and event.
 
-        A failed write is logged and reported, not raised (the gateway engages mid-call):
-        the other write is still attempted.
+        Failed writes are logged and returned, not raised.
 
         Args:
             reason: Why the flag was set.
             actor: Who or what set it.
 
         Returns:
-            The writes that failed, such as ``"redis (ReadOnlyError)"`` or
-            ``"postgres (TimeoutError)"``; empty when both landed.
+            The writes that failed, e.g. ``"redis (ReadOnlyError)"``; empty if both landed.
         """
         failures: list[str] = []
         try:
             await self._redis.set(self._key, ENGAGED)
         except RedisError as exc:
-            # Readers that cannot reach Redis refuse anyway; the durable row still records it.
+            # Readers refuse without Redis anyway; Postgres still records it.
             logger.critical("spend_cap.redis_engage_failed", scope=self._scope, error=str(exc))
             failures.append(f"redis ({type(exc).__name__})")
         try:

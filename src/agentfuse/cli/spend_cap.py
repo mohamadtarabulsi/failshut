@@ -138,8 +138,7 @@ async def _status(ctx: _Context, _: argparse.Namespace) -> int:
 async def _engage(ctx: _Context, args: argparse.Namespace) -> int:
     failures = await ctx.guard.engage(reason=args.reason, actor=args.actor)
     if failures:
-        # Either half missing is a partial engage: Redis still reading CLEAR lets calls past
-        # their first check (the ledger write refuses them), a missing row loses the record.
+        # Either half missing is a partial engage.
         print(
             f"write failed, flag may be partially set: {', '.join(failures)} not written; "
             "run status, then engage again",
@@ -163,7 +162,7 @@ async def _refuse(ctx: _Context, args: argparse.Namespace, cause: str) -> int:
 async def _clear(ctx: _Context, args: argparse.Namespace) -> int:
     guard = ctx.guard
     print("Type the confirmation phrase to clear the spend cap:", file=sys.stderr)
-    # Bytes, so input that is not UTF-8 is a wrong phrase (refused and recorded), not a crash.
+    # Read bytes: non-UTF-8 input is a wrong phrase, not a crash.
     phrase = sys.stdin.buffer.readline().rstrip(b"\r\n")
     phrase_ok = hmac.compare_digest(phrase, ctx.confirmation.encode("utf-8"))
     if not (phrase_ok and args.operator.strip() and args.reason.strip()):
@@ -290,10 +289,8 @@ def main(argv: list[str] | None = None) -> int:
         argv: Command-line arguments (defaults to ``sys.argv[1:]``).
 
     Returns:
-        0 on success (for ``status``: the flag is CLEAR); 1 when state is unreachable, a
-        write failed or the clear was refused; 2 when the settings are refused; 3 when
-        ``status`` finds the flag ENGAGED; 4 when ``status`` finds Redis CLEAR but the
-        durable record ENGAGED.
+        0 on success (``status``: CLEAR); 1 when unreachable, a write failed or clear was
+        refused; 2 when settings are refused; 3 when ENGAGED; 4 when INCONSISTENT.
     """
     args = parse_args(argv)
     configure_cli_logging()

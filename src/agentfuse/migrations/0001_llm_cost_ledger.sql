@@ -1,16 +1,7 @@
--- Durable LLM spend: one row per attempt, written BEFORE the provider is called.
---
--- A row starts as 'reserved' at the attempt's worst-case cost, inside the same locked
--- transaction that checks the monthly cap, so money can only move once its row exists.
--- After the call it becomes:
---   billed     the provider reported usage; cost_usd is the exact price of that usage
---   estimated  billing is unknown (timeout, cancellation, broken reply); cost stays at worst case
---   released   the provider certainly did not bill (refused before running); cost is zero
--- A row that never leaves 'reserved' (its process died mid-call) keeps counting at its
--- worst case. The ledger can over-count; it cannot miss an attempt that may have billed.
---
--- (request_id, provider, model) is the key. call_id ties the rows of one gateway call
--- together, so a request id reused by a later call is refused instead of billed twice.
+-- One row per attempt, written BEFORE the provider is called.
+-- reserved/estimated: cost_usd is the worst case; released: zero.
+-- billed: cost_usd is the price of the reported usage, or the provider's reported charge if higher.
+-- call_id ties one gateway call's rows, so a reused request id is refused.
 CREATE TABLE IF NOT EXISTS llm_cost_ledger (
     request_id         text NOT NULL,
     provider           text NOT NULL,
@@ -33,9 +24,7 @@ CREATE INDEX IF NOT EXISTS llm_cost_ledger_occurred_at_idx ON llm_cost_ledger (o
 CREATE INDEX IF NOT EXISTS llm_cost_ledger_tier_occurred_at_idx ON llm_cost_ledger (tier, occurred_at);
 CREATE INDEX IF NOT EXISTS llm_cost_ledger_provider_occurred_at_idx ON llm_cost_ledger (provider, occurred_at);
 
--- Running totals per UTC month, kept by a trigger so any write to the ledger (including a
--- manual correction) moves them. The monthly cap check locks the month's row, which
--- serialises reservations without summing the month on every call.
+-- Per-month totals kept by trigger; the cap check locks the month's row.
 CREATE TABLE IF NOT EXISTS llm_spend_months (
     month        date PRIMARY KEY,
     spent_usd    numeric NOT NULL DEFAULT 0 CHECK (spent_usd >= 0),     -- billed + estimated
@@ -76,7 +65,7 @@ CREATE TRIGGER llm_cost_ledger_totals
 AFTER INSERT OR UPDATE OR DELETE ON llm_cost_ledger
 FOR EACH ROW EXECUTE FUNCTION llm_cost_ledger_totals();
 
--- Budget alerts fire once per (tier, month, threshold): the primary key enforces it.
+-- The primary key makes each alert fire once.
 CREATE TABLE IF NOT EXISTS llm_budget_alerts (
     tier          text NOT NULL,
     month         date NOT NULL,
@@ -96,8 +85,7 @@ CREATE TABLE IF NOT EXISTS spend_cap_flags (
     changed_at timestamptz NOT NULL
 );
 
--- Every engage and clear of the flag, and every refused clear (a wrong confirmation
--- phrase, a blank operator or reason, or spend still at or above the cap).
+-- Every engage, clear and refused clear of the flag.
 CREATE TABLE IF NOT EXISTS spend_cap_events (
     id     bigserial PRIMARY KEY,
     scope  text NOT NULL,

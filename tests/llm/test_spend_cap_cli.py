@@ -1,9 +1,4 @@
-"""``agentfuse-spend-cap`` against the real database and Redis.
-
-The command runs in a worker thread (it calls ``asyncio.run`` itself) while each test's
-own event loop holds connections, locks and the gateway under test. Every test sets
-``AGENTFUSE_REDIS_KEY_PREFIX`` to its own namespace, so the command must honour it.
-"""
+"""``agentfuse-spend-cap`` against real Postgres and Redis, run in a worker thread."""
 
 from __future__ import annotations
 
@@ -37,7 +32,7 @@ from demo.serve_gateway import build_app
 from tests.conftest import CONNECT_TIMEOUT_S, DATABASE_URL, DEAD_REDIS_URL, REDIS_URL
 
 PHRASE = "resume: the drill budget was reviewed"
-ROOMY_CAP = "1000000"  # illustrative, not production: far above anything a test spends
+ROOMY_CAP = "1000000"  # far above anything a test spends
 DEAD_DATABASE_URL = "postgresql://nobody:nothing@localhost:1/none"
 ENGAGE_DRILL = ["engage", "--reason", "drill", "--actor", "ops-oncall"]
 
@@ -91,7 +86,7 @@ async def _forget(flag: Flag, *, events_after: int = 0) -> None:
 
 @pytest.fixture
 async def flag(env: None, key_prefix: str) -> AsyncIterator[Flag]:
-    """A spend flag of its own, deleted afterwards (the command commits its writes)."""
+    """A spend flag of its own, deleted afterwards (the command commits)."""
     scope = f"cli-{uuid.uuid4().hex[:8]}"
     created = Flag(scope, f"{key_prefix}:spendcap:{scope}")
     yield created
@@ -128,7 +123,7 @@ async def _redis_flag(flag: Flag) -> str | None:
 
 
 async def _read_only_set(*_: object, **__: object) -> None:
-    """Stand-in for ``Redis.set`` on a read-only replica: writes fail, reads still answer."""
+    """Stand-in for ``Redis.set`` on a read-only replica."""
     raise ReadOnlyError("You can't write against a read only replica.")
 
 
@@ -142,7 +137,7 @@ async def _month_total() -> Decimal:
 
 @asynccontextmanager
 async def _row_locked(scope: str) -> AsyncIterator[None]:
-    """Hold the scope's durable row lock: the command's upserts time out, plain reads still answer."""
+    """Lock the scope's row: upserts time out, plain reads still answer."""
     conn = await _connect()
     try:
         await conn.execute(
@@ -229,7 +224,7 @@ async def test_clear_needs_the_phrase_an_operator_and_a_reason_and_records_refus
     refused: list[tuple[list[str], str | bytes]] = [
         (clear, "yes\n"),
         (clear, PHRASE + " \n"),
-        (clear, b"caf\xe9\n"),  # not UTF-8: a wrong phrase like any other, refused and recorded
+        (clear, b"caf\xe9\n"),  # not UTF-8: refused and recorded like any wrong phrase
         ([*base, "clear", "--operator", " ", "--reason", "drill over"], PHRASE + "\n"),
         ([*base, "clear", "--operator", "ops-oncall", "--reason", ""], PHRASE + "\n"),
     ]
@@ -270,7 +265,7 @@ async def test_clear_is_refused_while_spend_is_at_the_cap_until_the_cap_is_raise
     flag: Flag, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     request_id = f"cli-{uuid.uuid4().hex}"
-    spend = Decimal("5.00")  # illustrative, not production
+    spend = Decimal("5.00")
     cap = await _month_total() + spend  # exactly at the cap once the row below lands
     conn = await _connect()
     try:
@@ -315,7 +310,7 @@ async def test_clear_is_refused_while_spend_is_at_the_cap_until_the_cap_is_raise
         assert await _redis_flag(flag) == "engaged"
         assert await _durable_engaged(flag.scope) is True
 
-        # Raising the cap (for the services and this command alike) is the way through.
+        # Raising the cap is the way through.
         monkeypatch.setenv("AGENTFUSE_GLOBAL_MONTHLY_CAP_USD", str(cap + Decimal("0.01")))
         code, out, _ = await _cli(monkeypatch, capsys, clear, stdin=PHRASE + "\n")
         assert code == 0
@@ -335,9 +330,9 @@ async def test_clear_is_refused_while_spend_is_at_the_cap_until_the_cap_is_raise
 async def test_status_shows_spend_in_flight_and_says_when_it_fills_the_cap(
     flag: Flag, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """A row left reserved (its worker stopped mid-call) crowds out every call while the flag is CLEAR."""
+    """A stale reserved row crowds out every call while the flag is CLEAR."""
     request_id = f"cli-{uuid.uuid4().hex}"
-    held = Decimal("2.50000000")  # illustrative, not production; eight places, as the ledger keeps them
+    held = Decimal("2.50000000")  # eight places, as the ledger keeps them
     conn = await _connect()
     try:
         ledger = CostLedger(SingleConnectionSource(conn), timeout_s=5)
@@ -459,7 +454,7 @@ async def test_engage_reports_a_durable_write_that_did_not_land(
 async def test_an_engage_whose_own_record_did_not_land_fails_even_over_an_older_engage(
     flag: Flag, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """The row already reads engaged (by the evaluator), but this operator's engage is not on record."""
+    """The row reads engaged by the evaluator; this engage is not on record."""
     base = ["--scope", flag.scope, "--custom-scope"]
     evaluator = [*base, "engage", "--reason", "month spend reached the cap", "--actor", "spend-cap-evaluator"]
     assert (await _cli(monkeypatch, capsys, evaluator))[0] == 0
@@ -480,7 +475,7 @@ async def test_engage_against_a_read_only_redis_fails_and_status_says_callers_ar
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """Redis refuses writes but answers reads (a replica after a failover, or out of memory)."""
+    """Redis refuses writes but answers reads (failed-over replica or OOM)."""
     base = ["--scope", flag.scope, "--custom-scope"]
     assert (await _cli(monkeypatch, capsys, [*base, "status"]))[0] == 0, "restores CLEAR into Redis"
     assert await _redis_flag(flag) == "clear"
@@ -578,12 +573,7 @@ async def test_a_cleared_flag_lets_the_gateway_service_serve_again(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """With no ``--scope`` the command drives the flag the gateway service obeys.
-
-    The gateway is the one the demo service runs (``create_gateway`` from settings). Both
-    read ``AGENTFUSE_REDIS_KEY_PREFIX`` (this test's own, not the default), so the command
-    reaching the gateway's flag proves they share the key.
-    """
+    """With no ``--scope`` the command drives the gateway service's flag."""
     monkeypatch.setenv("AGENTFUSE_DATABASE_URL", scratch_database)
     service_flag = Flag("global", f"{key_prefix}:spendcap:global")
     default_key = "agentfuse:spendcap:global"

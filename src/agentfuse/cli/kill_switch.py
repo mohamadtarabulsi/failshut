@@ -70,9 +70,7 @@ async def _engage(switch: KillSwitch, args: argparse.Namespace) -> int:
 
 async def _clear(switch: KillSwitch, args: argparse.Namespace) -> int:
     print("Type the confirmation phrase to clear the kill switch:", file=sys.stderr)
-    # Bytes, so a CRLF line ending is stripped and input that is not UTF-8 is a wrong phrase
-    # (refused and recorded), not a crash. surrogateescape keeps every byte, as the
-    # environment the configured phrase comes from does.
+    # Read bytes: strip CRLF; non-UTF-8 input is a wrong phrase, not a crash.
     phrase = sys.stdin.buffer.readline().rstrip(b"\r\n").decode("utf-8", "surrogateescape")
     await switch.clear(confirmation=phrase, actor=args.actor, reason=args.reason)
     print(f"kill switch cleared (scope {args.scope}, Redis key {switch.redis_key!r})")
@@ -144,9 +142,6 @@ def _scope(value: str) -> str:
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     """Parse the command line, refusing a scope the server does not read unless asked.
 
-    A typo such as ``--scope Global`` or ``--scope globl`` would otherwise engage a switch
-    nothing reads and report success while the agent keeps running.
-
     Args:
         argv: Command-line arguments (defaults to ``sys.argv[1:]``).
 
@@ -169,9 +164,8 @@ def main(argv: list[str] | None = None) -> int:
         argv: Command-line arguments (defaults to ``sys.argv[1:]``).
 
     Returns:
-        0 on success; 1 when a write failed, the clear was refused, or Postgres could not be
-        read (``status`` then prints nothing on standard output); 2 when the settings are
-        refused; 3 when ``status`` finds the switch engaged or Redis unreadable.
+        0 on success; 1 on a failed write, refused clear or unreadable Postgres;
+        2 when settings are refused; 3 when ``status`` finds it engaged or Redis unreadable.
     """
     args = parse_args(argv)
     configure_cli_logging()

@@ -1,17 +1,6 @@
 """Apply agentfuse's SQL migrations in order.
 
-``agentfuse-migrate`` applies the migrations shipped inside the package to the
-database in ``AGENTFUSE_DATABASE_URL`` (required: there is no default) and names the
-database and schema it used. ``--dir`` points at another folder of ``NNNN_name.sql``
-files. ``--print-sql`` prints the SQL instead of applying it, for projects that run every
-schema change through their own migration tool; each migration is followed by the row
-that records it in ``agentfuse_schema_migrations``, so a later ``agentfuse-migrate``
-skips what the printed SQL applied. The printed SQL must run as the login role in
-``AGENTFUSE_DATABASE_URL``, with the same ``search_path``: the tables belong to the role
-that runs it, and nothing in it grants another role access to them. Applying and
-printing both read ``AGENTFUSE_DB_APP_ROLE``, the role tenant reads run as. ``--wait``
-retries the first connection for a bounded time, for a container that starts alongside
-its database.
+``--print-sql`` prints the SQL instead; ``--wait`` retries the first connection.
 """
 
 from __future__ import annotations
@@ -45,8 +34,7 @@ async def _connect(settings: Settings, *, wait_s: float) -> asyncpg.Connection:
         try:
             return await asyncpg.connect(settings.database_url, timeout=settings.db_connect_timeout_s)
         except (OSError, TimeoutError, asyncpg.CannotConnectNowError):
-            # Not up yet (refused, starting, or timed out). Anything else, such as bad
-            # credentials or a missing database, fails at once.
+            # Not up yet: retry. Other errors fail at once.
             if time.monotonic() + RETRY_INTERVAL_S > deadline:
                 raise
             await asyncio.sleep(RETRY_INTERVAL_S)
@@ -93,7 +81,7 @@ def _print_sql(directory: Path | None, *, app_role: str) -> None:
 
 def _report(exc: BaseException) -> None:
     """Print a server error's message, the migration it came from, its detail and its hint."""
-    # The message alone, without the DETAIL and HINT lines str() appends: each follows once.
+    # Message only; detail and hint print below.
     message = getattr(exc, "message", None) or str(exc)
     notes = [note for note in getattr(exc, "__notes__", ()) if note.startswith(_NOTE)]
     failed = f"migration {notes[0].removeprefix(_NOTE)} failed" if notes else "migration failed"
@@ -110,8 +98,7 @@ def main(argv: list[str] | None = None) -> int:
         argv: Command-line arguments (defaults to ``sys.argv[1:]``).
 
     Returns:
-        0 on success; 1 when no migrations are found, the database cannot be reached or
-        a migration fails; 2 when the settings are refused.
+        0 on success; 1 on any migration or database failure; 2 when settings are refused.
     """
     parser = argparse.ArgumentParser(prog="agentfuse-migrate", description=__doc__.split("\n\n")[0])
     parser.add_argument(

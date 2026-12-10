@@ -1,7 +1,6 @@
 """Crash-safe file writes: temp file in the same directory, fsync, atomic rename, fsync dir.
 
-A reader sees either the old content or the new content, never a torn file. If the
-write fails, the original is untouched and the temp file is removed.
+A reader sees the old or the new content, never a torn file.
 """
 
 from __future__ import annotations
@@ -13,8 +12,7 @@ from pathlib import Path
 
 
 def _fsync_dir(directory: Path) -> None:
-    # Directory fsync makes the rename durable. Some filesystems refuse to open a
-    # directory for this; the rename itself is still atomic there.
+    # Make the rename durable; skip where the directory cannot be opened.
     try:
         fd = os.open(directory, os.O_RDONLY)
     except OSError:

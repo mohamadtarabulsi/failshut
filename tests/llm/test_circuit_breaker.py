@@ -174,7 +174,7 @@ async def test_telemetry_queue_drops_when_full_and_never_blocks(clock: ManualClo
     for _ in range(6):
         clock.advance(1.0)
         fail(breaker)  # open -> half_open -> open: two events per probe
-    # 13 events into a queue of 2 with the writer stuck: the breaker never waited.
+    # 13 events, a queue of 2, a stuck writer: the breaker never waits.
     assert sink.dropped >= 10
     gate.set()
     await sink.aclose()

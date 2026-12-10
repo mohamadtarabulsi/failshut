@@ -49,7 +49,7 @@ async def test_get_opens_no_standing_stream(mcp: Harness) -> None:
         asyncio.timeout(5),
         http.stream("GET", mcp.url, headers=headers) as response,
     ):
-        body = await response.aread()  # returns: the response ends instead of streaming
+        body = await response.aread()  # returns because the response does not stream
     assert response.status_code == 405
     assert json.loads(body)["error"] == "method_not_allowed"
 
@@ -208,8 +208,7 @@ async def test_a_switch_engaged_while_a_tool_runs_stops_its_result(
 async def test_reads_refuse_when_row_level_security_does_not_apply(
     db: SingleConnectionSource, db_conn: asyncpg.Connection, redis: aioredis.Redis, key_prefix: str
 ) -> None:
-    # A stand-in role with BYPASSRLS, made inside the test's own transaction (rolled back),
-    # plays a same-named role made elsewhere or altered after the migration.
+    # Stand-in BYPASSRLS role, rolled back with the test's transaction.
     await db_conn.execute("CREATE ROLE fc_test_bypass NOLOGIN BYPASSRLS")
     await db_conn.execute("GRANT SELECT ON tenant_accounts, tenant_positions TO fc_test_bypass")
     await db_conn.execute("GRANT fc_test_bypass TO CURRENT_USER")

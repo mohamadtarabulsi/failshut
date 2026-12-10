@@ -405,8 +405,7 @@ def test_an_order_that_needs_no_more_put_cash_is_not_refused_for_it() -> None:
 
 
 def test_an_order_that_sells_a_put_needs_the_cash_even_if_the_measure_falls() -> None:
-    # A long 5 put "covers" the short 95 put in the cash measure whatever the strikes, so the
-    # measure falls from $10,000 to $9,500 while the real cash needed rises by about $9,000.
+    # The long 5 put lowers the cash measure; the real cash needed still rises.
     short_put = account("0", (osi("P", 100), -1, "5.00"))
     order = [buy(osi("P", 5), 1, "0.05"), sell(osi("P", 95), 1, "3.00")]
     verdict = check_order(order, short_put, max_loss_limit_usd=LIMIT)
@@ -421,8 +420,7 @@ def test_a_long_put_on_another_underlying_does_not_secure_a_short_put() -> None:
 
 
 def test_the_position_is_valued_at_the_short_expiry_not_the_earliest() -> None:
-    # Shares, a short March call and a new February put: March is the horizon, and the
-    # February put, held net long on another expiry, is written off at its price.
+    # March is the horizon; the February put is written off at its price.
     held = account("0", SHARES, (osi("C", 105, MAR), -1, "3.00"))
     verdict = check_order([buy(osi("P", 95), 1, "2.00")], held, max_loss_limit_usd=LIMIT)
     assert verdict.allowed, verdict.detail
@@ -464,6 +462,6 @@ def test_only_options_held_net_long_can_be_written_off() -> None:
         max_loss([], written_off=[short_put])
     with pytest.raises(ValueError, match="net long"):
         max_loss([], written_off=[Exposure("ALFA", 1, Decimal(100))])
-    # Net long one put: paid 400 for two, received 300 for one, so 100 is lost if it expires worthless.
+    # Net long one put: paid 400, received 300, so 100 lost if it expires worthless.
     net_long = [short_put, Exposure(short_put.instrument, 2, Decimal(2))]
     assert max_loss([], written_off=net_long) == Decimal(100)

@@ -1,9 +1,4 @@
-"""Tool arguments: strict, closed-set, and refused whole on any unknown field.
-
-Symbols must be in the market's closed universe (passed as validation context), sides
-and labels come from fixed enums, quantities are strict integers and prices are decimal
-strings (never JSON floats).
-"""
+"""Tool arguments: strict, closed-set, and refused whole on any unknown field."""
 
 from __future__ import annotations
 
@@ -65,10 +60,6 @@ class CheckMaxLossParams(_Params):
 
 def argument_refusal(error: ValidationError) -> str:
     """Summarise a validation error without echoing the caller's values or key names.
-
-    The location of an error is made of declared field names and list indexes, except for
-    an unknown argument, whose name the caller chose: that name is dropped, so a refusal
-    cannot carry text written by the model back to the model.
 
     Args:
         error: The pydantic error.

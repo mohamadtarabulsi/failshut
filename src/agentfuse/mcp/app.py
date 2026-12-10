@@ -1,15 +1,6 @@
 """One call from settings to a guarded MCP ASGI app.
 
-``create_mcp_app`` opens the Postgres pool and the Redis client, builds the token
-verifier from settings (a public key file or a JWKS URL), and wires the kill switch, the
-audit log, the tenant book and your market data. Serve ``service.app`` with any ASGI
-server and call ``await service.aclose()`` on shutdown::
-
-    service = await create_mcp_app(Settings.from_env(), market=MyMarket())
-    try:
-        await uvicorn.Server(uvicorn.Config(service.app, host="127.0.0.1", port=8765)).serve()
-    finally:
-        await service.aclose()
+Serve ``service.app`` with any ASGI server and ``await service.aclose()`` on shutdown.
 """
 
 from __future__ import annotations
@@ -82,7 +73,7 @@ async def create_mcp_app(
     """
     settings.require("database_url", "redis_url")
     verifier = await verifier_from_settings(settings)
-    # The Redis client first: it connects lazily, so a malformed URL fails here, before a pool is open.
+    # Redis first: a bad URL fails here, before a pool is open.
     redis = make_redis(
         settings.redis_url,
         socket_timeout_s=settings.redis_socket_timeout_s,

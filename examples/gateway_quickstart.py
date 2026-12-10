@@ -1,14 +1,11 @@
 """Put the fail-closed gateway in front of your own LLM provider.
 
-Apply the schema once, then run against your own Postgres and Redis::
+Run against the Postgres and Redis in ``AGENTFUSE_DATABASE_URL`` and ``AGENTFUSE_REDIS_URL``::
 
     agentfuse-migrate
     python examples/gateway_quickstart.py
 
-Both read ``AGENTFUSE_DATABASE_URL`` and ``AGENTFUSE_REDIS_URL``. Replace ``EchoProvider``
-with your adapter: anything with a ``name`` and an async ``complete`` works, such as
-``agentfuse.llm.providers.anthropic.AnthropicProvider`` (the ``anthropic`` extra).
-Prices and limits here are placeholders: illustrative, not production.
+Replace ``EchoProvider`` with your adapter. Prices are illustrative, not production.
 """
 
 from __future__ import annotations
@@ -33,7 +30,7 @@ from agentfuse.llm import (
     create_gateway,
 )
 
-# Placeholder prices per million tokens: copy yours from your provider's price list.
+# Placeholder prices per million tokens.
 PRICE = ModelPrice(
     input_per_mtok=Decimal("1"),
     output_per_mtok=Decimal("5"),
@@ -43,13 +40,13 @@ PRICE = ModelPrice(
 
 
 class EchoProvider:
-    """Stands in for a real backend. A real adapter calls its API here."""
+    """Stand-in for a real provider backend."""
 
     def __init__(self, name: str, *, down: bool = False) -> None:
         """Create the provider.
 
         Args:
-            name: Provider name (daily caps and the ledger are kept per provider).
+            name: Provider name.
             down: Fail every call, to show the fallback.
         """
         self._name = name
@@ -61,13 +58,13 @@ class EchoProvider:
         return self._name
 
     async def complete(self, request: ProviderRequest) -> ProviderResponse:
-        """Answer one request: honour ``request.timeout_s`` and raise ``ProviderError`` subclasses.
+        """Answer one request: honour ``request.timeout_s``, raise ``ProviderError`` subclasses.
 
         Args:
-            request: What the gateway sends after scrubbing and cache shaping.
+            request: The scrubbed request from the gateway.
 
         Returns:
-            The text and the token usage the provider reports.
+            The text and token usage.
         """
         if self._down:
             raise ProviderUnavailableError("backend returned 503")
@@ -104,12 +101,11 @@ async def run(settings: Settings) -> GatewayResponse:
         try:
             response = await service.gateway.complete(request)
         except GatewayRefusedError as exc:
-            # Every refusal carries a stable reason code (no_model_available lists the models tried).
+            # Refusals carry a stable reason code.
             print(f"refused: {exc.reason}")
             raise
         except ProviderError as exc:
-            # A failure another model would not fix (a refusal, a malformed request): no
-            # fallback. The ledger already holds what the provider may have billed for it.
+            # Another model would not fix this, so no fallback.
             print(f"provider failed: {type(exc).__name__}: {exc}")
             raise
         print(f"served by {response.model} via {response.provider} for ${response.cost_usd}")

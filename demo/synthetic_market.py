@@ -1,10 +1,7 @@
 """A seeded synthetic market: random-walk stock prices and generated option chains.
 
-Every ticker is fictional and every price is made up. The same seed always gives the
-same prices, so the demo and tests are reproducible.
-
-Prices are modelled in floating point (a geometric random walk, Black-Scholes with a flat
-volatility) and leave this module only as Decimals rounded to the cent.
+Tickers and prices are made up; the same seed gives the same prices.
+Prices are computed in float and returned as Decimals rounded to the cent.
 """
 
 from __future__ import annotations
@@ -98,7 +95,7 @@ class SyntheticMarket:
     _spots: dict[str, float] = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
-        """Seed the walk and take a warm-up of 30 daily steps."""
+        """Seed the walk and warm it up with 30 daily steps."""
         self._rng = random.Random(self.seed)  # noqa: S311 - synthetic prices, not cryptography
         self._spots = dict(STARTING_PRICES)
         for _ in range(30):

@@ -1,16 +1,6 @@
 """The MCP server: protocol 2025-06-18 over streamable HTTP, fail-closed on every call.
 
-Each ``tools/call`` goes through, in order:
-
-1. protocol pin (the negotiated version must be 2025-06-18);
-2. kill switch (anything but CLEAR, or unreadable, refuses every tool);
-3. tool lookup and entitlement (the token's scopes);
-4. closed-set argument validation;
-5. the tool, under a timeout, as the token's tenant;
-6. one audit record (JSON log line and Postgres row). If the row cannot be written the
-   result is withheld and the call is refused.
-
-``tools/list`` shows only the tools the token is entitled to.
+Each call: protocol pin, kill switch, scope check, argument check, tool, audit row.
 """
 
 from __future__ import annotations
@@ -93,7 +83,7 @@ def _refused(reason: str, detail: str, outcome: Outcome = "refused") -> _Result:
 
 
 def _json_value(value: object) -> str:
-    """Serialise what JSON has no type for: a finite ``Decimal`` as plain decimal text."""
+    """Serialise a finite ``Decimal`` as plain decimal text; refuse anything else."""
     if isinstance(value, Decimal) and value.is_finite():
         return money_text(value)
     raise TypeError(f"a tool payload holds {type(value).__name__}, which has no JSON form")
@@ -103,7 +93,7 @@ def _ok(payload: dict[str, object], note: str) -> _Result:
     text = json.dumps(payload, default=_json_value, allow_nan=False)
     result = types.CallToolResult(
         content=[types.TextContent(type="text", text=text)],
-        # The structured copy is read back from the text, so the two always agree.
+        # Parse back from the text so both copies agree.
         structured_content=json.loads(text),
         is_error=False,
     )
@@ -156,8 +146,7 @@ class _Dispatcher:
             try:
                 outcome = await self._run(ctx, claims, params.name, arguments)
             except Exception as exc:
-                # The class name goes to the audit row and the log, never to the caller:
-                # an exception's text can carry internals or data.
+                # Log the class name only; never send exception text to the caller.
                 logger.exception("mcp.tool_failed", tool=params.name[:128], error=type(exc).__name__)
                 outcome = _refused("internal_error", "the call failed", "error")
                 await self._audit(
@@ -183,7 +172,7 @@ class _Dispatcher:
             )
             async with asyncio.timeout(self._deps.tool_timeout_s):
                 output = await spec.handler(args, self._deps.tools)
-            # Read again: a switch engaged while the tool ran must stop its result too.
+            # Check again: a switch engaged mid-call blocks the result too.
             await self._deps.kill_switch.refuse_while_engaged()
         except _REFUSABLE as exc:
             return _refusal_for(exc)
@@ -263,8 +252,7 @@ def build_app(
         tools: Tools to serve; add your own :class:`~agentfuse.mcp.tools.ToolSpec` here.
         name: Server name reported to clients.
         instructions: Instructions reported to clients.
-        resource: OAuth protected-resource metadata to publish (RFC 9728), if tokens come
-            from an authorization server that MCP clients should discover.
+        resource: OAuth protected-resource metadata to publish (RFC 9728), if any.
 
     Returns:
         The ASGI app.

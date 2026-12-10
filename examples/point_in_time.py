@@ -1,13 +1,9 @@
-"""Read history as it was known at a decision instant, and reject leaking training rows.
+"""Read history as known at a decision time, and reject rows that leak the future.
 
-Apply the schema once, then run against your own Postgres::
+Run against your own Postgres::
 
     agentfuse-migrate
     python examples/point_in_time.py
-
-A value published late, or restated later, must not be visible to a decision made
-before it was known. The store bounds both time axes; the lookahead check rejects a
-feature row that used anything known at or after its decision.
 """
 
 from __future__ import annotations

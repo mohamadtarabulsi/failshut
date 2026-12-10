@@ -1,19 +1,6 @@
 """Bearer-token verification done by the MCP server itself.
 
-The server does not pass tokens through to anything else and does not trust a proxy to
-have checked them. Every request carries a signed JWT access token, verified here:
-
-* the signing key is a fixed public key (:class:`StaticKey`) or comes from an identity
-  provider's JWKS endpoint (:class:`JwksKeys`), chosen by the token's ``kid``;
-* only asymmetric algorithms are accepted (RS256 by default): ``none`` and HMAC tokens
-  are refused, so a public key can never be used as a shared secret;
-* ``exp``, ``iat``, ``iss`` and ``aud`` are required and the issuer and audience are
-  pinned: a token minted for another service is refused;
-* the lifetime (``exp - iat``) is capped;
-* one claim (``sub`` by default) names the tenant and must match a closed pattern; it
-  becomes the tenant for every tool call;
-* scopes come from ``scope`` (space separated) or ``scp`` (a list), bounded in number
-  and length. The server checks each tool's scope against them.
+Asymmetric algorithms only; issuer, audience and lifetime are pinned.
 """
 
 from __future__ import annotations
@@ -30,7 +17,7 @@ import jwt
 import structlog
 
 DEFAULT_TENANT_PATTERN = re.compile(r"[A-Z][A-Z0-9-]{2,63}")
-"""Tenant ids such as ``ACCT-DEMO-0001``, matched in full. Pass another pattern for UUIDs or IdP subjects."""
+"""Tenant ids such as ``ACCT-DEMO-0001``, matched in full."""
 MAX_TOKEN_ID = 128
 
 ASYMMETRIC_ALGORITHMS: frozenset[str] = frozenset(
@@ -93,11 +80,7 @@ class StaticKey:
 class JwksKeys:
     """Public keys published by an identity provider at a JWKS URL.
 
-    Keys are cached and picked by the token's ``kid``. An unknown ``kid`` triggers a
-    refetch (rate-limited by PyJWT), so key rotation at the provider needs no restart.
-    If the endpoint cannot be reached, verification fails: no key, no access. After a
-    failed fetch, requests are refused without fetching for ``retry_after_s``, so an
-    outage fails fast instead of queueing one blocked fetch per request.
+    After a failed fetch, requests are refused without fetching for ``retry_after_s``.
     """
 
     def __init__(
@@ -123,7 +106,7 @@ class JwksKeys:
         self._monotonic = monotonic
         self._unavailable_until = float("-inf")
         self._lock = asyncio.Lock()
-        # The fetch timeout is passed as given: truncating 0.5 to 0 would refuse every token.
+        # Pass the timeout as given: truncating 0.5 to 0 would refuse every token.
         self._client = jwt.PyJWKClient(url, cache_keys=True, lifespan=cache_ttl_s, timeout=timeout_s)
 
     async def key_for(self, token: str) -> Any:  # noqa: ANN401 - PyJWT key object
@@ -217,7 +200,7 @@ class TokenVerifier:
                 options={"require": ["exp", "iat", "iss", "aud", self._tenant_claim]},
             )
         except jwt.PyJWTError as exc:
-            # The class names the check that failed; it goes to the log, not the caller.
+            # Log which check failed; never tell the caller.
             logger.info("mcp.token_rejected", error=type(exc).__name__)
             raise AuthError("invalid token") from exc
         lifetime = int(payload["exp"]) - int(payload["iat"])
@@ -229,15 +212,13 @@ class TokenVerifier:
         jti = payload.get("jti")
         if isinstance(jti, str) and 0 < len(jti) <= MAX_TOKEN_ID:
             token_id = jti
-        else:  # no usable jti: a stable digest of the token still ties the audit row to it
+        else:  # no usable jti: use a digest of the token
             token_id = hashlib.sha256(token.encode()).hexdigest()[:32]
         return Claims(tenant=tenant, scopes=scopes_of(payload), token_id=token_id[:128])
 
 
 def scopes_of(payload: Mapping[str, Any]) -> frozenset[str]:
     """Collect scopes from ``scope`` (space separated) and ``scp`` (a list or a string).
-
-    Malformed entries are dropped, and at most 64 scopes of up to 128 characters count.
 
     Args:
         payload: Verified token claims.

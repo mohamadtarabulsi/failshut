@@ -91,7 +91,7 @@ class ToolAudit:
         except DB_ERRORS as exc:
             persisted = False
             logger.critical("mcp.audit_write_failed", tool=entry.tool, error=type(exc).__name__)
-        # The line says what the caller got: a call whose row was not written is refused.
+        # Log what the caller got: no audit row means refused.
         logger.info(
             "mcp.tool_call",
             request_id=entry.request_id,

@@ -14,10 +14,7 @@ them from settings and owns them, for a service::
     finally:
         await service.aclose()
 
-A provider is anything with a ``name`` and an async ``complete`` (see
-:class:`~agentfuse.llm.providers.base.Provider`). A model names its provider and its
-prices; a tier lists models in fallback order. Every limit is an example value:
-illustrative, not production.
+Every limit is illustrative, not production.
 """
 
 from __future__ import annotations
@@ -56,7 +53,7 @@ class GatewayLimits:
 
     monthly_cap_usd: Decimal = Decimal("500")
     daily_cap_usd_per_provider: Decimal = Decimal("25")
-    # Monthly budget per tier; alerts fire at 50/75/90/100 percent. Empty: no alerts.
+    # Monthly budget per tier; empty means no alerts.
     tier_budgets_usd: Mapping[str, Decimal] = field(default_factory=dict)
     breaker_failure_threshold: int = 5
     breaker_window_s: float = 60.0
@@ -131,8 +128,7 @@ def build_gateway(
         The gateway and its parts.
 
     Raises:
-        ValueError: Duplicate provider names, a model naming an unknown provider, an
-            empty or unknown tier, or a budget for a tier that does not exist.
+        ValueError: Bad or inconsistent providers, models, tiers or budgets.
     """
     limits = limits or GatewayLimits()
     by_name: dict[str, Provider] = {}
@@ -214,8 +210,7 @@ class GatewayService:
     async def aclose(self) -> None:
         """Drain the gateway, flush telemetry, then close Redis and Postgres.
 
-        Draining refuses new calls and waits (up to 5 s) for the calls in flight and their
-        ledger and counter updates, including those of callers cancelled a moment ago.
+        Draining waits up to 5 s for calls in flight and their bookkeeping.
         """
         try:
             await self.stack.gateway.drain()
@@ -242,9 +237,7 @@ async def create_gateway(
 ) -> GatewayService:
     """Open the connections named in settings and wire the gateway over them.
 
-    Limits come from settings; every tier gets ``tier_monthly_budget_usd`` as its
-    monthly budget, and breaker transitions are written to ``breaker_transitions``
-    through a bounded queue that never blocks a call.
+    Every tier gets ``tier_monthly_budget_usd`` as its monthly budget.
 
     Args:
         settings: Process settings (``AGENTFUSE_*``).
@@ -261,7 +254,7 @@ async def create_gateway(
         MissingSettingError: The database or Redis URL is not set.
     """
     settings.require("database_url", "redis_url")
-    # The Redis client first: it connects lazily, so a malformed URL fails here, before a pool is open.
+    # Redis first: it connects lazily, so a bad URL fails before a pool opens.
     redis = make_redis(
         settings.redis_url,
         socket_timeout_s=settings.redis_socket_timeout_s,

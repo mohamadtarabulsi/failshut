@@ -1,14 +1,4 @@
-"""Bounded loss against an independent payoff oracle.
-
-The oracle shares no code with the validator. It writes its own OSI symbols, prices the
-position before and after an order at expiry by brute force over a dense grid of
-underlying prices (from zero to three times the highest strike), and finds the slope as
-the price goes to infinity from two far-away prices. Every price here is in whole cents
-and every strike is on the grid, so the grid minimum is the exact worst case.
-
-A seeded generator builds a few thousand orders against random holdings: calls and puts,
-long and short, stock legs, several strikes and quantities, one expiry.
-"""
+"""Bounded loss against an independent brute-force payoff oracle."""
 
 from __future__ import annotations
 
@@ -34,11 +24,12 @@ ROOT = "ALFA"
 YYMMDD = "260220"
 STRIKES = tuple(range(80, 125, 5))  # dollars
 GRID_STEP = 50  # cents
+# Strikes lie on the grid, so its minimum is the exact worst case.
 GRID = tuple(range(0, 3 * max(STRIKES) * 100 + 1, GRID_STEP))  # cents
 FAR = 10**9  # cents: far beyond every strike
 SEEDS = (11, 23, 37, 41)
 CASES_PER_SEED = 750
-LIMITS = (0, 1_000, 4_000, 25_000)  # dollars; example values (illustrative, not production)
+LIMITS = (0, 1_000, 4_000, 25_000)  # dollars (illustrative, not production)
 CASH = (0, 2_500, 10_000, 1_000_000)  # dollars
 
 
@@ -197,7 +188,7 @@ ORDERS = (_random_legs, _vertical, _condor_or_butterfly, _single_short, _against
 def _snapshot(rng: random.Random, held: list[Trade]) -> AccountSnapshot:
     holdings = [Holding(t.inst.symbol, t.qty, Decimal(t.cents).scaleb(-2)) for t in held]
     if rng.random() < 0.3:
-        # Another underlying: it never counts toward ALFA's loss (its short put does need cash).
+        # BRVO never counts toward ALFA's loss; its short put still needs cash.
         holdings.append(Holding("BRVO", 50, Decimal("45.00")))
         holdings.append(Holding("BRVO  260220P00040000", -1, Decimal("1.10")))
     rng.shuffle(holdings)
@@ -226,11 +217,7 @@ UNBOUNDED_KINDS = {Refusal.NAKED_SHORT_CALL, Refusal.SHORT_STRADDLE, Refusal.SHO
 def _check_against_oracle(
     verdict: Verdict, before: int | None, after: int | None, limit: int, alone: int | None
 ) -> str:
-    """Assert the verdict agrees with the oracle; return the case's category for coverage.
-
-    ``alone`` is the order's own worst-case loss. Over the limit, an order may only reduce
-    risk; when the position before was unbounded, it must also fit the limit on its own.
-    """
+    """Check the verdict against the oracle; return the case's category."""
     fits_alone = alone is not None and alone <= limit * 100
     if after is None:
         assert not verdict.allowed, f"allowed an unbounded position: {verdict}"
@@ -269,7 +256,7 @@ def test_check_order_agrees_with_the_payoff_oracle() -> None:
             verdict = check_order(_legs(order), account, max_loss_limit_usd=Decimal(limit))
             before, after = oracle_max_loss(held), oracle_max_loss(held + order)
             seen[_check_against_oracle(verdict, before, after, limit, oracle_max_loss(order))] += 1
-    # The generator must reach every outcome, or the properties above prove little.
+    # The generator must reach every outcome.
     for category in (
         "allowed within limit",
         "allowed, reduces risk",

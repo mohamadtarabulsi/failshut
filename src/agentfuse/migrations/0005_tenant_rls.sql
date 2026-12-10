@@ -1,15 +1,5 @@
--- Tenant data behind row-level security.
---
--- The MCP server reads tenant rows only as the app role: NOLOGIN, NOSUPERUSER,
--- NOBYPASSRLS. It switches to that role per transaction (SET LOCAL ROLE) and sets
--- app.tenant_id from the verified token. FORCE ROW LEVEL SECURITY applies the policy to
--- the table owner too, so only a superuser or a BYPASSRLS role sees across tenants.
---
--- The app role is AGENTFUSE_DB_APP_ROLE (agentfuse_app by default), passed in the
--- session setting agentfuse.app_role by agentfuse-migrate and by the SQL it prints.
--- Roles are cluster-wide and this grants the role SELECT on this database's tenant
--- tables, so every member of it can read them: deployments that share a cluster each
--- need their own.
+-- Tenant data behind row-level security; FORCE binds the table owner too.
+-- The app role is cluster-wide: deployments sharing a cluster each need their own.
 CREATE TABLE IF NOT EXISTS tenant_accounts (
     tenant_id text PRIMARY KEY,
     -- In numeric, NaN sorts above Infinity, so "< 'Infinity'" refuses both.
@@ -41,7 +31,7 @@ CREATE POLICY tenant_isolation ON tenant_positions
 DO $$
 DECLARE
     app_role text := coalesce(nullif(current_setting('agentfuse.app_role', true), ''), 'agentfuse_app');
-    -- SET ROLE needs the SET option from Postgres 16 on; before 16 any membership allows it.
+    -- Postgres 16+ needs the SET option for SET ROLE.
     pg16 boolean := current_setting('server_version_num')::int >= 160000;
     switch_privilege text := CASE WHEN pg16 THEN 'SET' ELSE 'MEMBER' END;
     schema_name text := current_schema();
@@ -61,18 +51,16 @@ BEGIN
         SELECT FROM pg_roles
         WHERE rolname = app_role AND (rolsuper OR rolbypassrls OR rolcanlogin)
     ) THEN
-        -- Roles are cluster-wide: one made elsewhere with these attributes would read every
-        -- tenant's rows. Stop rather than reuse it (the server also checks at each read).
+        -- Never reuse a role that could read every tenant's rows.
         RAISE EXCEPTION 'role % exists with SUPERUSER, BYPASSRLS or LOGIN; '
             'make it NOSUPERUSER NOBYPASSRLS NOLOGIN or drop it, then migrate again', app_role;
     END IF;
-    -- Let the connecting role switch to the app role. A role that already can (a DBA
-    -- granted it, or a superuser) gets no grant: it may not hold the right to make one.
+    -- Grant the switch only if missing: the role may lack the right to grant.
     IF NOT pg_has_role(current_user, app_role, switch_privilege) THEN
         BEGIN
             EXECUTE format('GRANT %I TO %I', app_role, current_user);
         EXCEPTION WHEN insufficient_privilege THEN
-            -- From 16 on, a plain GRANT leaves an existing membership's SET FALSE in place.
+            -- On 16+, a plain GRANT keeps an existing SET FALSE.
             RAISE EXCEPTION 'role % may not switch to % and may not grant it to itself',
                 current_user, app_role
                 USING HINT = format('A DBA runs: GRANT %I TO %I%s; then migrate again.',
@@ -80,9 +68,7 @@ BEGIN
                                     CASE WHEN pg16 THEN ' WITH SET TRUE' ELSE '' END);
         END;
     END IF;
-    -- Let the app role reach the schema these tables were made in (search_path may name a
-    -- dedicated one), unless it already can. A role that does not own the schema and holds
-    -- no grant option gets only a warning from GRANT, so check that it took.
+    -- Grant schema USAGE if missing; GRANT may only warn, so check it took.
     IF NOT has_schema_privilege(app_role, schema_name, 'USAGE') THEN
         EXECUTE format('GRANT USAGE ON SCHEMA %I TO %I', schema_name, app_role);
         IF NOT has_schema_privilege(app_role, schema_name, 'USAGE') THEN

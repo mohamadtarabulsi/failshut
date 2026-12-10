@@ -2,45 +2,18 @@
 
 Order of gates for each call::
 
-    spend flag (fast refusal, before any work)
-    PII scrub of every message (a long message in a worker thread, one at a time)
+    spend flag
+    PII scrub of every message
     cache guard (prefix from declared static blocks only)
     for each model in the tier, most preferred first:
-        circuit breaker  (open -> try next model)
-        ledger row       (reserved at the worst case; durable spend flag engaged -> refuse;
-                          month over cap -> try next model)
-        daily cap        (reserve the worst case; over cap -> try next model; unreadable -> refuse)
-        spend flag       (re-checked: closes the race with a flag set mid-pipeline)
-        provider call    (retryable failure -> try next model)
-    settle the ledger row and the daily counter, budget alerts, spend-cap evaluation
+        circuit breaker  (open -> next model)
+        ledger row       (worst case; flag engaged -> refuse; month over cap -> next model)
+        daily cap        (over cap -> next model; unreadable -> refuse)
+        spend flag       (re-check)
+        provider call    (retryable failure -> next model)
+    settle ledger row and daily counter, budget alerts, spend-cap evaluation
 
-The ledger row is written before the provider is called, in the transaction that checks
-the monthly cap. If it cannot be written, the call is not made: money never moves
-without a row that counts it. After the call the row is settled to the exact cost of the
-usage the provider reported (a success, or a billed refusal), released at zero (a failure
-the provider certainly did not bill), or kept at the worst case as estimated (a timeout,
-a dropped connection, a broken reply). A call cancelled while the provider runs keeps its
-row at the worst case, as estimated.
-
-Cancelling the caller never interrupts the bookkeeping. The steps before the provider call
-(the ledger row, the daily reservation, the flag re-check) and the settling after it run
-as their own task: a caller cancelled during the first is undone (the row released, the
-reservation returned) once it finishes, and the second finishes on its own. A cancel
-scope that cancels again at every await (as anyio's does) cannot leave a row ``reserved``.
-A ledger update that fails (a database stall longer than the statement timeout) is retried
-in the background, with backoff, until it lands; meanwhile the row stays ``reserved`` at its
-worst case, which only over-counts. Call :meth:`Gateway.drain` before closing the pool: it
-stops new calls and waits for the calls in flight and all of this work.
-
-A request id is used once: a later call with the same id is refused before any provider
-is called, so a retried or replayed request cannot bill twice.
-
-A model whose worst case does not fit under the monthly cap (counting attempts in flight
-at their worst case) is skipped like one over its daily cap, so concurrent calls cannot pass
-the cap together. When the month's settled spend alone leaves no room for a call that no
-model in its tier can fit, the cap is reached: the spend flag engages and stays engaged,
-even into the next month, until an operator clears it. A call crowded out only by calls in
-flight, or whose worst case is larger than the whole cap, is refused without engaging it.
+Bookkeeping runs in its own task, so cancelling the caller cannot interrupt it.
 """
 
 from __future__ import annotations
@@ -99,20 +72,16 @@ _T = TypeVar("_T")
 _TIMEOUT_GRACE_S = 1.0
 _PER_MESSAGE_TOKEN_OVERHEAD = 8
 
-# A request whose messages hold at most this many characters is scrubbed on the event loop
-# (a few milliseconds at worst), so it never waits behind long ones. A longer one goes to a
-# worker thread, one at a time per event loop: the regex engine holds the GIL while it
-# matches, so more threads would add no throughput, only longer stalls of the loop, and the
-# default executor stays free for its other users (the DNS lookup of every new connection).
+# Scrub short requests on the loop, long ones in one thread (GIL-bound).
 _INLINE_SCRUB_CHARS = 1024
 _SCRUB_THREADS = 1
 
-# Backoff between retries of a ledger update that failed (illustrative).
+# Ledger update retry backoff (illustrative).
 _RETRY_BASE_S = 0.1
 _RETRY_CAP_S = 2.0
 _JITTER = random.Random()  # noqa: S311 - jitter, not cryptography
 
-# How often drain() looks again while calls are in flight with no bookkeeping task yet.
+# drain() poll interval while an attempt has no bookkeeping task yet.
 _DRAIN_POLL_S = 0.01
 
 
@@ -133,7 +102,7 @@ def input_token_bound(request: ProviderRequest) -> int:
 
 
 def _checked_reply(provider: Provider, reply: object) -> ProviderResponse:
-    """Return ``reply`` if it is a :class:`ProviderResponse`; anything else broke the contract.
+    """Return ``reply`` if it is a :class:`ProviderResponse`.
 
     Raises:
         TypeError: The reply cannot be priced, so billing is unknown.
@@ -141,6 +110,21 @@ def _checked_reply(provider: Provider, reply: object) -> ProviderResponse:
     if not isinstance(reply, ProviderResponse):
         raise TypeError(f"provider {provider.name!r} returned {type(reply).__name__}, not a ProviderResponse")
     return reply
+
+
+def _recorded_cost(spec: ModelSpec, hold: LedgerHold, usage: Usage, billed_usd: Decimal | None) -> Decimal:
+    """Price of ``usage``, or the provider's reported charge if higher."""
+    priced = cost_usd(spec.price, usage)
+    if billed_usd is None or not billed_usd.is_finite() or billed_usd <= priced:
+        return priced
+    logger.warning(
+        "gateway.charge_above_prices",
+        request_id=hold.request_id,
+        model=spec.name,
+        reported_usd=str(billed_usd),
+        priced_usd=str(priced),
+    )
+    return billed_usd
 
 
 @dataclass(frozen=True)
@@ -174,7 +158,7 @@ class _RowWrite:
         return cls(hold, LedgerState.RELEASED, Decimal(0))
 
     def log_fields(self) -> dict[str, object]:
-        """What an operator needs to write the row by hand: which row, its state and its exact cost."""
+        """What an operator needs to write the row by hand."""
         return {
             "request_id": self.hold.request_id,
             "call_id": str(self.hold.call_id),
@@ -228,13 +212,12 @@ class Gateway:
         self._timeout = provider_timeout_s
         self._budgets = budgets
         self._clock = clock or SystemClock()
-        # Bookkeeping tasks (see _run_to_end), held until they finish so none is collected
-        # or cut off: drain() waits for the ones that outlived a cancelled caller.
+        # Bookkeeping tasks, held until done; drain() waits for them.
         self._background: set[asyncio.Task[Any]] = set()
-        # Ledger writes not landed yet, and the tasks retrying them after a database error.
+        # Ledger writes not landed yet, and the tasks retrying them.
         self._unwritten: set[_RowWrite] = set()
         self._retries: set[asyncio.Task[None]] = set()
-        # Attempts past admission's start whose bookkeeping task may not exist yet.
+        # Attempts whose bookkeeping task may not exist yet.
         self._attempts_open = 0
         self._closing = False  # drain() was called: no new calls
         self._abandoned = False  # drain() gave up: retries stop
@@ -251,9 +234,8 @@ class Gateway:
             The response, with cost, prefix hash and the models tried.
 
         Raises:
-            GatewayRefusedError: A gate refused (spend flag, cache guard, a reused request id,
-                the ledger unavailable, every model unavailable, the gateway closing ...).
-            ProviderError: A non-retryable provider failure (e.g. a malformed request).
+            GatewayRefusedError: A gate refused.
+            ProviderError: A non-retryable provider failure.
         """
         self._refuse_if_closing()
         await self._spend_cap.check()
@@ -295,14 +277,13 @@ class Gateway:
         slots = self._scrub_slots
         await slots.acquire()
         try:
-            # As asyncio.to_thread does: the thread sees the caller's context variables.
+            # Like asyncio.to_thread: the thread sees the caller's context vars.
             work = functools.partial(contextvars.copy_context().run, self._prepare, request)
             scrubbed = loop.run_in_executor(None, work)
         except BaseException:
             slots.release()
             raise
-        # The slot is freed when the thread is, not when the caller stops waiting: a cancelled
-        # caller's scrub still runs to its end.
+        # Free the slot when the thread ends, even if the caller was cancelled.
         scrubbed.add_done_callback(lambda _: slots.release())
         return await asyncio.shield(scrubbed)
 
@@ -312,8 +293,7 @@ class Gateway:
         for message in request.messages:
             text, sub = scrub_text(message.content)
             report.merge(sub)
-            # Not validated again: a placeholder is longer than most values it replaces, so
-            # a message at the caller-facing size bound can outgrow it once scrubbed.
+            # Skip validation: placeholders can push a message past the size bound.
             messages.append(Message.model_construct(role=message.role, content=text))
         if report.total:
             logger.info("gateway.pii_scrubbed", request_id=request.request_id, counts=dict(report.counts))
@@ -333,8 +313,7 @@ class Gateway:
         if provider is None:
             raise ProviderUnavailableError(f"no provider registered as {spec.provider!r}")
         self._refuse_if_closing()
-        # Counted until the attempt's bookkeeping task exists (it is spawned before the
-        # attempt returns or raises), so drain() never misses one that is about to start.
+        # Counted until its bookkeeping task exists, so drain() never misses it.
         self._attempts_open += 1
         try:
             return await self._run_attempt(spec, prepared, attempts, provider)
@@ -362,8 +341,7 @@ class Gateway:
         try:
             await asyncio.wait({admission})
         except asyncio.CancelledError:
-            # The caller gave up while the attempt was being admitted: once admission ends,
-            # return what it holds. The provider is never called.
+            # Caller gave up during admission: undo it once it ends; no provider call.
             breaker.release(permit)
             await self._run_to_end(self._undo_admission(admission))
             raise
@@ -372,21 +350,21 @@ class Gateway:
         except BaseException:
             breaker.release(permit)
             raise
-        # From here money may move: the ledger row and the daily reservation already count it.
+        # Money may move from here; row and reservation already count it.
         try:
             response = await self._call_provider(provider, provider_request, breaker, permit)
         except ProviderError as exc:
             await self._run_to_end(self._close_failed(spec, prepared, hold, reservation, exc))
             raise
         except Exception:
-            # A provider broke its contract: billing is unknown, keep the worst case.
+            # Broken contract: billing unknown, keep the worst case.
             await self._run_to_end(self._estimate(hold, prepared))
             raise
         except asyncio.CancelledError:
             await self._run_to_end(self._estimate(hold, prepared))
             raise
         attempts.append((spec.name, "ok"))
-        cost = cost_usd(spec.price, response.usage)
+        cost = _recorded_cost(spec, hold, response.usage, response.billed_usd)
         await self._run_to_end(self._settle(hold, reservation, response.usage, cost, prepared))
         return GatewayResponse(
             request_id=prepared.request.request_id,
@@ -404,10 +382,10 @@ class Gateway:
     async def _admit(
         self, spec: ModelSpec, prepared: _Prepared, worst: Decimal, bound: int
     ) -> tuple[LedgerHold, Reservation]:
-        """Ledger row, daily reservation, flag re-check; a step that fails undoes the ones before it."""
+        """Reserve ledger row and daily cap, re-check the flag; undo earlier steps on failure."""
         hold = await self._reserve_ledger(spec, prepared, worst, bound)
         try:
-            # On the counter of the row's own day, even if midnight passed since it was written.
+            # Use the row's own day, even if midnight has passed.
             reservation = await self._daily_cap.reserve(
                 spec.provider, worst, attempt=hold.attempt, at=hold.occurred_at
             )
@@ -416,13 +394,12 @@ class Gateway:
             await self._finish_row(_RowWrite.released(hold))
             raise
         except BaseException:
-            # A counter rebuilt while the row was reserved may count it: take it back out,
-            # after the release lands so that no later rebuild counts it again.
+            # A rebuilt counter may count the row: withdraw it after the release lands.
             withdraw = functools.partial(self._withdraw_later, spec.provider, worst, hold)
             await self._finish_row(_RowWrite.released(hold), then=withdraw)
             raise
         try:
-            # The last gate before money moves: a flag set by another worker meanwhile stops it.
+            # Last gate before money moves: catch a flag set meanwhile.
             await self._spend_cap.check()
         except BaseException:
             await self._release(hold, reservation)
@@ -434,18 +411,18 @@ class Gateway:
         try:
             hold, reservation = await admission
         except (Exception, asyncio.CancelledError):  # noqa: BLE001 - its own steps undid it
-            return  # it reserved nothing, or undid what it had reserved
+            return
         await self._release(hold, reservation)
 
     async def _withdraw_later(self, provider: str, worst: Decimal, hold: LedgerHold) -> None:
-        """Start the withdraw in the background, so a refusal does not wait on a Redis that may be down."""
+        """Withdraw in the background, so a refusal never waits on Redis."""
         withdraw = self._spawn(
             self._daily_cap.withdraw(provider, worst, attempt=hold.attempt, at=hold.occurred_at)
         )
         withdraw.add_done_callback(_log_abandoned_failure)
 
     async def _release(self, hold: LedgerHold, reservation: Reservation) -> None:
-        """The provider certainly did not bill: return the daily reservation, release the row at zero."""
+        """Provider did not bill: return the reservation, release the row at zero."""
         await self._daily_cap.release(reservation)
         await self._finish_row(_RowWrite.released(hold))
 
@@ -490,8 +467,9 @@ class Gateway:
         exc: ProviderError,
     ) -> None:
         if exc.usage is not None:
-            # The provider said what it billed (a refusal that consumed tokens): record exactly that.
-            await self._settle(hold, reservation, exc.usage, cost_usd(spec.price, exc.usage), prepared)
+            # Provider reported what it billed: record exactly that.
+            cost = _recorded_cost(spec, hold, exc.usage, exc.billed_usd)
+            await self._settle(hold, reservation, exc.usage, cost, prepared)
         elif exc.billing_ambiguous:
             await self._estimate(hold, prepared)
         else:
@@ -519,9 +497,7 @@ class Gateway:
     ) -> None:
         """Write an attempt's final ledger state, then run ``then``.
 
-        A database error does not lose the write: it is retried in the background, with
-        backoff, until it lands (``then`` runs after it) or :meth:`drain` gives up. Until
-        then the row stays ``reserved`` at its worst case, which only over-counts.
+        On a database error, retry in the background until it lands or drain gives up.
         """
         self._unwritten.add(write)
         try:
@@ -537,7 +513,7 @@ class Gateway:
             retry.add_done_callback(_log_abandoned_failure)
             return
         except BaseException as exc:
-            # Cancelled (the event loop is shutting down under it) or a bug: no retry.
+            # Cancelled or a bug: no retry.
             self._give_up(write, _failure(exc))
             raise
         self._unwritten.discard(write)
@@ -566,7 +542,7 @@ class Gateway:
             await then()
 
     def _give_up(self, write: _RowWrite, error: str) -> None:
-        """Log a write that will not land (once), with what the row should hold, for an operator."""
+        """Log, once, a write that will not land, with what the row should hold."""
         if write in self._unwritten:
             self._unwritten.discard(write)
             logger.critical("gateway.ledger_update_failed", **write.log_fields(), error=error)
@@ -589,9 +565,7 @@ class Gateway:
     async def _run_to_end(self, work: Coroutine[Any, Any, _T]) -> _T:
         """Run money bookkeeping that cancelling the caller cannot interrupt.
 
-        The caller waits for it. A caller cancelled meanwhile stops waiting, and the work
-        carries on (:meth:`drain` waits for it); if it then fails, the failure is logged,
-        since no caller is left to see it.
+        A cancelled caller stops waiting; the work goes on and its failure is logged.
 
         Returns:
             What ``work`` returns.
@@ -607,13 +581,7 @@ class Gateway:
     async def drain(self, *, timeout_s: float = 5.0) -> bool:
         """Stop taking calls, and wait for the calls in flight and their bookkeeping.
 
-        Call it before closing the pool. From then on :meth:`complete` refuses
-        (:class:`~agentfuse.llm.errors.GatewayClosedError`). It waits for every call already
-        past that check (a provider call that is running, a caller cancelled a moment ago)
-        and for the ledger and counter updates they need, including ones started while it
-        waits and ledger updates being retried. If it gives up, those retries stop, and each
-        logs the row it could not write, with the state and exact cost to write it in
-        (``gateway.ledger_update_failed``); the row stays ``reserved``.
+        Call before closing the pool; on timeout, retries stop and unwritten rows are logged.
 
         Args:
             timeout_s: Longest wait.
@@ -639,7 +607,7 @@ class Gateway:
         logger.critical(
             "gateway.ledger_updates_abandoned", pending=len(pending), calls_in_flight=self._attempts_open
         )
-        # Name every row still to be written now: once the pool closes, nothing writes it.
+        # Log every unwritten row now; nothing writes it once the pool closes.
         for write in list(self._unwritten):
             self._give_up(write, "drain gave up")
         for retry in list(self._retries):
@@ -653,7 +621,7 @@ class Gateway:
             async with asyncio.timeout(request.timeout_s + _TIMEOUT_GRACE_S):
                 response = _checked_reply(provider, await provider.complete(request))
         except TimeoutError as exc:
-            # The provider ignored its own timeout; treat it exactly like a provider timeout.
+            # Provider ignored its timeout: treat it as a provider timeout.
             timeout = ProviderTimeoutError(f"{request.model} exceeded {request.timeout_s}s")
             breaker.record_failure(permit, timeout)
             raise timeout from exc
@@ -668,7 +636,7 @@ class Gateway:
         return response
 
     async def _after_spend(self, prepared: _Prepared) -> None:
-        """Budget alerts, then the spend-cap evaluation. An alert sink can never skip the evaluation."""
+        """Budget alerts, then the spend-cap evaluation; a failing alert never skips it."""
         if self._budgets is not None:
             try:
                 await self._budgets.check(prepared.request.tier, self._clock.now())
@@ -678,10 +646,7 @@ class Gateway:
             await self._spend_cap.evaluate()
         except DB_ERRORS as exc:
             if self._closing:
-                # This worker is shutting down, and its pool may be closing under it. The
-                # ledger transaction holds every call to the cap whatever happens here, and
-                # the next settle in any worker evaluates again: engaging the flag would stop
-                # every worker of the deployment until an operator clears it.
+                # Shutting down: the ledger still holds the cap; don't stop every worker.
                 logger.critical("gateway.spend_evaluation_skipped_closing", error=repr(exc))
                 return
             logger.critical("gateway.spend_evaluation_failed", error=repr(exc))

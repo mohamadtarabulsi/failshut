@@ -32,6 +32,7 @@ from agentfuse.llm.errors import (
     LedgerUnavailableError,
     NoModelAvailableError,
     ProviderRefusalError,
+    ProviderRejectedAfterStartError,
     ProviderUnavailableError,
     ProviderValidationError,
     SpendCapEngagedError,
@@ -133,7 +134,7 @@ async def test_a_long_message_of_authorization_keys_does_not_stall_the_gateway(i
     loop = asyncio.get_running_loop()
     started = loop.time()
     await stack.gateway.complete(ask(("authorization=" * 15_000)[:200_000]))
-    assert loop.time() - started < 5.0  # an illustrative budget, far under the old stall
+    assert loop.time() - started < 5.0
 
 
 CALLER = contextvars.ContextVar[str]("caller", default="-")
@@ -143,7 +144,6 @@ LONG_TEXT = "Email jane@example.com. " + "Plain words, nothing to redact. " * 40
 async def test_messages_are_scrubbed_off_the_event_loop(
     infra: Fixtures, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # Scrubbing a long message takes CPU time; while it runs, other tasks must keep going.
     threads: list[tuple[int, str]] = []
 
     def recording_scrub(text: str) -> tuple[str, ScrubReport]:
@@ -163,11 +163,7 @@ async def test_messages_are_scrubbed_off_the_event_loop(
 async def test_long_scrubs_run_one_at_a_time_and_leave_short_calls_and_the_executor_free(
     infra: Fixtures, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A burst of long messages must not take every thread of the default executor.
-
-    asyncio resolves the host of every new Redis or Postgres connection there, and a short
-    call must not queue behind scrubs that hold the GIL anyway.
-    """
+    """Long scrubs must not fill the default executor; host lookups run there."""
     loop = asyncio.get_running_loop()
     started = asyncio.Event()
     release = threading.Event()
@@ -225,7 +221,7 @@ async def test_a_long_request_the_cache_guard_refuses_raises_its_own_error(infra
 
 
 async def test_a_message_at_the_size_bound_may_grow_when_scrubbed(infra: Fixtures) -> None:
-    # A log excerpt cut to the bound: its one address grows from 8 characters to 15.
+    # The one IP grows from 8 chars to 15: the text ends 7 over the bound.
     text = ("client 10.0.0.1 connected\n" + "GET /api/orders 200 12ms\n" * 10_000)[:200_000]
     stack = build_stack(*infra)
     response = await stack.gateway.complete(ask(text))
@@ -252,7 +248,7 @@ async def test_secrets_inside_escaped_tool_output_never_reach_the_provider(infra
     assert response.pii_redactions == 2
 
 
-# Illustrative rates: the long-context card doubles every rate above 2,000 prompt tokens.
+# Made-up rates: every rate doubles above 2,000 prompt tokens.
 LONG_PRICED = ModelPrice(
     input_per_mtok=Decimal("3"),
     output_per_mtok=Decimal("15"),
@@ -285,8 +281,7 @@ async def test_a_long_prompt_is_ledgered_at_long_context_rates(
 
 
 async def test_a_long_prompt_reserves_its_worst_case_at_long_context_rates(infra: Fixtures) -> None:
-    # About 12,100 input tokens at most and 200 output: the base card's worst case is
-    # about $0.048, the long-context card's about $0.097. A $0.07 cap admits only the first.
+    # Worst case: ~$0.048 at base rates, ~$0.097 at long-context rates. Cap is $0.07.
     stack = build_stack(*infra, primary_price=LONG_PRICED, daily_caps={"primary": "0.07", "backup": "10"})
     response = await stack.gateway.complete(ask(LONG_PROMPT))
     assert response.attempts == (("model-a", "daily_cap_exceeded"), ("model-b", "ok"))
@@ -329,7 +324,7 @@ async def test_timeout_falls_back_keeps_the_reservation_and_ledgers_the_worst_ca
 
 
 async def test_a_timeout_alone_counts_toward_the_monthly_cap(infra: Fixtures) -> None:
-    # One call's worst case is about $0.0034: a timed-out call leaves too little for a second.
+    # Worst case is ~$0.0034 a call: one timeout leaves too little for another.
     stack = build_stack(*infra, monthly_cap="0.005")
     stack.primary.script("model-a", FakeHang())
     with pytest.raises(NoModelAvailableError):
@@ -438,7 +433,7 @@ async def test_engaged_spend_flag_refuses_before_any_work(infra: Fixtures) -> No
 async def test_a_durable_engage_refuses_even_when_this_gateways_redis_key_reads_clear(
     infra: Fixtures, redis: aioredis.Redis, key_prefix: str, db_conn: asyncpg.Connection
 ) -> None:
-    """An operator engaged under another key prefix: Postgres has it, this gateway's Redis key does not."""
+    """Engaged under another key prefix: Postgres has it, our Redis key does not."""
     db, _, _, clock = infra
     stack = build_stack(*infra)
     other_prefix = SpendCapGuard(
@@ -608,6 +603,98 @@ async def test_a_refusal_without_usage_is_kept_at_its_worst_case(
     assert rows[0]["cost_usd"] > 0
 
 
+async def test_a_charge_above_the_prices_is_what_the_ledger_and_the_caps_record(
+    infra: Fixtures, db_conn: asyncpg.Connection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stack = build_stack(*infra)
+    usage = Usage(input_tokens=1_000, output_tokens=100)
+    charged = cost_usd(PRICE, usage) + Decimal("0.005")  # a fee the token prices leave out
+
+    async def charges_more(request: ProviderRequest) -> ProviderResponse:
+        return ProviderResponse(text="hi", usage=usage, model=request.model, billed_usd=charged)
+
+    monkeypatch.setattr(stack.primary, "complete", charges_more)
+    with capture_logs() as logs:
+        response = await stack.gateway.complete(ask())
+    assert response.cost_usd == charged
+    rows = await db_conn.fetch(LEDGER_ROWS, response.request_id)
+    assert [(r["model"], r["state"], r["cost_usd"]) for r in rows] == [("model-a", "billed", charged)]
+    assert await stack.daily_cap.spent_usd("primary") == charged
+    [warning] = [entry for entry in logs if entry["event"] == "gateway.charge_above_prices"]
+    assert warning["reported_usd"] == str(charged)
+    assert warning["priced_usd"] == str(cost_usd(PRICE, usage))
+    assert warning["model"] == "model-a"
+    assert warning["request_id"] == response.request_id
+
+
+@pytest.mark.parametrize("below", [Decimal(0), Decimal("0.000001")])
+async def test_a_charge_at_or_below_the_prices_leaves_the_price(
+    infra: Fixtures, monkeypatch: pytest.MonkeyPatch, below: Decimal
+) -> None:
+    stack = build_stack(*infra)
+    usage = Usage(input_tokens=1_000, output_tokens=100)
+
+    async def charges_less(request: ProviderRequest) -> ProviderResponse:
+        return ProviderResponse(
+            text="hi", usage=usage, model=request.model, billed_usd=cost_usd(PRICE, usage) - below
+        )
+
+    monkeypatch.setattr(stack.primary, "complete", charges_less)
+    with capture_logs() as logs:
+        response = await stack.gateway.complete(ask())
+    assert response.cost_usd == cost_usd(PRICE, usage), "the ledger never records less than the prices"
+    assert not [entry for entry in logs if entry["event"] == "gateway.charge_above_prices"]
+
+
+async def test_a_billed_refusal_reporting_a_higher_charge_is_recorded_at_that_charge(
+    infra: Fixtures, db_conn: asyncpg.Connection
+) -> None:
+    stack = build_stack(*infra)
+    usage = Usage(input_tokens=5_000, output_tokens=800)
+    charged = cost_usd(PRICE, usage) * 2
+    stack.primary.script(
+        "model-a", FakeFailure(ProviderRefusalError("declined", usage=usage, billed_usd=charged))
+    )
+    request = ask()
+    with pytest.raises(ProviderRefusalError):
+        await stack.gateway.complete(request)
+    rows = await db_conn.fetch(LEDGER_ROWS, request.request_id)
+    assert [(r["model"], r["state"], r["cost_usd"]) for r in rows] == [("model-a", "billed", charged)]
+    assert await stack.daily_cap.spent_usd("primary") == charged
+
+
+@pytest.mark.parametrize("odd", [Decimal("NaN"), Decimal("Infinity"), None])
+async def test_a_charge_that_is_not_a_finite_number_is_ignored(
+    infra: Fixtures, db_conn: asyncpg.Connection, odd: Decimal | None
+) -> None:
+    stack = build_stack(*infra)
+    usage = Usage(input_tokens=5_000, output_tokens=800)
+    stack.primary.script(
+        "model-a", FakeFailure(ProviderRefusalError("declined", usage=usage, billed_usd=odd))
+    )
+    request = ask()
+    with pytest.raises(ProviderRefusalError):
+        await stack.gateway.complete(request)
+    rows = await db_conn.fetch(LEDGER_ROWS, request.request_id)
+    assert [(r["state"], r["cost_usd"]) for r in rows] == [("billed", cost_usd(PRICE, usage))]
+
+
+async def test_a_rejection_after_the_provider_started_keeps_the_worst_case_and_is_not_retried(
+    infra: Fixtures, db_conn: asyncpg.Connection
+) -> None:
+    stack = build_stack(*infra)
+    for _ in range(5):
+        stack.primary.script("model-a", FakeFailure(ProviderRejectedAfterStartError("prompt too long")))
+        request = ask()
+        with pytest.raises(ProviderRejectedAfterStartError):
+            await stack.gateway.complete(request)
+        rows = await db_conn.fetch(LEDGER_ROWS, request.request_id)
+        assert [(r["model"], r["state"]) for r in rows] == [("model-a", "estimated")]
+        assert rows[0]["cost_usd"] > 0, "the provider may have billed the work it did"
+    assert stack.backup.calls == [], "the request itself was wrong: no other model is tried"
+    assert stack.breakers.get("model-a").state is BreakerState.CLOSED, "it says nothing about health"
+
+
 async def test_a_daily_counter_lost_mid_day_is_rebuilt_from_the_ledger(
     infra: Fixtures, redis: aioredis.Redis, key_prefix: str
 ) -> None:
@@ -639,7 +726,7 @@ DAY_MICROS = (
 async def test_a_burst_at_the_start_of_a_day_counts_each_attempt_once(
     infra: Fixtures, db_conn: asyncpg.Connection, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Every row is written before any reservation, so the new counter starts from rows in flight."""
+    """All rows are written before any reservation; the counter starts from them."""
     stack = build_stack(*infra)
     burst = 40
     every_row_written = asyncio.Barrier(burst)
@@ -668,7 +755,7 @@ async def test_an_attempt_a_rebuilt_counter_counted_is_taken_out_when_its_reserv
     other_call = Decimal("0.001")
 
     async def rebuilt_by_another_call_then_unreachable(provider: str, worst: Decimal, **_: object) -> None:
-        # Another call rebuilds the counter while this attempt's row is reserved, then Redis fails.
+        # Another call rebuilds the counter, then Redis fails for this one.
         await original(provider, other_call)
         raise DailyCapUnavailableError("daily cap counter unreadable")
 
@@ -687,7 +774,7 @@ async def test_an_attempt_a_rebuilt_counter_counted_is_taken_out_when_its_reserv
 async def test_a_cancel_just_after_the_ledger_row_commits_still_releases_it(
     infra: Fixtures, db_conn: asyncpg.Connection, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The row is committed, and the caller is cancelled while the connection goes back to the pool."""
+    """Cancelled while the committed row's connection goes back to the pool."""
     stack = build_stack(*infra)
     returning_the_connection = asyncio.Event()
     original = stack.ledger.reserve
@@ -839,7 +926,7 @@ async def test_a_drained_gateway_refuses_new_calls_before_any_work(infra: Fixtur
 async def test_a_spend_evaluation_cut_off_by_shutdown_does_not_engage_the_flag(
     infra: Fixtures, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """drain() gave up and the pool closed under a settle: that stops one worker, not all of them."""
+    """drain() gave up and the pool closed mid-settle: one worker stops, not all."""
     stack = build_stack(*infra)
     settling = asyncio.Event()
     original_settle = stack.daily_cap.settle
@@ -892,7 +979,7 @@ async def test_a_settle_held_up_past_the_statement_timeout_lands_once_the_databa
         await at_provider.wait()
         stall = locker.transaction()
         await stall.start()
-        # Every ledger update also updates its month's totals row: hold that row.
+        # Lock the month's totals row that every ledger update touches.
         await locker.execute("SELECT 1 FROM llm_spend_months FOR UPDATE")
         with capture_logs() as logs:
             stalled.set()

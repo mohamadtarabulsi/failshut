@@ -1,6 +1,6 @@
 """Serve your own market data and an extra tool through the locked-down MCP server.
 
-Apply the schema once, point the server at your identity provider, then run::
+Run::
 
     agentfuse-migrate
     export AGENTFUSE_MCP_JWKS_URL=https://auth.example.com/.well-known/jwks.json
@@ -8,9 +8,7 @@ Apply the schema once, point the server at your identity provider, then run::
     export AGENTFUSE_MCP_AUDIENCE=https://mcp.example.com/mcp
     python examples/mcp_server.py
 
-(``AGENTFUSE_MCP_PUBLIC_KEY_FILE`` with a PEM public key works instead of a JWKS URL.)
-Every call is authenticated, scoped to the token's tenant, audited, and refused while
-the kill switch is engaged; your tool inherits all of it. Prices are made up.
+``AGENTFUSE_MCP_PUBLIC_KEY_FILE`` (a PEM public key) can replace the JWKS URL.
 """
 
 from __future__ import annotations
@@ -79,7 +77,7 @@ class MyMarket:
 
 
 class SpreadParams(BaseModel):
-    """Closed-set arguments: extra fields are refused, and no tenant is accepted."""
+    """Tool arguments; extra fields, including a tenant, are refused."""
 
     model_config = ConfigDict(extra="forbid", strict=True)
 
@@ -94,9 +92,9 @@ async def quoted_spread(args: BaseModel, deps: ToolDeps) -> ToolOutput:
         deps: Shared dependencies (market data, tenant books).
 
     Returns:
-        The payload, and a short note for the audit row.
+        The payload and an audit note.
     """
-    if not isinstance(args, SpreadParams):  # the server validated with ``params``
+    if not isinstance(args, SpreadParams):  # narrows the type; the server already validated it
         raise TypeError(type(args).__name__)
     if not deps.market.is_known(args.symbol):
         return ToolOutput({"refused": True, "reason": "unknown_symbol"}, note="unknown_symbol")

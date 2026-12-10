@@ -66,7 +66,7 @@ class Harness:
 
 
 async def seed_tenants(conn: asyncpg.Connection, market: SyntheticMarket) -> None:
-    """Two tenants. A holds 100 ALFA; B holds 50 BRVO (too few to cover a call) and one long BRVO call."""
+    """A holds 100 ALFA; B holds 50 BRVO (too few to cover a call) and one long call."""
     call = held_call(market)
     await conn.executemany(
         "INSERT INTO tenant_accounts (tenant_id, cash_usd) VALUES ($1, $2)",

@@ -130,7 +130,7 @@ async def test_wrong_phrase_is_refused_and_audited(
     ks = switch(db, redis, key_prefix, clock)
     before = await db_conn.fetchval("SELECT coalesce(max(id), 0) FROM kill_switch_events")
     await ks.engage(KillMode.HALT, reason="drill", actor="ops-oncall")
-    # "\udcff" is how undecodable input reads (surrogateescape): a wrong phrase, not a crash.
+    # "\udcff" is undecodable input: a wrong phrase, not a crash.
     attempts = ((PHRASE.upper(), "ops", "x"), (PHRASE, "", "x"), (PHRASE, "ops", " "), ("\udcff", "ops", "x"))
     for phrase, actor, reason in attempts:
         with pytest.raises(KillSwitchConfirmationError):

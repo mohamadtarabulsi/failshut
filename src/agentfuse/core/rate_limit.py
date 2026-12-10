@@ -1,7 +1,6 @@
 """Token-bucket rate limiting, per key, with a bounded key registry.
 
-The registry refuses a new key once it is full instead of evicting an old one:
-evicting would hand the evicted caller a fresh, full bucket, which is a fail-open.
+A full registry refuses new keys; evicting would hand out a fresh bucket (fail-open).
 """
 
 from __future__ import annotations

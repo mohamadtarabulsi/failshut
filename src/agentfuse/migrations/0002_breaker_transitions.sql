@@ -1,4 +1,4 @@
--- Circuit-breaker state changes, written off the hot path by a bounded telemetry queue.
+-- Circuit-breaker state changes, written off the hot path.
 CREATE TABLE IF NOT EXISTS breaker_transitions (
     id                 bigserial PRIMARY KEY,
     breaker_key        text NOT NULL,

@@ -25,8 +25,7 @@ class Observation:
     """One version of one observation.
 
     Attributes:
-        event_time: When the thing happened. Timezone-aware: a naive time would be read
-            as UTC, which moves a local-time value earlier or later than it was.
+        event_time: When the thing happened; timezone-aware.
         knowledge_time: When it became knowable; timezone-aware, like ``event_time``.
         value: The value, a finite ``Decimal``.
     """
@@ -46,7 +45,7 @@ def _require_aware(instant: object, *, name: str, context: str) -> datetime:
 
 
 def _require_finite(value: object, *, context: str) -> None:
-    """Refuse NaN and the infinities: NaN never equals itself, so a rerun could not match it."""
+    """Refuse NaN and infinities: NaN never equals itself, so a rerun could not match."""
     if isinstance(value, Decimal):
         finite = value.is_finite()
     elif isinstance(value, float):
@@ -73,9 +72,7 @@ class PitStore:
     async def record(self, series: str, observation: Observation) -> bool:
         """Append a version (a restatement is a later ``knowledge_time``).
 
-        Recording the same version again is a no-op, so a load can be rerun. A version is
-        never rewritten: a different value for the same event and knowledge times is
-        refused, because a read already made at that instant saw the first one.
+        Recording the same version again is a no-op; a different value is refused.
 
         Args:
             series: Series id.
@@ -85,10 +82,9 @@ class PitStore:
             ``True`` if the version was new, ``False`` if it was already recorded.
 
         Raises:
-            PitAsofError: A time is naive or not a datetime, or the value claims to be
-                known before it happened. Nothing is written.
+            PitAsofError: A time is naive or not a datetime, or known before it happened.
             PitConflictError: This version is already recorded with another value.
-            ValueError: The value is NaN or infinite. Nothing is written.
+            ValueError: The value is NaN or infinite.
         """
         context = f"PitStore.record({series})"
         event_time = _require_aware(observation.event_time, name="event_time", context=context)

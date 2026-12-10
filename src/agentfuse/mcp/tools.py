@@ -1,7 +1,6 @@
 """The built-in tools, and the :class:`ToolSpec` shape for adding your own.
 
-Each tool needs one scope; none takes a tenant argument (the tenant comes from the
-verified token, see :func:`agentfuse.mcp.tenancy.current_tenant`).
+Each tool needs one scope; the tenant comes from the token, never an argument.
 """
 
 from __future__ import annotations
@@ -42,9 +41,7 @@ def money_text(amount: Decimal) -> str:
 class TenantBookSource(Protocol):
     """Where a tenant's cash and positions come from.
 
-    :class:`~agentfuse.mcp.repository.TenantRepository` reads them from Postgres under
-    row-level security. A replacement (a broker API, another database) takes over
-    responsibility for returning only the named tenant's book.
+    A replacement must return only the named tenant's book.
     """
 
     async def book(self, tenant: str) -> TenantBook:
@@ -84,9 +81,7 @@ class ToolDeps:
 class ToolOutput:
     """A tool's structured result and a short note for the audit record.
 
-    ``payload`` holds JSON values: strings, numbers, booleans, ``None``, lists and dicts.
-    A finite ``Decimal`` is sent as plain decimal text (:func:`money_text`); anything else,
-    such as a datetime or a NaN, fails the call as ``internal_error``.
+    ``payload`` holds JSON values; a finite ``Decimal`` is sent as decimal text.
     """
 
     payload: dict[str, object]
@@ -100,9 +95,7 @@ Handler = Callable[[BaseModel, ToolDeps], Awaitable[ToolOutput]]
 class ToolSpec:
     """One tool: its schema, the scope it needs, its handler and how it is described.
 
-    ``params`` should forbid extra fields (``model_config = ConfigDict(extra="forbid")``)
-    and take no tenant: the handler reads :func:`~agentfuse.mcp.tenancy.current_tenant`.
-    ``annotations`` default to read-only; a tool that changes anything must say so.
+    ``params`` should forbid extra fields and take no tenant.
     """
 
     name: str
@@ -189,7 +182,7 @@ async def list_positions(args: BaseModel, deps: ToolDeps) -> ToolOutput:
 
 
 def _cents_up(amount: Decimal) -> str:
-    """Show a loss in whole cents, rounded up: a displayed loss is never smaller than the real one."""
+    """Show a loss in whole cents, rounded up."""
     return str(amount.quantize(CENT, rounding=ROUND_CEILING))
 
 

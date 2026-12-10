@@ -113,7 +113,7 @@ NAIVE_T0 = T0.replace(tzinfo=None)
 async def test_a_naive_time_is_refused_before_anything_is_written(
     db: SingleConnectionSource, db_conn: asyncpg.Connection, event_time: datetime, knowledge_time: datetime
 ) -> None:
-    # A loader's local wall-clock time, stored as if it were UTC, would be visible hours early.
+    # Local time stored as UTC would be visible hours early.
     store = PitStore(db, timeout_s=5)
     with pytest.raises(PitAsofError, match="must be timezone-aware"):
         await store.record("demo.naive", Observation(event_time, knowledge_time, Decimal("42")))
@@ -132,7 +132,7 @@ async def test_history_refuses_a_naive_since(db: SingleConnectionSource) -> None
 async def test_a_value_that_is_not_finite_is_refused_before_anything_is_written(
     db: SingleConnectionSource, db_conn: asyncpg.Connection, value: Decimal
 ) -> None:
-    # NaN never equals itself, so a rerun of a load that holds one could not be told from a rewrite.
+    # NaN != NaN, so a rerun could not be told from a rewrite.
     store = PitStore(db, timeout_s=5)
     with pytest.raises(ValueError, match="must be a finite number"):
         await store.record("demo.nan", Observation(T0, T0, value))
@@ -143,7 +143,6 @@ async def test_a_value_that_is_not_finite_is_refused_before_anything_is_written(
 async def test_the_table_refuses_a_value_that_is_not_finite_from_any_writer(
     db_conn: asyncpg.Connection, value: str
 ) -> None:
-    # A bulk load that bypasses PitStore.record must not hand a decision a NaN either.
     with pytest.raises(asyncpg.CheckViolationError, match="pit_observations_value_finite"):
         async with db_conn.transaction():  # a savepoint inside the test's transaction
             await db_conn.execute(

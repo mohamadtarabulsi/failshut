@@ -33,8 +33,7 @@ class _StandardError:
 def configure_cli_logging() -> None:
     """Send log lines to standard error in a readable format.
 
-    Standard output then holds only what the command reports (the JSON of ``status``, for
-    example), so it stays parseable when something is wrong and log lines are emitted.
+    Standard output then holds only the command's own report.
     """
     configure_logging(json=False, stream=cast(TextIO, _StandardError()))
 
@@ -42,12 +41,7 @@ def configure_cli_logging() -> None:
 def load_settings(*required: str) -> Settings | None:
     """Read the ``AGENTFUSE_*`` settings, or explain on stderr why they are unusable.
 
-    An unknown, unparseable or out-of-range variable is a configuration error, reported
-    in one line that names the variable (with exit code 2 by the caller) rather than as a
-    traceback. Unknown names are refused even for a command in the safe direction, such
-    as engaging the kill switch: an unknown name is usually a misspelt database or Redis
-    URL, and a command that went ahead would write to another store and report success.
-    For the same reason a store the command uses must be named: there is no default.
+    Unknown names are refused even for safe commands: they are usually a misspelt store URL.
 
     Args:
         *required: Settings that must be set and non-empty, such as ``"database_url"``.

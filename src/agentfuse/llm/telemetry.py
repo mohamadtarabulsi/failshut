@@ -1,9 +1,6 @@
 """Non-blocking telemetry: a bounded queue that drops when full, drained by one task.
 
-``emit`` is synchronous and O(1). It never awaits, never raises and never blocks the
-caller, whatever the writer is doing. When the writer is slow and the queue fills, new
-events are dropped and counted. Losing a telemetry row is acceptable; adding latency to
-(or an exception into) a money-path call is not.
+``emit`` never awaits, raises or blocks; dropped events are counted.
 """
 
 from __future__ import annotations
