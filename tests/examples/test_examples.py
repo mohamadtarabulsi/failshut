@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 from decimal import Decimal
 from pathlib import Path
 from types import ModuleType
@@ -85,3 +86,64 @@ async def test_point_in_time_example_hides_the_restatement_until_it_was_known(
     assert (before, after) == (Decimal("120.0"), Decimal("95.0"))
     assert "training row rejected" in capsys.readouterr().out
     assert await example.run(Settings(database_url=scratch_database)) == (before, after), "it can be rerun"
+
+
+async def test_openrouter_quickstart_prices_falls_back_and_scrubs(
+    scratch_database: str,
+    key_prefix: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # OpenRouter is played by a mock transport: no network and no real key.
+    monkeypatch.setenv("OPENROUTER_API_KEY", "or-test-key-0000")
+    listing = {
+        "data": [
+            {
+                "id": model,
+                "architecture": {"output_modalities": ["text"]},
+                "pricing": {"prompt": "0.0000002", "completion": "0.0000006"},
+            }
+            for model in ("acme/primary", "acme/backup")
+        ]
+    }
+    sent: list[dict[str, Any]] = []
+
+    def openrouter(request: httpx2.Request) -> httpx2.Response:
+        if request.url.path == "/api/v1/models":
+            return httpx2.Response(200, json=listing)
+        body = json.loads(request.content)
+        sent.append(body)
+        if body["model"] == "acme/primary":
+            return httpx2.Response(502, json={"error": {"code": 502, "message": "upstream down"}})
+        message = {"role": "assistant", "content": "So a crash mid-call cannot overspend."}
+        return httpx2.Response(
+            200,
+            json={
+                "choices": [{"finish_reason": "stop", "message": message}],
+                "usage": {"prompt_tokens": 40, "completion_tokens": 9},
+            },
+        )
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(openrouter)) as client:
+        response = await load("openrouter_quickstart").run(
+            settings_for(scratch_database, key_prefix), ["acme/primary", "acme/backup"], client=client
+        )
+    assert (response.provider, response.model) == ("openrouter", "acme/backup")
+    assert [body["model"] for body in sent] == ["acme/primary", "acme/backup"]
+    assert response.pii_redactions >= 1
+    assert all("jane@example.com" not in json.dumps(body) for body in sent), "the email never left"
+    assert response.cost_usd == (Decimal(40) * Decimal("0.2") + Decimal(9) * Decimal("0.6")) / 1_000_000
+    out = capsys.readouterr().out
+    assert "acme/primary: $0.200000 in, $0.600000 out per million tokens" in out
+    assert "served by acme/backup via openrouter" in out
+
+
+def test_openrouter_quickstart_explains_what_it_needs(monkeypatch: pytest.MonkeyPatch) -> None:
+    example = load("openrouter_quickstart")
+    monkeypatch.setattr("sys.argv", ["openrouter_quickstart.py"])
+    with pytest.raises(SystemExit, match="usage"):
+        example.main()
+    monkeypatch.setattr("sys.argv", ["openrouter_quickstart.py", "acme/primary"])
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    with pytest.raises(SystemExit, match="OPENROUTER_API_KEY"):
+        example.main()

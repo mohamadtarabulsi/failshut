@@ -13,13 +13,15 @@ It has three parts:
 
 | Part | What it does |
 |---|---|
-| **LLM gateway** (`src/agentfuse/llm`) | Routes each request through PII scrubbing, a prompt-cache guard, a per-model circuit breaker, a per-provider daily cap, a global spend cap and a durable cost ledger, with fallback across models. |
+| **LLM gateway** (`src/agentfuse/llm`) | Routes each request through PII scrubbing, a prompt-cache guard, a per-model circuit breaker, a per-provider daily cap, a global spend cap and a durable cost ledger, with fallback across models: your own provider adapters, or any text model OpenRouter serves. |
 | **Locked-down MCP server** (`src/agentfuse/mcp`, `src/agentfuse/rails`) | Three read-only tools over synthetic market data. It verifies its own JWTs, takes the tenant from the token, validates closed-set arguments, audits every call, refuses everything while a kill switch is engaged, and refuses option orders with unbounded loss. |
 | **Verification kit** (`tests`, `tools`, `.github/workflows/ci.yml`) | Tests on real Postgres and Redis that fail rather than skip when those are missing, row-level security proven from a non-privileged login, point-in-time guards, and a mutation gate that fails a change whose guards the tests do not pin. |
 
-Everything runs on synthetic data and scriptable fake providers. There are no API keys, no
-vendor data and no real thresholds: every limit is an example value, marked as
-illustrative, not production.
+The tests and the demo run on synthetic data and scriptable fake providers, so they need
+no API keys; to call real models, give the gateway an OpenRouter key (see [Any model
+through OpenRouter](#any-model-through-openrouter)). There is no vendor data and there are
+no real thresholds: every limit is an example value, marked as illustrative, not
+production.
 
 ## Architecture
 
@@ -100,7 +102,7 @@ but each rebuild is a burst of ledger reads.
 ```bash
 pip install "agentfuse @ git+https://github.com/mohamadtarabulsi/agentfuse"
 # extras go before the @: "agentfuse[anthropic,gate] @ git+https://..." adds the
-# hosted-model adapter and the mutation gate's coverage dependency
+# Anthropic SDK and the mutation gate's coverage dependency (OpenRouter needs no extra)
 
 export AGENTFUSE_DATABASE_URL=postgresql://app@localhost:5432/app?search_path=agentfuse
 export AGENTFUSE_REDIS_URL=redis://localhost:6379/0
@@ -195,7 +197,8 @@ finally:
   your code, as is any exception that is not a `ProviderError` (after the worst case is
   kept). A reply that is not a `ProviderResponse` breaks the contract: it raises
   `TypeError`, counts against the provider's breaker and keeps the worst case.
-  `agentfuse.llm.providers.anthropic.AnthropicProvider` is one (extra `anthropic`).
+  `OpenRouterProvider` ([below](#any-model-through-openrouter)) and
+  `agentfuse.llm.providers.anthropic.AnthropicProvider` (extra `anthropic`) are two.
 - **Cancelling a call** (a timeout around `complete()`, a client that went away) leaves
   no row `reserved`: cancelled before the provider was called, the attempt is released;
   while it runs, the worst case is kept as `estimated`; after it replied, the exact cost
@@ -284,6 +287,56 @@ finally:
   streaming are not proxied.
 - **Your own pool and client:** `build_gateway(db, redis, ...)` takes any connection
   source and a `redis.asyncio` client instead of building them from settings.
+
+### Any model through OpenRouter
+
+One [OpenRouter](https://openrouter.ai) key reaches models from many vendors, and
+`OpenRouterProvider` puts each of them behind the gateway. It needs no extra:
+
+```python
+from agentfuse.llm.providers.openrouter import OpenRouterProvider, openrouter_models
+
+# Ids from openrouter.ai/models, most preferred first, priced from OpenRouter's model list.
+models = await openrouter_models(["mistralai/mistral-nemo", "meta-llama/llama-3.1-8b-instruct"])
+provider = OpenRouterProvider(models)  # reads OPENROUTER_API_KEY, or pass api_key=
+service = await create_gateway(
+    Settings.from_env(),
+    providers=[provider],
+    models=models,
+    tiers={"standard": [model.name for model in models]},
+)
+# On shutdown: await service.aclose(), then await provider.aclose().
+```
+
+[`examples/openrouter_quickstart.py`](examples/openrouter_quickstart.py) takes the model
+ids as arguments and makes one call. What the adapter does to keep the ledger honest:
+
+- **Prices come from OpenRouter, rounded up.** `openrouter_models()` reads the per-token
+  prices of the models you name from OpenRouter's public model list (no key needed), turns
+  them into a `ModelPrice` rounded up to six places per million tokens (a higher rate for
+  long prompts becomes a `LongContextPrice`), and refuses every model whose worst case it
+  cannot bound, naming each one and why: a router such as `openrouter/auto`, whose price
+  is variable; a model that answers with images or audio; a fee per request; a price field
+  the adapter does not know. Prices are read when you call it, so call it again and
+  rebuild the gateway to pick up a change. `ModelSpec`s with prices you set work too, as
+  long as their provider is `"openrouter"`.
+- **OpenRouter may not charge more than that.** Each request names one model and sends its
+  prices as `provider.max_price`: OpenRouter may try another host of the same model, but
+  only at those prices or below, and fails the request when none is available. The adapter
+  never retries; the gateway's fallback, breakers and caps decide what happens next.
+- **Errors say what was billed.** OpenRouter answers with an error status only before a
+  model starts on the request, so those cost nothing: a bad key, no credits (402), an
+  unknown model (404) and no host within `max_price` release the reservation and fall back
+  to the next model, a malformed request (400) is raised to you, and a moderation block is
+  raised as a `ProviderRefusalError` recorded at $0. A timeout status (408), an error
+  inside a `200` answer, and a lost connection or a timeout once connected may have been
+  billed: they keep the worst case, or record the usage OpenRouter reports with them.
+- **One provider name, one daily cap.** Every model reached this way has the provider name
+  `openrouter`, so `AGENTFUSE_DAILY_CAP_USD_PER_PROVIDER` caps them together. Breakers are
+  per model, so one failing model does not stop the others.
+- **A higher bill is logged.** When the `cost` OpenRouter reports is above what the same
+  usage costs at the model's prices, the adapter logs `openrouter_cost_above_card`; the
+  ledger keeps its own figure.
 
 ### The MCP server
 
@@ -603,10 +656,12 @@ python -m demo.serve_gateway &
 CI (`.github/workflows/ci.yml`) runs: ruff (Google docstrings, no blind excepts,
 annotations, complexity at most 10), `mypy --strict`, the point-in-time scan, pytest with
 Postgres 16 and Redis 7 service containers followed by the demo, the documented Compose
-stack end to end, the mutation gate on pull requests, a self-test that commits an
-unpinned guard in a scratch clone and expects the gate to go red, gitleaks over the tree
-and the history, and a licence check (permissive licences only, apart from the two MPL-2.0
-packages named under [Licence](#licence)).
+stack end to end, the mutation gate on pull requests, a self-test that commits an unpinned
+guard in a scratch clone and expects the gate to go red, gitleaks over the tree and the
+history, and a licence check (permissive licences only, apart from the two MPL-2.0
+packages named under [Licence](#licence)). A version tag runs
+`.github/workflows/release.yml`, which builds, checks and installs the package, then
+publishes it to PyPI ([docs/releasing.md](docs/releasing.md)).
 
 ## Layout
 
@@ -620,11 +675,12 @@ src/agentfuse/
   cli/         agentfuse-migrate, agentfuse-kill-switch, agentfuse-spend-cap
   tools/       agentfuse-mutation-gate, agentfuse-pit-check
   migrations/  ledger, breaker transitions, kill switch, tool audit, tenants + RLS, PIT table
-examples/      the gateway and the MCP server in your own code
+examples/      the gateway (your provider, or OpenRouter) and the MCP server in your own code
 demo/          synthetic market, local servers, the four scenarios
 tools/         the mutation gate's self-test
 tests/         core, llm, mcp, rails, pit, infra (RLS), tools (gate, scan, no-skip meta tests)
-docs/          five decision records (adr/), the CI gates in your own project (ci-gates.md)
+docs/          five decision records (adr/), the CI gates in your own project (ci-gates.md),
+               releasing to PyPI (releasing.md)
 ```
 
 ## What is deliberately left out, and why
