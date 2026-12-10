@@ -77,6 +77,7 @@ async def _status(ctx: _Context, _: argparse.Namespace) -> int:
     effective = await guard.state()
     record = await guard.durable_state()
     spent = await guard.month_to_date()
+    in_flight = (await guard.month_position()).reserved_usd
     durable = _durable(record)
     if effective == ENGAGED:
         state, code = "ENGAGED", 3
@@ -95,6 +96,7 @@ async def _status(ctx: _Context, _: argparse.Namespace) -> int:
                 "changed_by": record.changed_by if record else None,
                 "changed_at": record.changed_at.isoformat() if record else None,
                 "month_to_date_usd": str(spent),
+                "in_flight_usd": f"{in_flight:f}",
                 "monthly_cap_usd": str(guard.cap_usd),
                 "at_or_over_cap": over_cap,
                 "redis_key": guard.redis_key,
@@ -121,6 +123,13 @@ async def _status(ctx: _Context, _: argparse.Namespace) -> int:
         print(
             f"note: month-to-date spend is at or above the cap: {then} the cap is raised or the month "
             "rolls over",
+            file=sys.stderr,
+        )
+    elif spent + in_flight >= guard.cap_usd:
+        print(
+            f"note: attempts still reserved hold ${in_flight:f} at their worst case, so no call fits under "
+            "the cap until they settle; rows a stopped worker left reserved keep holding it (see "
+            "'Rows left reserved' in the README)",
             file=sys.stderr,
         )
     return code
@@ -210,7 +219,7 @@ def _parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="action", required=True)
     sub.add_parser(
         "status",
-        help="print the flag, month-to-date spend and cap "
+        help="print the flag, month-to-date spend, spend in flight and the cap "
         "(exit 3 if ENGAGED, 4 if INCONSISTENT, 1 if unreadable)",
     )
     engage = sub.add_parser("engage", help="stop all spending: the gateway refuses every call")

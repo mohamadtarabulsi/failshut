@@ -145,6 +145,19 @@ async def scratch_database() -> AsyncIterator[str]:
         await admin.close(timeout=CONNECT_TIMEOUT_S)
 
 
+async def backends(database_url: str) -> int:
+    """Count the connections open to a database, other than the one asking."""
+    conn = await asyncpg.connect(database_url, timeout=CONNECT_TIMEOUT_S)
+    try:
+        count = await conn.fetchval(
+            "SELECT count(*) FROM pg_stat_activity"
+            " WHERE datname = current_database() AND pid <> pg_backend_pid()"
+        )
+    finally:
+        await conn.close(timeout=CONNECT_TIMEOUT_S)
+    return int(count)
+
+
 @pytest.fixture
 def key_prefix() -> str:
     """A Redis key namespace unique to this test."""

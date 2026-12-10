@@ -23,9 +23,12 @@ request) is spend the cap never sees.
   the row becomes `billed` (the exact price of the usage the provider reported, including a
   refusal that consumed tokens), `released` at zero (a failure the provider certainly did
   not bill), or `estimated` at the worst case (a timeout, a connection dropped after the
-  request was sent, a broken reply, a cancelled caller). A row a crashed worker leaves
-  `reserved` keeps counting at its worst case. The ledger can over-count; it cannot miss an
-  attempt that may have billed.
+  request was sent, a broken reply, a caller cancelled while the provider ran). Cancelling
+  the caller never cuts this bookkeeping short: the steps before the provider call and the
+  settling after it run in their own task, so a caller cancelled before the call has its
+  attempt released and one cancelled after it still records the exact cost. A row a
+  crashed worker leaves `reserved` keeps counting at its worst case. The ledger can
+  over-count; it cannot miss an attempt that may have billed.
 - **The monthly cap is a reservation too.** A trigger keeps running totals per UTC month
   (`llm_spend_months`: spent, and reserved in flight). The reservation locks the month's
   row, checks `spent + in flight + worst case <= cap` and inserts the ledger row in one
@@ -38,9 +41,12 @@ request) is spend the cap never sees.
 - **Per-provider daily cap with worst-case reservation in Redis.** One Lua
   check-and-increment per call; settled to the actual cost afterwards, released when the
   provider certainly did not bill, kept when it may have. If Redis loses a counter (a
-  restart without persistence, a failover), the next reservation rebuilds it from the
-  day's ledger rows before admitting anything, so losing Redis does not hand out a second
-  day's budget. A counter's TTL must outlive its day.
+  restart without persistence, a failover), or a new UTC day has none yet, the next
+  reservation rebuilds it from the day's ledger rows before admitting anything, so losing
+  Redis does not hand out a second day's budget. Those rows include attempts whose own
+  reservation has not happened yet (the row is written first); the rebuild names them in
+  a set beside the counter, and their reservations then add nothing, so a burst at the
+  start of a day counts each attempt once. A counter's TTL must outlive its day.
 - **Reaching the cap engages a flag only an operator clears.** When the month's settled
   spend leaves no room for a call that no model in its tier can fit, the gateway engages
   the spend flag. A call crowded out only by calls still in flight is refused without
@@ -71,8 +77,8 @@ request) is spend the cap never sees.
   makes Postgres availability a precondition for spending. Both are deliberate: no
   ledger, no spend.
 - Over-counting is the failure direction. Timeouts, dropped connections and crashed
-  workers count at their worst case. A rebuilt daily counter may count one call's worst
-  case twice while that call is in flight.
+  workers count at their worst case. A rebuilt daily counter counts an attempt that never
+  reaches it afterwards (its worker stopped) at its worst case until the day ends.
 - The cap is never passed by the gateway's own accounting. The one way past it is a
   provider that reports more usage than the worst-case bound allowed (more output than
   `max_output_tokens`); the excess is recorded and the evaluator then engages the flag.

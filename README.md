@@ -188,6 +188,12 @@ finally:
   kept). A reply that is not a `ProviderResponse` breaks the contract: it raises
   `TypeError`, counts against the provider's breaker and keeps the worst case.
   `failclosed.llm.providers.anthropic.AnthropicProvider` is one (extra `anthropic`).
+- **Cancelling a call** (a timeout around `complete()`, a client that went away) leaves
+  no row `reserved`: cancelled before the provider was called, the attempt is released;
+  while it runs, the worst case is kept as `estimated`; after it replied, the exact cost
+  is recorded. This bookkeeping runs in its own task, so a cancel scope that cancels at
+  every await cannot cut it short. `service.aclose()` waits for any of it still running
+  (with `build_gateway`, call `await stack.gateway.drain()` before closing your pool).
 - **Every refusal** raises a `GatewayRefusedError` subclass with a stable `reason`:
   `spend_cap_engaged`, `spend_flag_unavailable`, `ledger_unavailable`,
   `daily_cap_unavailable`, `duplicate_request`, `no_model_available` and a few more.
@@ -331,7 +337,7 @@ of shell history), and record every attempt, refused ones included.
 | `failclosed-kill-switch status` | Prints the effective and the durable mode. Exit 0 when CLEAR, 3 otherwise (an unreadable Redis reads as HALT), and 1, with nothing on standard output, when the durable record in Postgres cannot be read. |
 | `failclosed-kill-switch engage --mode HALT --reason R --actor A` | Every MCP tool refuses (`PAUSE` or `HALT`). |
 | `failclosed-kill-switch clear --reason R --actor A` | Resumes, given the phrase in `FAILCLOSED_KILL_SWITCH_CONFIRMATION`. |
-| `failclosed-spend-cap status` | Prints the flag, month-to-date spend and the cap. Exit 0 CLEAR, 3 ENGAGED, 1 when unreadable, and 4 when Redis reads CLEAR but the durable record reads ENGAGED: the gateway still refuses, at the ledger write after its first checks, until `engage` sets Redis too or `clear` resumes. |
+| `failclosed-spend-cap status` | Prints the flag, month-to-date spend, spend in flight (attempts still reserved at their worst case) and the cap. Exit 0 CLEAR, 3 ENGAGED, 1 when unreadable, and 4 when Redis reads CLEAR but the durable record reads ENGAGED: the gateway still refuses, at the ledger write after its first checks, until `engage` sets Redis too or `clear` resumes. |
 | `failclosed-spend-cap engage --reason R --actor A` | The gateway refuses every call. |
 | `failclosed-spend-cap clear --reason R --actor A` | Resumes spending, given the phrase in `FAILCLOSED_SPEND_CAP_CONFIRMATION`. Refused while month-to-date spend is at or above the cap: raise `FAILCLOSED_GLOBAL_MONTHLY_CAP_USD` or wait for the UTC month to roll over. |
 
@@ -347,6 +353,30 @@ failclosed-kill-switch clear --reason "loop fixed" --actor you \
   <<< "I confirm the cause is fixed and it is safe to resume"
 ```
 
+### Rows left reserved
+
+A worker that stops mid-call (killed, out of memory, its host lost) leaves its attempt's
+ledger row `reserved` at the worst case, and nothing settles it later. It keeps counting
+against the monthly cap as spend in flight, so a month can refuse calls
+(`no_model_available`, with `monthly_cap_exceeded` in the trail) while `status` reads
+CLEAR; `status` shows the amount as `in_flight_usd`. Rows older than any call can last
+(the provider timeout plus the statement timeouts; one hour here, illustrative) are such
+rows:
+
+```sql
+SELECT request_id, provider, model, cost_usd, occurred_at
+FROM llm_cost_ledger
+WHERE state = 'reserved' AND occurred_at < now() - interval '1 hour';
+
+-- Billing unknown: keep the worst case, now as spend rather than in flight.
+UPDATE llm_cost_ledger SET state = 'estimated', recorded_at = now()
+WHERE state = 'reserved' AND occurred_at < now() - interval '1 hour';
+```
+
+Release a row at zero (`state = 'released', cost_usd = 0`) only when the provider's own
+usage records show it billed nothing. A trigger keeps the monthly totals in step with
+either update.
+
 ## Design decisions and trade-offs
 
 Each decision has an ADR in [`docs/adr`](docs/adr).
@@ -360,14 +390,14 @@ Each decision has an ADR in [`docs/adr`](docs/adr).
   under a lock on the month's totals, so concurrent calls cannot pass the monthly cap
   together. The row is settled to the exact cost, released at zero when the call
   certainly was not billed, or kept at the worst case when billing is unknown (a
-  timeout, a dropped connection, a cancelled call): totals can over-count, never
-  under-count. A lost daily counter is rebuilt from the ledger. When settled spend leaves
-  no room for any model, a flag engages that survives a Redis flush, and only an operator
-  clears it. The locked transaction also reads the flag's durable row, so an engage whose
-  Redis write failed, or one made under another key prefix, still refuses. A request id
-  is billed once. Trade-off: Postgres is on every call's path
-  (one locked transaction before the call, one update after), so an unreachable ledger
-  refuses calls.
+  timeout, a dropped connection, a call cancelled while the provider ran): totals can
+  over-count, never under-count. A lost daily counter is rebuilt from the ledger,
+  counting each attempt in flight once. When settled spend leaves no room for any model,
+  a flag engages that survives a Redis flush, and only an operator clears it. The locked
+  transaction also reads the flag's durable row, so an engage whose Redis write failed,
+  or one made under another key prefix, still refuses. A request id is billed once.
+  Trade-off: Postgres is on every call's path (one locked transaction before the call,
+  one update after), so an unreachable ledger refuses calls.
 - **Fail-closed kill switch** ([0003](docs/adr/0003-fail-closed-kill-switch.md)). An
   unknown, missing or unreadable state reads as HALT. Engage writes Redis first, so it
   takes effect immediately; clear writes Postgres first, so the decision is on record

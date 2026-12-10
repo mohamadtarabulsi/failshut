@@ -9,11 +9,15 @@ After the call, the reservation is settled down to the actual cost. On a failure
 provider certainly did not bill for, it is released. On a timeout (the provider may
 have billed), it is kept: the counter may over-state spend, never under-state it.
 
-Redis can lose a counter (a restart without persistence, a failover, a flush). Given the
-ledger, a missing counter is rebuilt from the day's ledger rows before anything is
-reserved against it, so losing Redis does not hand out a second day's budget. Settling
-never creates a missing counter; the next reservation rebuilds it. Without a ledger a
-lost counter restarts at zero, which the constructor's docstring states.
+Redis can lose a counter (a restart without persistence, a failover, a flush), and a new
+UTC day starts without one. Given the ledger, a missing counter is rebuilt from the day's
+ledger rows before anything is reserved against it, so losing Redis does not hand out a
+second day's budget. The gateway writes each attempt's ledger row before it reserves, so
+the rows can include attempts that have not reserved yet: the rebuilt counter records
+which (see :class:`~failclosed.core.redis_atomic.CappedCounter`), and their reservations
+then add nothing, so each attempt is counted once however many calls are in flight.
+Settling never creates a missing counter; the next reservation rebuilds it. Without a
+ledger a lost counter restarts at zero, which the constructor's docstring states.
 
 If Redis or the ledger cannot be read the call is refused. An unknown provider has no
 budget and is refused too.
@@ -34,6 +38,7 @@ from failclosed.core.db import DB_ERRORS
 from failclosed.core.decimal_money import micros_to_usd, to_non_negative_money, usd_to_micros
 from failclosed.core.redis_atomic import CappedCounter, CounterUnavailableError
 from failclosed.llm.errors import DailyCapReachedError, DailyCapUnavailableError
+from failclosed.llm.ledger import DayPosition
 
 logger = structlog.get_logger(__name__)
 
@@ -44,8 +49,8 @@ MIN_COUNTER_TTL_S = 25 * 3600
 class DayTotals(Protocol):
     """The durable record a lost counter is rebuilt from (the cost ledger)."""
 
-    async def day_total(self, provider: str, at: datetime) -> Decimal:
-        """Committed spend for ``provider`` on the UTC day containing ``at``."""
+    async def day_position(self, provider: str, at: datetime) -> DayPosition:
+        """Committed spend for ``provider`` on the UTC day containing ``at``, and its attempts in flight."""
         ...
 
 
@@ -96,15 +101,18 @@ class DailyCap:
         return f"{self._prefix}:dailycap:{provider}:{day}"
 
     async def reserve(
-        self, provider: str, worst_case_usd: Decimal, *, already_in_ledger: bool = False
+        self, provider: str, worst_case_usd: Decimal, *, attempt: str | None = None
     ) -> Reservation:
         """Hold ``worst_case_usd`` against today's counter, or refuse.
 
         Args:
             provider: Provider name.
             worst_case_usd: Upper bound on the call's cost.
-            already_in_ledger: The call's own ledger row (at this worst case) is already
-                written, so a rebuild from the ledger must not count it twice.
+            attempt: The key of the call's own ledger row, already written at this worst
+                case (:attr:`~failclosed.llm.ledger.LedgerHold.attempt`). A counter rebuilt
+                from rows that include it counts it already, so this reservation adds
+                nothing for it. A refusal takes it back out of such a counter; after any
+                other failure, release the row and call :meth:`withdraw`.
 
         Returns:
             The reservation to settle or release later.
@@ -120,10 +128,10 @@ class DailyCap:
         micros = usd_to_micros(worst_case_usd)
         rebuild = self._ledger is not None
         try:
-            result = await self._counter.reserve(key, micros, cap, require_existing=rebuild)
+            result = await self._counter.reserve(key, micros, cap, require_existing=rebuild, member=attempt)
             if result.missing:
-                await self._rebuild(provider, key, micros if already_in_ledger else 0)
-                result = await self._counter.reserve(key, micros, cap, require_existing=True)
+                await self._rebuild(provider, key)
+                result = await self._counter.reserve(key, micros, cap, require_existing=True, member=attempt)
         except CounterUnavailableError as exc:
             logger.critical("daily_cap.unavailable_refusing", provider=provider, error=str(exc))
             raise DailyCapUnavailableError(f"daily cap counter for {provider!r} unreadable") from exc
@@ -136,17 +144,37 @@ class DailyCap:
             )
         return Reservation(provider=provider, key=key, micros=micros)
 
-    async def _rebuild(self, provider: str, key: str, own_micros: int) -> None:
+    async def _rebuild(self, provider: str, key: str) -> None:
         if self._ledger is None:
             raise CounterUnavailableError(f"{key!r} is missing and there is no ledger to rebuild it from")
         try:
-            total = await self._ledger.day_total(provider, self._clock.now())
+            day = await self._ledger.day_position(provider, self._clock.now())
         except DB_ERRORS as exc:
-            logger.critical("daily_cap.rebuild_unreadable_refusing", provider=provider, error=str(exc))
+            logger.critical("daily_cap.rebuild_unreadable_refusing", provider=provider, error=repr(exc))
             raise CounterUnavailableError(f"ledger unreadable while rebuilding {key!r}") from exc
-        seed = max(0, usd_to_micros(total) - own_micros)
-        if await self._counter.seed(key, seed):
-            _log_seeded(provider, seed)
+        seed = day.committed_micros
+        if await self._counter.seed(key, seed, counted=sorted(day.in_flight)):
+            _log_seeded(provider, seed, day)
+
+    async def withdraw(self, provider: str, worst_case_usd: Decimal, *, attempt: str) -> None:
+        """Take back an attempt that will never hold a reservation, if a rebuild counted it.
+
+        Call it when :meth:`reserve` raised (or never ran) for an attempt whose ledger row
+        was written: a counter rebuilt meanwhile may count that row, and nothing else would
+        take it out again. A failure here leaves the counter higher, which only makes the
+        cap stricter, so it is logged rather than raised.
+
+        Args:
+            provider: Provider name.
+            worst_case_usd: The attempt's worst case, as given to :meth:`reserve`.
+            attempt: The attempt's key, as given to :meth:`reserve`.
+        """
+        if provider not in self._caps:
+            return
+        try:
+            await self._counter.withdraw(self._key(provider), attempt, usd_to_micros(worst_case_usd))
+        except CounterUnavailableError as exc:
+            logger.error("daily_cap.withdraw_failed", provider=provider, error=str(exc))
 
     async def settle(self, reservation: Reservation, actual_usd: Decimal) -> None:
         """Adjust a reservation to the call's actual cost.
@@ -196,13 +224,22 @@ class DailyCap:
             raise DailyCapUnavailableError(str(exc)) from exc
 
 
-def _log_seeded(provider: str, seed_micros: int) -> None:
+def _log_seeded(provider: str, seed_micros: int, day: DayPosition) -> None:
     """Log a counter seeded from the ledger: routine for a new day, a warning after a loss."""
-    if seed_micros:
-        # Spend today but no counter: Redis lost it mid-day (flush, restart, failover).
+    if day.settled_rows:
+        # Calls settled today, so a counter existed: Redis lost it (flush, restart, failover).
         logger.warning(
-            "daily_cap.rebuilt_from_ledger", provider=provider, spent_usd=str(micros_to_usd(seed_micros))
+            "daily_cap.rebuilt_from_ledger",
+            provider=provider,
+            spent_usd=str(micros_to_usd(seed_micros)),
+            in_flight=len(day.in_flight),
         )
     else:
-        # The first call of the UTC day (or the first ever): nothing was lost.
-        logger.info("daily_cap.counter_started", provider=provider)
+        # The first calls of the UTC day (or the first ever): nothing was lost. Calls that
+        # started at the same moment are already in the ledger, and counted once.
+        logger.info(
+            "daily_cap.counter_started",
+            provider=provider,
+            spent_usd=str(micros_to_usd(seed_micros)),
+            in_flight=len(day.in_flight),
+        )

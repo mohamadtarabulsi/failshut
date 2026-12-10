@@ -29,7 +29,7 @@ from demo.serve_gateway import build_app
 from failclosed.cli import spend_cap as cli
 from failclosed.core.db import SingleConnectionSource
 from failclosed.core.settings import Settings
-from failclosed.llm.ledger import CostLedger, LedgerEntry
+from failclosed.llm.ledger import CostLedger, LedgerEntry, LedgerState
 from failclosed.llm.providers.fake import FakeProvider
 from failclosed.llm.spend_cap import SpendCapGuard
 from failclosed.llm.stack import create_gateway
@@ -330,6 +330,50 @@ async def test_clear_is_refused_while_spend_is_at_the_cap_until_the_cap_is_raise
         events[1][2]
         == f"month-to-date spend ${cap} is at or above the cap ${cap} (stated reason: budget reviewed)"
     )
+
+
+async def test_status_shows_spend_in_flight_and_says_when_it_fills_the_cap(
+    flag: Flag, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A row left reserved (its worker stopped mid-call) crowds out every call while the flag is CLEAR."""
+    request_id = f"cli-{uuid.uuid4().hex}"
+    held = Decimal("2.50000000")  # illustrative, not production; eight places, as the ledger keeps them
+    conn = await _connect()
+    try:
+        ledger = CostLedger(SingleConnectionSource(conn), timeout_s=5)
+        before = await ledger.month_position(datetime.now(UTC))
+        await ledger.record(
+            LedgerEntry(
+                request_id,
+                "provider-a",
+                "model-large",
+                "standard",
+                Usage(input_tokens=1, output_tokens=1),
+                held,
+                datetime.now(UTC),
+                state=LedgerState.RESERVED,
+            )
+        )
+        # Settled spend alone is under the cap; with the reserved row nothing fits.
+        monkeypatch.setenv("FAILCLOSED_GLOBAL_MONTHLY_CAP_USD", str(before.committed_usd + held))
+        code, out, err = await _cli(monkeypatch, capsys, ["--scope", flag.scope, "--custom-scope", "status"])
+        await conn.execute(
+            "UPDATE llm_cost_ledger SET state = 'released', cost_usd = 0 WHERE request_id = $1", request_id
+        )
+        _, released, _ = await _cli(monkeypatch, capsys, ["--scope", flag.scope, "--custom-scope", "status"])
+    finally:
+        await conn.execute("DELETE FROM llm_cost_ledger WHERE request_id = $1", request_id)
+        await conn.close(timeout=CONNECT_TIMEOUT_S)
+    assert code == 0
+    status = json.loads(out)
+    assert (status["state"], status["at_or_over_cap"]) == ("CLEAR", False)
+    assert Decimal(status["month_to_date_usd"]) == before.spent_usd
+    assert Decimal(status["in_flight_usd"]) == before.reserved_usd + held
+    assert f"attempts still reserved hold ${before.reserved_usd + held:f} at their worst case" in err
+    assert "'Rows left reserved' in the README" in err
+    in_flight = json.loads(released)["in_flight_usd"]
+    assert Decimal(in_flight) == before.reserved_usd
+    assert "E" not in in_flight, "plain decimal notation, even for a total that fell back to zero"
 
 
 async def test_status_never_reads_clear_when_state_is_unreachable(

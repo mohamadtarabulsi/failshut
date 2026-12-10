@@ -40,7 +40,7 @@ from failclosed.core.clock import Clock, SystemClock
 from failclosed.core.db import DB_ERRORS, ConnectionSource
 from failclosed.core.decimal_money import to_non_negative_money
 from failclosed.llm.errors import SpendCapEngagedError, SpendFlagUnavailableError
-from failclosed.llm.ledger import CostLedger
+from failclosed.llm.ledger import CostLedger, MonthPosition
 
 logger = structlog.get_logger(__name__)
 
@@ -150,7 +150,7 @@ class SpendCapGuard:
         try:
             await self._write_durable(engaged=True, reason=reason, actor=actor)
         except DB_ERRORS as exc:
-            logger.critical("spend_cap.durable_engage_still_pending", scope=self._scope, error=str(exc))
+            logger.critical("spend_cap.durable_engage_still_pending", scope=self._scope, error=repr(exc))
             return False
         self._durable_pending = None
         logger.warning("spend_cap.durable_engage_recorded", scope=self._scope, reason=reason, actor=actor)
@@ -193,7 +193,7 @@ class SpendCapGuard:
         try:
             await self._write_durable(engaged=True, reason=reason, actor=actor)
         except DB_ERRORS as exc:
-            logger.critical("spend_cap.durable_engage_failed", scope=self._scope, error=str(exc))
+            logger.critical("spend_cap.durable_engage_failed", scope=self._scope, error=repr(exc))
             failures.append(f"postgres ({type(exc).__name__})")
             self._durable_pending = (reason, actor)
         else:
@@ -253,6 +253,14 @@ class SpendCapGuard:
         """
         return await self._ledger.month_total(self._clock.now())
 
+    async def month_position(self) -> MonthPosition:
+        """Read this month's running totals: settled spend, and attempts still reserved.
+
+        Returns:
+            Spent and in-flight totals.
+        """
+        return await self._ledger.month_position(self._clock.now())
+
     async def record_refused_clear(self, *, operator: str, reason: str, cause: str) -> bool:
         """Append a ``clear_refused`` event. Best effort: the refusal stands either way.
 
@@ -269,7 +277,7 @@ class SpendCapGuard:
             async with self._db.acquire() as conn:
                 await self._event(conn, CLEAR_REFUSED, actor=operator.strip() or "-", reason=recorded_reason)
         except DB_ERRORS as exc:
-            logger.critical("spend_cap.refused_clear_unaudited", scope=self._scope, error=str(exc))
+            logger.critical("spend_cap.refused_clear_unaudited", scope=self._scope, error=repr(exc))
             return False
         logger.warning("spend_cap.clear_refused", scope=self._scope, operator=operator, cause=cause)
         return True
@@ -294,7 +302,7 @@ class SpendCapGuard:
                     "SELECT engaged FROM spend_cap_flags WHERE scope = $1", self._scope, timeout=self._timeout
                 )
         except DB_ERRORS as exc:
-            logger.critical("spend_cap.durable_unreadable_refusing", scope=self._scope, error=str(exc))
+            logger.critical("spend_cap.durable_unreadable_refusing", scope=self._scope, error=repr(exc))
             raise SpendFlagUnavailableError("spend flag missing in Redis and unreadable in Postgres") from exc
         state = ENGAGED if engaged else CLEAR
         try:

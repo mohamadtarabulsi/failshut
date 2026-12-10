@@ -40,7 +40,7 @@ from decimal import Decimal
 from enum import StrEnum
 
 from failclosed.core.db import ConnectionSource
-from failclosed.core.decimal_money import to_non_negative_money
+from failclosed.core.decimal_money import MICROS_PER_USD, to_non_negative_money
 from failclosed.llm.errors import DuplicateRequestError, MonthlyCapReachedError, SpendCapEngagedError
 from failclosed.llm.types import Usage
 
@@ -69,6 +69,19 @@ class LedgerEntry:
     call_id: uuid.UUID | None = None
 
 
+def attempt_key(call_id: uuid.UUID, model: str) -> str:
+    """Name one attempt of a gateway call: its call id and its model.
+
+    Args:
+        call_id: The gateway call.
+        model: The model the attempt asks.
+
+    Returns:
+        The key, as :attr:`LedgerHold.attempt` and :attr:`DayPosition.in_flight` give it.
+    """
+    return f"{call_id}:{model}"
+
+
 @dataclass(frozen=True)
 class LedgerHold:
     """A ``reserved`` row: the handle the gateway settles, estimates or releases."""
@@ -79,6 +92,11 @@ class LedgerHold:
     call_id: uuid.UUID
     worst_case_usd: Decimal
     occurred_at: datetime
+
+    @property
+    def attempt(self) -> str:
+        """The attempt's key (see :func:`attempt_key`)."""
+        return attempt_key(self.call_id, self.model)
 
 
 @dataclass(frozen=True)
@@ -94,6 +112,19 @@ class MonthPosition:
     def committed_usd(self) -> Decimal:
         """Everything the month must be able to pay for."""
         return self.spent_usd + self.reserved_usd
+
+
+@dataclass(frozen=True)
+class DayPosition:
+    """One provider's ledger rows for a UTC day: what a lost daily counter is rebuilt from."""
+
+    committed_micros: int
+    """Reserved, billed and estimated rows, each rounded up to whole micro-dollars as a daily
+    counter holds it: everything the day must pay for."""
+    in_flight: frozenset[str]
+    """Keys (see :func:`attempt_key`) of the rows still ``reserved``, counted at their worst case."""
+    settled_rows: int
+    """Rows already billed or estimated."""
 
 
 def month_bounds(at: datetime) -> tuple[datetime, datetime]:
@@ -408,8 +439,6 @@ class CostLedger:
     async def day_total(self, provider: str, at: datetime) -> Decimal:
         """Sum one provider's committed spend (reserved, billed, estimated) for a UTC day.
 
-        This is what a lost daily counter is rebuilt from.
-
         Args:
             provider: Provider name.
             at: Any time in the day.
@@ -430,3 +459,47 @@ class CostLedger:
                 timeout=self._timeout,
             )
         return to_non_negative_money(Decimal(str(total)))
+
+    async def day_position(self, provider: str, at: datetime) -> DayPosition:
+        """Read one provider's rows for the UTC day containing ``at``, as one snapshot.
+
+        This is what a lost daily counter is rebuilt from: the committed total, and which
+        of the attempts in it are still in flight (so that their own reservations on the
+        rebuilt counter do not count them a second time).
+
+        Args:
+            provider: Provider name.
+            at: Any time in the day.
+
+        Returns:
+            The day's committed total in micro-dollars, its attempts in flight and how many
+            rows settled.
+        """
+        start, end = day_bounds(at)
+        async with self._db.acquire() as conn:
+            row = await conn.fetchrow(
+                """
+                SELECT COALESCE(SUM(CEIL(cost_usd * $5::numeric)), 0)::bigint AS committed,
+                       COUNT(*) FILTER (WHERE state = ANY($4::text[])) AS settled,
+                       COALESCE(
+                           array_agg(call_id::text || ':' || model)
+                               FILTER (WHERE state = 'reserved' AND call_id IS NOT NULL),
+                           '{}'
+                       ) AS in_flight
+                FROM llm_cost_ledger
+                WHERE provider = $1 AND occurred_at >= $2 AND occurred_at < $3
+                """,
+                provider,
+                start,
+                end,
+                _SETTLED,
+                MICROS_PER_USD,
+                timeout=self._timeout,
+            )
+        if row is None:  # an aggregate always returns a row; refuse rather than guess
+            raise RuntimeError(f"day position for {provider!r} unreadable")
+        return DayPosition(
+            committed_micros=int(row["committed"]),
+            in_flight=frozenset(row["in_flight"]),
+            settled_rows=int(row["settled"]),
+        )

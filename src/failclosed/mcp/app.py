@@ -82,16 +82,21 @@ async def create_mcp_app(
     """
     settings.require("database_url", "redis_url")
     verifier = await verifier_from_settings(settings)
-    pool = await create_pool(
-        settings.database_url,
-        connect_timeout_s=settings.db_connect_timeout_s,
-        statement_timeout_s=settings.db_statement_timeout_s,
-    )
+    # The Redis client first: it connects lazily, so a malformed URL fails here, before a pool is open.
     redis = make_redis(
         settings.redis_url,
         socket_timeout_s=settings.redis_socket_timeout_s,
         connect_timeout_s=settings.redis_connect_timeout_s,
     )
+    try:
+        pool = await create_pool(
+            settings.database_url,
+            connect_timeout_s=settings.db_connect_timeout_s,
+            statement_timeout_s=settings.db_statement_timeout_s,
+        )
+    except BaseException:
+        await redis.aclose()
+        raise
     try:
         app = _wire(
             settings,

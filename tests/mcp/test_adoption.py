@@ -39,7 +39,7 @@ from failclosed.mcp.keys import KeyPair, generate_keypair
 from failclosed.mcp.repository import TenantRepository
 from failclosed.mcp.tenancy import current_tenant
 from failclosed.mcp.tools import TOOLS, ToolDeps, ToolOutput, ToolSpec
-from tests.conftest import REDIS_URL
+from tests.conftest import REDIS_URL, backends
 from tests.mcp.harness import AUDIENCE, BODY_CAP, ISSUER, TENANT_A, running_server, seed_tenants
 
 
@@ -385,6 +385,24 @@ async def test_create_mcp_app_refuses_settings_that_do_not_name_both_stores(
     monkeypatch.setattr("failclosed.mcp.app.create_pool", no_connection)
     with pytest.raises(MissingSettingError, match="FAILCLOSED_DATABASE_URL, FAILCLOSED_REDIS_URL"):
         await create_mcp_app(Settings(mcp_jwks_url="http://localhost:1/jwks"), market=SyntheticMarket())
+
+
+async def test_create_mcp_app_with_a_malformed_redis_url_leaves_no_pool_open(
+    tmp_path: Path, scratch_database: str
+) -> None:
+    path = tmp_path / "issuer.pub.pem"
+    path.write_bytes(generate_keypair().public_pem)
+    settings = Settings(
+        database_url=scratch_database,
+        redis_url="localhost:6379/1",  # no scheme
+        mcp_public_key_file=str(path),
+        mcp_issuer=ISSUER,
+        mcp_audience=AUDIENCE,
+    )
+    for _ in range(3):  # a service that retries its start-up
+        with pytest.raises(ValueError, match="scheme"):
+            await create_mcp_app(settings, market=SyntheticMarket())
+    assert await backends(scratch_database) == 0, "no Postgres connection outlives a failed start"
 
 
 def test_cash_and_marks_are_plain_decimal_text() -> None:

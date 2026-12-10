@@ -15,7 +15,7 @@ from failclosed.llm.pricing import ModelPrice
 from failclosed.llm.router import ModelSpec
 from failclosed.llm.stack import GatewayLimits, build_gateway, create_gateway
 from failclosed.llm.types import LLMRequest, Message, ProviderRequest, ProviderResponse, Usage
-from tests.conftest import REDIS_URL
+from tests.conftest import REDIS_URL, backends
 
 PRICE = ModelPrice(
     input_per_mtok=Decimal("1"),
@@ -155,3 +155,13 @@ async def test_create_gateway_wires_limits_telemetry_and_budgets_from_settings(
         await redis.delete(*[key async for key in redis.scan_iter(match=f"{key_prefix}:*")])
     finally:
         await redis.aclose()
+
+
+async def test_create_gateway_with_a_malformed_redis_url_leaves_no_pool_open(scratch_database: str) -> None:
+    settings = Settings(database_url=scratch_database, redis_url="localhost:6379/1")  # no scheme
+    for _ in range(3):  # a service that retries its start-up
+        with pytest.raises(ValueError, match="scheme"):
+            await create_gateway(
+                settings, providers=[EchoProvider("p1"), EchoProvider("p2")], models=MODELS, tiers=TIERS
+            )
+    assert await backends(scratch_database) == 0, "no Postgres connection outlives a failed start"

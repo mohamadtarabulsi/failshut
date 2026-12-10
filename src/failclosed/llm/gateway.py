@@ -19,7 +19,15 @@ the monthly cap. If it cannot be written, the call is not made: money never move
 without a row that counts it. After the call the row is settled to the exact cost of the
 usage the provider reported (a success, or a billed refusal), released at zero (a failure
 the provider certainly did not bill), or kept at the worst case as estimated (a timeout,
-a dropped connection, a broken reply). A cancelled call keeps its row at the worst case.
+a dropped connection, a broken reply). A call cancelled while the provider runs keeps its
+row at the worst case, as estimated.
+
+Cancelling the caller never interrupts the bookkeeping. The steps before the provider call
+(the ledger row, the daily reservation, the flag re-check) and the settling after it run
+as their own task: a caller cancelled during the first is undone (the row released, the
+reservation returned) once it finishes, and the second finishes on its own. A cancel
+scope that cancels again at every await (as anyio's does) cannot leave a row ``reserved``.
+Call :meth:`Gateway.drain` before closing the pool, so this work is not cut off.
 
 A request id is used once: a later call with the same id is refused before any provider
 is called, so a retried or replayed request cannot bill twice.
@@ -39,7 +47,7 @@ import uuid
 from collections.abc import Coroutine, Mapping
 from dataclasses import dataclass
 from decimal import Decimal
-from typing import Any
+from typing import Any, TypeVar
 
 import structlog
 
@@ -76,6 +84,8 @@ from failclosed.llm.types import (
 )
 
 logger = structlog.get_logger(__name__)
+
+_T = TypeVar("_T")
 
 _TIMEOUT_GRACE_S = 1.0
 _PER_MESSAGE_TOKEN_OVERHEAD = 8
@@ -158,8 +168,9 @@ class Gateway:
         self._timeout = provider_timeout_s
         self._budgets = budgets
         self._clock = clock or SystemClock()
-        # Ledger updates that outlive a cancelled caller; held so they are not collected.
-        self._background: set[asyncio.Task[None]] = set()
+        # Bookkeeping tasks (see _run_to_end), held until they finish so none is collected
+        # or cut off: drain() waits for the ones that outlived a cancelled caller.
+        self._background: set[asyncio.Task[Any]] = set()
 
     async def complete(self, request: LLMRequest) -> GatewayResponse:
         """Run one call through the pipeline.
@@ -237,41 +248,36 @@ class Gateway:
         )
         breaker = self._breakers.get(spec.name)
         permit = breaker.acquire()
+        admission = self._spawn(self._admit(spec, prepared, worst, bound))
         try:
-            hold = await self._reserve_ledger(spec, prepared, worst, bound)
-        except BaseException:
+            await asyncio.wait({admission})
+        except asyncio.CancelledError:
+            # The caller gave up while the attempt was being admitted: once admission ends,
+            # return what it holds. The provider is never called.
             breaker.release(permit)
+            await self._run_to_end(self._undo_admission(admission))
             raise
         try:
-            reservation = await self._daily_cap.reserve(spec.provider, worst, already_in_ledger=True)
+            hold, reservation = admission.result()
         except BaseException:
             breaker.release(permit)
-            await self._ledger_write(self._ledger.release(hold), hold)
-            raise
-        try:
-            # The last gate before money moves: a flag set by another worker meanwhile stops it.
-            await self._spend_cap.check()
-        except BaseException:
-            breaker.release(permit)
-            await self._daily_cap.release(reservation)
-            await self._ledger_write(self._ledger.release(hold), hold)
             raise
         # From here money may move: the ledger row and the daily reservation already count it.
         try:
             response = await self._call_provider(provider, provider_request, breaker, permit)
         except ProviderError as exc:
-            await self._close_failed(spec, prepared, hold, reservation, exc)
+            await self._run_to_end(self._close_failed(spec, prepared, hold, reservation, exc))
             raise
         except Exception:
             # A provider broke its contract: billing is unknown, keep the worst case.
-            await self._estimate(hold, prepared)
+            await self._run_to_end(self._estimate(hold, prepared))
             raise
         except asyncio.CancelledError:
-            await self._estimate_while_cancelled(hold, prepared)
+            await self._run_to_end(self._estimate(hold, prepared))
             raise
         attempts.append((spec.name, "ok"))
         cost = cost_usd(spec.price, response.usage)
-        await self._settle(hold, reservation, response.usage, cost, prepared)
+        await self._run_to_end(self._settle(hold, reservation, response.usage, cost, prepared))
         return GatewayResponse(
             request_id=prepared.request.request_id,
             tier=prepared.request.tier,
@@ -284,6 +290,46 @@ class Gateway:
             pii_redactions=prepared.redactions,
             attempts=tuple(attempts),
         )
+
+    async def _admit(
+        self, spec: ModelSpec, prepared: _Prepared, worst: Decimal, bound: int
+    ) -> tuple[LedgerHold, Reservation]:
+        """Ledger row, daily reservation, flag re-check; a step that fails undoes the ones before it."""
+        hold = await self._reserve_ledger(spec, prepared, worst, bound)
+        try:
+            reservation = await self._daily_cap.reserve(spec.provider, worst, attempt=hold.attempt)
+        except DailyCapReachedError:
+            # A refusal takes the attempt out of a rebuilt counter itself.
+            await self._ledger_write(self._ledger.release(hold), hold)
+            raise
+        except BaseException:
+            await self._ledger_write(self._ledger.release(hold), hold)
+            # A counter rebuilt while the row was reserved may count it: take it back out,
+            # after the release so that no later rebuild counts it again. In the background,
+            # so the refusal does not wait on a Redis that may be down.
+            withdraw = self._spawn(self._daily_cap.withdraw(spec.provider, worst, attempt=hold.attempt))
+            withdraw.add_done_callback(_log_abandoned_failure)
+            raise
+        try:
+            # The last gate before money moves: a flag set by another worker meanwhile stops it.
+            await self._spend_cap.check()
+        except BaseException:
+            await self._release(hold, reservation)
+            raise
+        return hold, reservation
+
+    async def _undo_admission(self, admission: asyncio.Task[tuple[LedgerHold, Reservation]]) -> None:
+        """Wait for an admission whose caller was cancelled; release what it reserved."""
+        try:
+            hold, reservation = await admission
+        except (Exception, asyncio.CancelledError):  # noqa: BLE001 - its own steps undid it
+            return  # it reserved nothing, or undid what it had reserved
+        await self._release(hold, reservation)
+
+    async def _release(self, hold: LedgerHold, reservation: Reservation) -> None:
+        """The provider certainly did not bill: return the daily reservation, release the row at zero."""
+        await self._daily_cap.release(reservation)
+        await self._ledger_write(self._ledger.release(hold), hold)
 
     async def _reserve_ledger(
         self, spec: ModelSpec, prepared: _Prepared, worst: Decimal, bound: int
@@ -313,7 +359,7 @@ class Gateway:
             raise
         except DB_ERRORS as exc:
             logger.critical(
-                "gateway.ledger_unavailable_refusing", request_id=prepared.request.request_id, error=str(exc)
+                "gateway.ledger_unavailable_refusing", request_id=prepared.request.request_id, error=repr(exc)
             )
             raise LedgerUnavailableError("the ledger row could not be written: the call is not made") from exc
 
@@ -331,8 +377,7 @@ class Gateway:
         elif exc.billing_ambiguous:
             await self._estimate(hold, prepared)
         else:
-            await self._daily_cap.release(reservation)
-            await self._ledger_write(self._ledger.release(hold), hold)
+            await self._release(hold, reservation)
 
     async def _settle(
         self, hold: LedgerHold, reservation: Reservation, usage: Usage, cost: Decimal, prepared: _Prepared
@@ -361,24 +406,40 @@ class Gateway:
                 request_id=hold.request_id,
                 model=hold.model,
                 held_usd=str(hold.worst_case_usd),
-                error=str(exc),
+                error=repr(exc),
             )
             return False
         return True
 
-    async def _estimate_while_cancelled(self, hold: LedgerHold, prepared: _Prepared) -> None:
-        """Mark ``hold`` estimated even though the calling task is being cancelled.
-
-        The row already counts the worst case, so this only records why. It runs as its
-        own task, so a second cancellation of the caller does not abandon it.
-        """
-        task = asyncio.ensure_future(self._estimate(hold, prepared))
+    def _spawn(self, work: Coroutine[Any, Any, _T]) -> asyncio.Task[_T]:
+        """Run ``work`` as its own task, held until it finishes."""
+        task = asyncio.ensure_future(work)
         self._background.add(task)
-        task.add_done_callback(self._background_done)
-        await asyncio.wait({task})
+        task.add_done_callback(self._background.discard)
+        return task
+
+    async def _run_to_end(self, work: Coroutine[Any, Any, _T]) -> _T:
+        """Run money bookkeeping that cancelling the caller cannot interrupt.
+
+        The caller waits for it. A caller cancelled meanwhile stops waiting, and the work
+        carries on (:meth:`drain` waits for it); if it then fails, the failure is logged,
+        since no caller is left to see it.
+
+        Returns:
+            What ``work`` returns.
+        """
+        task = self._spawn(work)
+        try:
+            await asyncio.wait({task})
+        except asyncio.CancelledError:
+            task.add_done_callback(_log_abandoned_failure)
+            raise
+        return task.result()
 
     async def drain(self, *, timeout_s: float = 5.0) -> bool:
-        """Wait for ledger updates that outlived their callers; call before closing the pool.
+        """Wait for the ledger and counter updates still running; call before closing the pool.
+
+        Some may have outlived a caller that was cancelled; they still need the pool.
 
         Args:
             timeout_s: Longest wait.
@@ -393,11 +454,6 @@ class Gateway:
                 logger.critical("gateway.ledger_updates_abandoned", pending=len(still))
                 return False
         return True
-
-    def _background_done(self, task: asyncio.Task[None]) -> None:
-        self._background.discard(task)
-        if not task.cancelled() and task.exception() is not None:
-            logger.critical("gateway.background_update_failed", error=repr(task.exception()))
 
     async def _call_provider(
         self, provider: Provider, request: ProviderRequest, breaker: CircuitBreaker, permit: Permit
@@ -430,5 +486,11 @@ class Gateway:
         try:
             await self._spend_cap.evaluate()
         except DB_ERRORS as exc:
-            logger.critical("gateway.spend_evaluation_failed", error=str(exc))
+            logger.critical("gateway.spend_evaluation_failed", error=repr(exc))
             await self._spend_cap.engage(reason="spend cap could not be evaluated", actor="gateway")
+
+
+def _log_abandoned_failure(task: asyncio.Task[Any]) -> None:
+    """Log the failure of bookkeeping whose caller was cancelled before it finished."""
+    if not task.cancelled() and task.exception() is not None:
+        logger.critical("gateway.background_update_failed", error=repr(task.exception()))

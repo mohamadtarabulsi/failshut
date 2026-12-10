@@ -4,7 +4,9 @@ import asyncio
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from decimal import Decimal
+from typing import Any
 
+import anyio
 import asyncpg
 import pytest
 import redis.asyncio as aioredis
@@ -13,10 +15,13 @@ from structlog.testing import capture_logs
 
 from failclosed.core.clock import ManualClock
 from failclosed.core.db import SingleConnectionSource
+from failclosed.core.decimal_money import usd_to_micros
 from failclosed.llm.budgets import BudgetAlert
 from failclosed.llm.circuit_breaker import BreakerState
+from failclosed.llm.daily_cap import Reservation
 from failclosed.llm.errors import (
     CacheGuardError,
+    DailyCapUnavailableError,
     DuplicateRequestError,
     LedgerUnavailableError,
     NoModelAvailableError,
@@ -26,9 +31,15 @@ from failclosed.llm.errors import (
     SpendCapEngagedError,
     UnknownTierError,
 )
-from failclosed.llm.ledger import CostLedger
+from failclosed.llm.ledger import CostLedger, LedgerHold
 from failclosed.llm.pricing import LongContextPrice, ModelPrice, cost_usd
-from failclosed.llm.providers.fake import FakeFailure, FakeHang, FakeReply
+from failclosed.llm.providers.fake import (
+    FakeFailure,
+    FakeHang,
+    FakeReply,
+    estimate_tokens,
+    request_input_tokens,
+)
 from failclosed.llm.spend_cap import CLEAR, SpendCapGuard
 from failclosed.llm.types import LLMRequest, Usage
 from tests.llm.stack import PRICE, ask, build_stack
@@ -334,7 +345,7 @@ async def test_flag_set_mid_pipeline_stops_the_call_and_releases_the_reservation
     stack = build_stack(*infra)
     original = stack.daily_cap.reserve
 
-    async def reserve_then_another_worker_engages(provider: str, worst: Decimal, **kwargs: bool):  # type: ignore[no-untyped-def]
+    async def reserve_then_another_worker_engages(provider: str, worst: Decimal, **kwargs: str | None):  # type: ignore[no-untyped-def]
         held = await original(provider, worst, **kwargs)
         await stack.spend_cap.engage(reason="another worker tripped the cap", actor="worker-2")
         return held
@@ -350,9 +361,12 @@ async def test_flag_set_mid_pipeline_stops_the_call_and_releases_the_reservation
 
 
 class BrokenSource:
+    def __init__(self, error: Exception | None = None) -> None:
+        self._error = error or OSError("ledger database unreachable")
+
     @asynccontextmanager
     async def acquire(self) -> AsyncIterator[asyncpg.Connection]:
-        raise OSError("ledger database unreachable")
+        raise self._error
         yield  # pragma: no cover
 
 
@@ -492,6 +506,150 @@ async def test_a_daily_counter_lost_mid_day_is_rebuilt_from_the_ledger(
     assert response.attempts[0] == ("model-a", "daily_cap_exceeded"), "losing Redis did not re-arm the cap"
     assert len(stack.primary.calls) == served_by_a
     assert await stack.daily_cap.spent_usd("primary") == spent
+
+
+DAY_MICROS = (
+    "SELECT COALESCE(SUM(CEIL(cost_usd * 1000000)), 0)::bigint FROM llm_cost_ledger WHERE provider = $1"
+)
+
+
+async def test_a_burst_at_the_start_of_a_day_counts_each_attempt_once(
+    infra: Fixtures, db_conn: asyncpg.Connection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Every row is written before any reservation, so the new counter starts from rows in flight."""
+    stack = build_stack(*infra)
+    burst = 40
+    every_row_written = asyncio.Barrier(burst)
+    original = stack.daily_cap.reserve
+
+    async def once_every_row_is_written(provider: str, worst: Decimal, **kwargs: str | None) -> Reservation:
+        await every_row_written.wait()
+        return await original(provider, worst, **kwargs)
+
+    monkeypatch.setattr(stack.daily_cap, "reserve", once_every_row_is_written)
+    with capture_logs() as logs:
+        responses = await asyncio.gather(*(stack.gateway.complete(ask(tier="solo")) for _ in range(burst)))
+    assert [r.model for r in responses] == ["model-a"] * burst
+    counted = usd_to_micros(await stack.daily_cap.spent_usd("primary"))
+    assert counted == await db_conn.fetchval(DAY_MICROS, "primary"), "each attempt is counted once"
+    events = [(e["event"], e["log_level"]) for e in logs if e["event"].startswith("daily_cap.")]
+    assert events == [("daily_cap.counter_started", "info")], (
+        "a new day's counter is routine, even in a burst"
+    )
+
+
+async def test_an_attempt_a_rebuilt_counter_counted_is_taken_out_when_its_reservation_fails(
+    infra: Fixtures, db_conn: asyncpg.Connection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stack = build_stack(*infra)
+    other_call = Decimal("0.001")
+
+    async def rebuilt_by_another_call_then_unreachable(provider: str, worst: Decimal, **_: object) -> None:
+        # Another call rebuilds the counter while this attempt's row is reserved, then Redis fails.
+        await original(provider, other_call)
+        raise DailyCapUnavailableError("daily cap counter unreadable")
+
+    original = stack.daily_cap.reserve
+    monkeypatch.setattr(stack.daily_cap, "reserve", rebuilt_by_another_call_then_unreachable)
+    request = ask(tier="solo")
+    with pytest.raises(DailyCapUnavailableError):
+        await stack.gateway.complete(request)
+    assert await stack.gateway.drain()
+    rows = await db_conn.fetch(LEDGER_ROWS, request.request_id)
+    assert [(r["model"], r["state"]) for r in rows] == [("model-a", "released")]
+    assert await stack.daily_cap.spent_usd("primary") == other_call, "only the other call is counted"
+    assert stack.primary.calls == []
+
+
+async def test_a_cancel_just_after_the_ledger_row_commits_still_releases_it(
+    infra: Fixtures, db_conn: asyncpg.Connection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The row is committed, and the caller is cancelled while the connection goes back to the pool."""
+    stack = build_stack(*infra)
+    returning_the_connection = asyncio.Event()
+    original = stack.ledger.reserve
+
+    async def committed_then_slow_to_return(**kwargs: Any) -> LedgerHold:
+        hold = await original(**kwargs)
+        returning_the_connection.set()
+        await asyncio.sleep(0.05)
+        return hold
+
+    monkeypatch.setattr(stack.ledger, "reserve", committed_then_slow_to_return)
+    request = ask(tier="solo")
+    call = asyncio.ensure_future(stack.gateway.complete(request))
+    await returning_the_connection.wait()
+    call.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await call
+    assert await stack.gateway.drain()
+    rows = await db_conn.fetch(LEDGER_ROWS, request.request_id)
+    assert [(r["model"], r["state"], r["cost_usd"]) for r in rows] == [("model-a", "released", Decimal(0))]
+    assert await stack.daily_cap.spent_usd("primary") == Decimal(0)
+    assert stack.primary.calls == []
+    assert stack.breakers.get("model-a").state is BreakerState.CLOSED
+
+
+async def test_a_cancel_scope_that_cancels_at_every_await_leaves_no_row_reserved(
+    infra: Fixtures, db_conn: asyncpg.Connection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """anyio redelivers a cancellation at every await, so clean-up awaited by the caller is cut short."""
+    stack = build_stack(*infra)
+    original = stack.daily_cap.reserve
+
+    async def slow_redis(provider: str, worst: Decimal, **kwargs: str | None) -> Reservation:
+        await asyncio.sleep(0.2)
+        return await original(provider, worst, **kwargs)
+
+    monkeypatch.setattr(stack.daily_cap, "reserve", slow_redis)
+    request = ask(tier="solo")
+    with anyio.move_on_after(0.05) as scope:
+        await stack.gateway.complete(request)
+    assert scope.cancelled_caught
+    assert await stack.gateway.drain()
+    rows = await db_conn.fetch(LEDGER_ROWS, request.request_id)
+    assert [(r["model"], r["state"], r["cost_usd"]) for r in rows] == [("model-a", "released", Decimal(0))]
+    assert await stack.daily_cap.spent_usd("primary") == Decimal(0)
+    assert stack.primary.calls == []
+
+
+async def test_a_call_cancelled_while_it_settles_still_records_the_exact_cost(
+    infra: Fixtures, db_conn: asyncpg.Connection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stack = build_stack(*infra)
+    settling = asyncio.Event()
+    original = stack.daily_cap.settle
+
+    async def slow_settle(reservation: Reservation, actual: Decimal) -> None:
+        settling.set()
+        await asyncio.sleep(0.05)
+        await original(reservation, actual)
+
+    monkeypatch.setattr(stack.daily_cap, "settle", slow_settle)
+    request = ask(tier="solo")
+    call = asyncio.ensure_future(stack.gateway.complete(request))
+    await settling.wait()
+    call.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await call
+    assert await stack.gateway.drain()
+    rows = await db_conn.fetch(LEDGER_ROWS, request.request_id)
+    assert [(r["model"], r["state"]) for r in rows] == [("model-a", "billed")], "the provider replied"
+    usage = Usage(
+        input_tokens=request_input_tokens(stack.primary.calls[0]), output_tokens=estimate_tokens("ok")
+    )
+    assert rows[0]["cost_usd"] == cost_usd(PRICE, usage), "settled to the exact cost, not the worst case"
+    assert usd_to_micros(await stack.daily_cap.spent_usd("primary")) == await db_conn.fetchval(
+        DAY_MICROS, "primary"
+    )
+
+
+async def test_a_ledger_timeout_is_logged_by_name(infra: Fixtures) -> None:
+    stack = build_stack(*infra, ledger_db=BrokenSource(TimeoutError()))  # type: ignore[arg-type]
+    with capture_logs() as logs, pytest.raises(LedgerUnavailableError):
+        await stack.gateway.complete(ask())
+    errors = [e["error"] for e in logs if e["event"] == "gateway.ledger_unavailable_refusing"]
+    assert errors == ["TimeoutError()"], "an exception with no message is still named"
 
 
 async def test_a_raising_alert_sink_never_skips_the_spend_evaluation(
