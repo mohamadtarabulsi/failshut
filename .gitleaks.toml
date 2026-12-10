@@ -1,6 +1,6 @@
 # gitleaks: the default rules, minus generated or third-party files that are never
 # committed (a local virtualenv ships test keys of its own; caches copy test inputs).
-title = "agentfuse"
+title = "failshut"
 
 [extend]
 useDefault = true

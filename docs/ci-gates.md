@@ -1,13 +1,13 @@
 # The CI gates in your project
 
-agentfuse ships two checks for a project's own CI. Both are console scripts installed
+failshut ships two checks for a project's own CI. Both are console scripts installed
 with the package, read their settings from the project's `pyproject.toml`, and follow
 the same exit-code contract: 0 passes, 1 is a finding, and 2 means the check could not
 run or decide, which must fail the build too.
 
 ## Mutation gate
 
-`agentfuse-mutation-gate` fails a change whose guards the tests do not pin. It checks every line the change adds under `src_paths`. On each line it breaks a comparison, a guard or a `raise`, one mutant at a time, and runs the test files that execute that line. If those tests still pass, the gate is red.
+`failshut-mutation-gate` fails a change whose guards the tests do not pin. It checks every line the change adds under `src_paths`. On each line it breaks a comparison, a guard or a `raise`, one mutant at a time, and runs the test files that execute that line. If those tests still pass, the gate is red.
 
 ### Install
 
@@ -17,17 +17,17 @@ The gate itself imports only the standard library and `coverage`. Install the pa
 
 ```bash
 pip install "coverage[toml]>=7.5"
-pip install --no-deps "agentfuse @ git+https://github.com/mohamadtarabulsi/agentfuse"
+pip install --no-deps "failshut @ git+https://github.com/mohamadtarabulsi/failshut"
 ```
 
-This takes the newest commit of the default branch. In CI, pin the commit you adopted by appending `@` and its full id to the URL (`.../agentfuse@<commit id>`): the gate then changes only when you move the pin. A newer gate may mutate more, and turn red a change that an older one passed. `pip check` then reports agentfuse's dependencies as missing, or as conflicting with the versions your project pins (`pydantic`, say), which is expected for this install. If your project already uses agentfuse as a library, the gate is installed with it: add `coverage[toml]>=7.5` (the dependency the `gate` extra names) to your test dependencies instead. agentfuse is not published on PyPI, so always install from the URL or from a wheel you build: `pip install 'agentfuse[gate]'` without the URL finds nothing, or whatever project takes that name later.
+This takes the newest commit of the default branch. In CI, pin the commit you adopted by appending `@` and its full id to the URL (`.../failshut@<commit id>`): the gate then changes only when you move the pin. A newer gate may mutate more, and turn red a change that an older one passed. `pip check` then reports failshut's dependencies as missing, or as conflicting with the versions your project pins (`pydantic`, say), which is expected for this install. If your project already uses failshut as a library, the gate is installed with it: add `coverage[toml]>=7.5` (the dependency the `gate` extra names) to your test dependencies instead. failshut is not published on PyPI, so always install from the URL or from a wheel you build: `pip install 'failshut[gate]'` without the URL finds nothing, or whatever project takes that name later.
 
 ### Configure
 
-Settings live in `[tool.agentfuse.mutation]` in `pyproject.toml`, read from the commit under test. The values below are examples:
+Settings live in `[tool.failshut.mutation]` in `pyproject.toml`, read from the commit under test. The values below are examples:
 
 ```toml
-[tool.agentfuse.mutation]
+[tool.failshut.mutation]
 src_paths = ["src/yourpkg"]                 # required
 test_paths = ["tests"]                      # required
 test_command = ["python", "-m", "pytest", "-x", "-q", "-p", "no:cacheprovider"]  # required
@@ -47,7 +47,7 @@ exclude_tests = ["tests/slow/*"]            # optional
 | `test_globs` | Test file names. The default matches pytest's. |
 | `exclude_tests` | Repository-relative globs of test files that are never run; may be empty. Use it for tests that need infrastructure the gate's job lacks, or that never execute `src_paths`. The gate passes each test file to the test command by name, which bypasses pytest's `collect_ignore`, `norecursedirs` and `testpaths`: list here any file under `test_paths` that matches `test_globs` but that your own pytest run never collects, such as sample inputs named like tests. |
 | `import_roots` | Directories put first on `PYTHONPATH`, so that the tests import the scratch copy rather than an installed copy of the package. The default is the directory above the top-level package of each `src_paths` entry, found by its `__init__.py`: `src` for `src/yourpkg`, `.` for a top-level package. A namespace package has no `__init__.py`, so for `src/acme/bank` imported as `acme.bank` the default is `src/acme`, which is wrong: set `import_roots = ["src"]`, or `pythonpath = ["src"]` in your pytest settings. |
-| `runner_image` | Empty: run on the host. An image name: run every command in `docker run --network host` as the gate's user. The scratch copy is mounted at `/work` and every `AGENTFUSE_*` variable is passed through by name. The image needs `python` on its `PATH`, with the project's test dependencies and `coverage`. Host networking needs Docker Engine on Linux. |
+| `runner_image` | Empty: run on the host. An image name: run every command in `docker run --network host` as the gate's user. The scratch copy is mounted at `/work` and every `FAILSHUT_*` variable is passed through by name. The image needs `python` on its `PATH`, with the project's test dependencies and `coverage`. Host networking needs Docker Engine on Linux. |
 
 The gate refuses these with exit 2, and the message names the key:
 
@@ -60,8 +60,8 @@ The gate refuses these with exit 2, and the message names the key:
 From the repository's top level:
 
 ```bash
-agentfuse-mutation-gate --base origin/main             # checks HEAD; --base defaults to $MUTATION_BASE, then origin/main
-agentfuse-mutation-gate --base main --head feature     # any commit; it need not be checked out
+failshut-mutation-gate --base origin/main             # checks HEAD; --base defaults to $MUTATION_BASE, then origin/main
+failshut-mutation-gate --base main --head feature     # any commit; it need not be checked out
 ```
 
 ### Exit codes
@@ -163,33 +163,33 @@ Every run is a fresh interpreter, limited by `mutant_timeout_s`:
           python-version: "3.12"
       # Placeholder: install your project and its test dependencies (pytest included) your usual way.
       - run: pip install -e '.[dev]'
-      # The gate without agentfuse's runtime dependencies, which could clash with your pins.
+      # The gate without failshut's runtime dependencies, which could clash with your pins.
       - run: |
           pip install "coverage[toml]>=7.5"
-          pip install --no-deps "agentfuse @ git+https://github.com/mohamadtarabulsi/agentfuse@${GATE_REF}"
+          pip install --no-deps "failshut @ git+https://github.com/mohamadtarabulsi/failshut@${GATE_REF}"
         env:
           GATE_REF: main            # replace with a commit id, so that the gate changes only when you move it
-      - run: agentfuse-mutation-gate --base "origin/${{ github.base_ref }}"
+      - run: failshut-mutation-gate --base "origin/${{ github.base_ref }}"
 ```
 
 If the tests need services such as Postgres or Redis, add them to the job as `services:`, as this repository's own CI does.
 
 ## Point-in-time scan
 
-`agentfuse-pit-check` is a lint that fails the build when code reads a point-in-time (bitemporal) table without bounding both of its time axes. It reads SQL in Python strings and in `.sql` files, needs no database, and uses only the standard library. It is for projects that train models or run backtests on history; it has nothing to check in an agent's own code.
+`failshut-pit-check` is a lint that fails the build when code reads a point-in-time (bitemporal) table without bounding both of its time axes. It reads SQL in Python strings and in `.sql` files, needs no database, and uses only the standard library. It is for projects that train models or run backtests on history; it has nothing to check in an agent's own code.
 
 ### Install and run
 
 The scan imports only the standard library. Install the package without its dependencies, so that the library's runtime dependencies (such as `pydantic>=2.12` and `mcp>=2.3`) stay out of your environment and cannot conflict with your own pins:
 
 ```bash
-pip install --no-deps "agentfuse @ git+https://github.com/mohamadtarabulsi/agentfuse"
-agentfuse-pit-check                      # scan the configured paths, from the repository root
-agentfuse-pit-check src/reports          # scan these paths instead of the configured ones
-agentfuse-pit-check --repo path/to/repo
+pip install --no-deps "failshut @ git+https://github.com/mohamadtarabulsi/failshut"
+failshut-pit-check                      # scan the configured paths, from the repository root
+failshut-pit-check src/reports          # scan these paths instead of the configured ones
+failshut-pit-check --repo path/to/repo
 ```
 
-`pip check` then reports those dependencies as missing, which is expected for this install. If your project already uses agentfuse as a library, the scan is installed with it.
+`pip check` then reports those dependencies as missing, which is expected for this install. If your project already uses failshut as a library, the scan is installed with it.
 
 Each finding goes to standard output as `path:line: message`; a summary goes to standard error.
 
@@ -201,17 +201,17 @@ Each finding goes to standard output as `path:line: message`; a summary goes to 
 
 ### Configure
 
-Settings live in `[tool.agentfuse.pit]` in `pyproject.toml`. The values below are examples:
+Settings live in `[tool.failshut.pit]` in `pyproject.toml`. The values below are examples:
 
 ```toml
-[tool.agentfuse.pit]
+[tool.failshut.pit]
 tables = ["pit_observations", "prices_bt"]  # required: the point-in-time tables
 paths = ["src", "sql"]                      # required: files or directories to scan (.py and .sql)
 exclude = ["src/legacy/*"]                  # optional: globs on repository-relative paths
 event_column = "event_time"                 # optional: the default event-time column (this is the default)
 knowledge_column = "knowledge_time"         # optional: the default knowledge-time column (this is the default)
 
-[tool.agentfuse.pit.columns]                # optional: other column names for one table
+[tool.failshut.pit.columns]                # optional: other column names for one table
 prices_bt = ["valid_from", "recorded_at"]   # [event column, knowledge column]
 ```
 
@@ -305,6 +305,6 @@ The runtime guards (`require_asof`, `PitStore`) and tests that read restated dat
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pip install --no-deps "agentfuse @ git+https://github.com/mohamadtarabulsi/agentfuse"
-      - run: agentfuse-pit-check
+      - run: pip install --no-deps "failshut @ git+https://github.com/mohamadtarabulsi/failshut"
+      - run: failshut-pit-check
 ```

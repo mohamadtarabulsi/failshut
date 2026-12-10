@@ -9,7 +9,7 @@ from pathlib import Path
 import asyncpg
 import pytest
 
-from agentfuse.core.db import (
+from failshut.core.db import (
     _MIGRATION_LOCK_KEY,
     MIGRATIONS_TABLE,
     MigrationsNotFoundError,
@@ -32,7 +32,7 @@ async def test_migrations_are_idempotent(db_conn: asyncpg.Connection) -> None:
 
 def test_migrations_are_inside_the_package() -> None:
     folder = packaged_migrations()
-    assert folder.parent.name == "agentfuse"
+    assert folder.parent.name == "failshut"
     assert len(load_migrations()) >= 6
 
 
@@ -50,7 +50,7 @@ async def test_a_folder_without_migrations_refuses_instead_of_reporting_success(
 @asynccontextmanager
 async def _empty_database() -> AsyncIterator[str]:
     """An empty database, without even the bookkeeping table; dropped afterwards."""
-    name = f"agentfuse_scratch_{uuid.uuid4().hex[:12]}"
+    name = f"failshut_scratch_{uuid.uuid4().hex[:12]}"
     admin = await asyncpg.connect(DATABASE_URL, timeout=CONNECT_TIMEOUT_S)
     try:
         await admin.execute(f'CREATE DATABASE "{name}"')

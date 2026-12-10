@@ -17,7 +17,7 @@ RUN /opt/venv/bin/pip install .
 # Test image: the same interpreter plus dev tools, as CI installs them. Used as the
 # mutation gate's optional runner_image (a scratch copy of the commit under test is
 # mounted at /work, and its src comes first on PYTHONPATH, ahead of the installed copy):
-#   docker build --target test -t agentfuse-test:local .
+#   docker build --target test -t failshut-test:local .
 FROM build AS test
 RUN /opt/venv/bin/pip install ".[dev,anthropic]"
 ENV PATH=/opt/venv/bin:$PATH \

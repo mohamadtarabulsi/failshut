@@ -5,7 +5,7 @@ from decimal import Decimal
 
 import pytest
 
-from agentfuse.rails.bounded_loss import (
+from failshut.rails.bounded_loss import (
     AccountSnapshot,
     Holding,
     OptionContract,
@@ -19,7 +19,7 @@ from agentfuse.rails.bounded_loss import (
     format_osi,
     parse_osi,
 )
-from agentfuse.rails.bounded_loss.max_loss import Exposure, max_loss
+from failshut.rails.bounded_loss.max_loss import Exposure, max_loss
 
 EXP = date(2026, 2, 20)
 LIMIT = Decimal("25000")

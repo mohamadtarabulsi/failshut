@@ -9,12 +9,12 @@ import asyncpg
 import pytest
 import redis.asyncio as aioredis
 
-from agentfuse.core.clock import ManualClock
-from agentfuse.core.db import SingleConnectionSource
-from agentfuse.llm.errors import SpendCapEngagedError, SpendFlagUnavailableError
-from agentfuse.llm.ledger import CostLedger, LedgerEntry
-from agentfuse.llm.spend_cap import OperatorRequiredError, SpendCapGuard
-from agentfuse.llm.types import Usage
+from failshut.core.clock import ManualClock
+from failshut.core.db import SingleConnectionSource
+from failshut.llm.errors import SpendCapEngagedError, SpendFlagUnavailableError
+from failshut.llm.ledger import CostLedger, LedgerEntry
+from failshut.llm.spend_cap import OperatorRequiredError, SpendCapGuard
+from failshut.llm.types import Usage
 
 
 def guard(

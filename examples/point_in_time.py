@@ -2,7 +2,7 @@
 
 Run against your own Postgres::
 
-    agentfuse-migrate
+    failshut-migrate
     python examples/point_in_time.py
 """
 
@@ -12,8 +12,8 @@ import asyncio
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
-from agentfuse.core import DirectSource, Settings, configure_logging
-from agentfuse.pit import FeatureRow, LookaheadError, Observation, PitStore, check_rows, require_clean
+from failshut.core import DirectSource, Settings, configure_logging
+from failshut.pit import FeatureRow, LookaheadError, Observation, PitStore, check_rows, require_clean
 
 SERIES = "example:quarterly-revenue"
 
@@ -22,7 +22,7 @@ async def run(settings: Settings) -> tuple[Decimal | None, Decimal | None]:
     """Record a value and its restatement, then read it as of two instants.
 
     Args:
-        settings: Process settings (``AGENTFUSE_DATABASE_URL``).
+        settings: Process settings (``FAILSHUT_DATABASE_URL``).
 
     Returns:
         The value visible before and after the restatement was published.

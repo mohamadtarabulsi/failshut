@@ -13,8 +13,8 @@ import pytest
 import redis.asyncio as aioredis
 from structlog.testing import capture_logs
 
-from agentfuse.core.db import SingleConnectionSource
-from agentfuse.llm.errors import (
+from failshut.core.db import SingleConnectionSource
+from failshut.llm.errors import (
     ProviderConnectionLostError,
     ProviderError,
     ProviderRateLimitedError,
@@ -24,8 +24,8 @@ from agentfuse.llm.errors import (
     ProviderUnavailableError,
     ProviderValidationError,
 )
-from agentfuse.llm.pricing import LongContextPrice, ModelPrice
-from agentfuse.llm.providers.openrouter import (
+from failshut.llm.pricing import LongContextPrice, ModelPrice
+from failshut.llm.providers.openrouter import (
     API_KEY_ENV,
     ModelListUnavailableError,
     OpenRouterProvider,
@@ -34,9 +34,9 @@ from agentfuse.llm.providers.openrouter import (
     price_from_listing,
     price_with_hosts,
 )
-from agentfuse.llm.router import ModelSpec
-from agentfuse.llm.stack import build_gateway
-from agentfuse.llm.types import LLMRequest, Message, ProviderRequest, Usage
+from failshut.llm.router import ModelSpec
+from failshut.llm.stack import build_gateway
+from failshut.llm.types import LLMRequest, Message, ProviderRequest, Usage
 
 KEY = "or-test-key-0000"
 PRICE = ModelPrice(

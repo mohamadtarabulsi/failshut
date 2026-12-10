@@ -7,10 +7,10 @@ from pathlib import Path
 
 import pytest
 
-from agentfuse.core.backoff import backoff_delay, full_jitter, parse_retry_after, retry_async
-from agentfuse.core.clock import ManualClock
-from agentfuse.core.io_atomic import atomic_write_bytes, atomic_write_text
-from agentfuse.core.rate_limit import KeyedRateLimiter, TokenBucket
+from failshut.core.backoff import backoff_delay, full_jitter, parse_retry_after, retry_async
+from failshut.core.clock import ManualClock
+from failshut.core.io_atomic import atomic_write_bytes, atomic_write_text
+from failshut.core.rate_limit import KeyedRateLimiter, TokenBucket
 
 
 def test_backoff_grows_and_is_capped() -> None:

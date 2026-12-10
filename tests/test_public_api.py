@@ -8,7 +8,7 @@ import sys
 
 import pytest
 
-PACKAGES = ("agentfuse.core", "agentfuse.llm", "agentfuse.mcp", "agentfuse.pit", "agentfuse.rails")
+PACKAGES = ("failshut.core", "failshut.llm", "failshut.mcp", "failshut.pit", "failshut.rails")
 
 
 @pytest.mark.parametrize("package", PACKAGES)
@@ -30,7 +30,7 @@ def test_each_package_imports_first_in_a_fresh_interpreter(package: str) -> None
 
 
 def test_ci_tools_import_without_the_runtime_stack() -> None:
-    code = "import sys, agentfuse.tools.pit_scan, agentfuse.tools.mutation_gate; " + (
+    code = "import sys, failshut.tools.pit_scan, failshut.tools.mutation_gate; " + (
         "print(sorted(m for m in ('asyncpg', 'redis', 'mcp', 'pydantic') if m in sys.modules))"
     )
     result = subprocess.run(  # noqa: S603 - fixed arguments

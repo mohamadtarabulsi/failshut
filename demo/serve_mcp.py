@@ -3,10 +3,10 @@
 Run::
 
     python -m demo.keys init DIR
-    export AGENTFUSE_MCP_PUBLIC_KEY_FILE=DIR/issuer.pub.pem
+    export FAILSHUT_MCP_PUBLIC_KEY_FILE=DIR/issuer.pub.pem
     python -m demo.serve_mcp
 
-Needs a migrated database and Redis. ``AGENTFUSE_MCP_JWKS_URL`` can replace the key file.
+Needs a migrated database and Redis. ``FAILSHUT_MCP_JWKS_URL`` can replace the key file.
 """
 
 from __future__ import annotations
@@ -15,11 +15,11 @@ import asyncio
 
 import uvicorn
 
-from agentfuse.core.logging import configure_logging
-from agentfuse.core.settings import Settings
-from agentfuse.mcp.app import create_mcp_app
-from agentfuse.mcp.server import DEFAULT_INSTRUCTIONS
 from demo.synthetic_market import SyntheticMarket
+from failshut.core.logging import configure_logging
+from failshut.core.settings import Settings
+from failshut.mcp.app import create_mcp_app
+from failshut.mcp.server import DEFAULT_INSTRUCTIONS
 
 
 async def serve(settings: Settings) -> None:
@@ -32,7 +32,7 @@ async def serve(settings: Settings) -> None:
         SystemExit: No signing key source is configured.
     """
     if not (settings.mcp_public_key_file or settings.mcp_jwks_url):
-        raise SystemExit("set AGENTFUSE_MCP_PUBLIC_KEY_FILE (python -m demo.keys init DIR writes one)")
+        raise SystemExit("set FAILSHUT_MCP_PUBLIC_KEY_FILE (python -m demo.keys init DIR writes one)")
     service = await create_mcp_app(
         settings,
         market=SyntheticMarket(),

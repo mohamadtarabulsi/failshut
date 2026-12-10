@@ -1,8 +1,8 @@
 """Put the fail-closed gateway in front of your own LLM provider.
 
-Run against the Postgres and Redis in ``AGENTFUSE_DATABASE_URL`` and ``AGENTFUSE_REDIS_URL``::
+Run against the Postgres and Redis in ``FAILSHUT_DATABASE_URL`` and ``FAILSHUT_REDIS_URL``::
 
-    agentfuse-migrate
+    failshut-migrate
     python examples/gateway_quickstart.py
 
 Replace ``EchoProvider`` with your adapter. Prices are illustrative, not production.
@@ -14,8 +14,8 @@ import asyncio
 import sys
 from decimal import Decimal
 
-from agentfuse.core import Settings, configure_logging
-from agentfuse.llm import (
+from failshut.core import Settings, configure_logging
+from failshut.llm import (
     GatewayRefusedError,
     GatewayResponse,
     LLMRequest,
@@ -78,7 +78,7 @@ async def run(settings: Settings) -> GatewayResponse:
     """Wire the gateway from settings, make one call and show what happened.
 
     Args:
-        settings: Process settings (``AGENTFUSE_*``).
+        settings: Process settings (``FAILSHUT_*``).
 
     Returns:
         The gateway's response.

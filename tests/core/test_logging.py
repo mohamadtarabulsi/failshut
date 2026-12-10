@@ -10,7 +10,7 @@ from collections.abc import Iterator
 import pytest
 import structlog
 
-from agentfuse.core.logging import configure_logging
+from failshut.core.logging import configure_logging
 
 
 @pytest.fixture(autouse=True)
@@ -22,7 +22,7 @@ def _restore() -> Iterator[None]:
 def test_json_lines_go_to_the_chosen_stream() -> None:
     stream = io.StringIO()
     configure_logging(stream=stream)
-    structlog.get_logger("agentfuse.llm.gateway").warning("gateway.fallback", model="m")
+    structlog.get_logger("failshut.llm.gateway").warning("gateway.fallback", model="m")
     line = json.loads(stream.getvalue())
     assert line["event"] == "gateway.fallback"
     assert line["level"] == "warning"
@@ -31,16 +31,16 @@ def test_json_lines_go_to_the_chosen_stream() -> None:
 
 def test_stdlib_mode_hands_events_to_logging_under_the_module_name(caplog: pytest.LogCaptureFixture) -> None:
     configure_logging(stdlib=True, level=logging.INFO)
-    with caplog.at_level(logging.INFO, logger="agentfuse"):
-        structlog.get_logger("agentfuse.llm.spend_cap").critical("spend_cap.engaged", scope="global")
-        structlog.get_logger("agentfuse.llm.spend_cap").debug("filtered.out")
+    with caplog.at_level(logging.INFO, logger="failshut"):
+        structlog.get_logger("failshut.llm.spend_cap").critical("spend_cap.engaged", scope="global")
+        structlog.get_logger("failshut.llm.spend_cap").debug("filtered.out")
     [record] = caplog.records
-    assert record.name == "agentfuse.llm.spend_cap"
+    assert record.name == "failshut.llm.spend_cap"
     assert record.levelno == logging.CRITICAL
     assert json.loads(record.getMessage())["scope"] == "global"
 
 
 def test_silent_mode_emits_nothing(capsys: pytest.CaptureFixture[str]) -> None:
     configure_logging(silent=True)
-    structlog.get_logger("agentfuse").critical("anything")
+    structlog.get_logger("failshut").critical("anything")
     assert capsys.readouterr().out == ""

@@ -15,14 +15,14 @@ workflow and this environment. No API token is stored in the repository or its s
 
    | Field | Value |
    |---|---|
-   | PyPI project name | `agentfuse` |
+   | PyPI project name | `failshut` |
    | Owner | `mohamadtarabulsi` |
-   | Repository name | `agentfuse` |
+   | Repository name | `failshut` |
    | Workflow name | `release.yml` |
    | Environment name | `pypi` |
 
    A pending publisher does not reserve the name: until the first upload, someone else can
-   still register a project called `agentfuse`. Release soon after adding it.
+   still register a project called `failshut`. Release soon after adding it.
 2. Optional: in the repository's **Settings, Environments**, create `pypi` and add yourself
    as a required reviewer, so that each release waits for your approval before it uploads.
    GitHub creates the environment without reviewers on the first run otherwise.
@@ -34,16 +34,16 @@ workflow and this environment. No API token is stored in the repository or its s
 2. Tag the commit and push the tag:
 
    ```bash
-   git tag -a v0.1.0 -m "agentfuse 0.1.0"
+   git tag -a v0.1.0 -m "failshut 0.1.0"
    git push origin v0.1.0
    ```
 
    The workflow stops before building if the tag does not name the version in
    `pyproject.toml`.
-3. Watch the run under **Actions, release**. Once it is green, `pip install agentfuse`
+3. Watch the run under **Actions, release**. Once it is green, `pip install failshut`
    installs the release.
 
-After the first release, the install instructions that say agentfuse is not on PyPI need
+After the first release, the install instructions that say failshut is not on PyPI need
 updating: the paragraph after the install commands in `README.md`, the end of the Install
 section in `docs/ci-gates.md`, and the comments that cite it in
-`src/agentfuse/tools/mutation_gate.py` and `tests/tools/test_mutation_gate.py`.
+`src/failshut/tools/mutation_gate.py` and `tests/tools/test_mutation_gate.py`.

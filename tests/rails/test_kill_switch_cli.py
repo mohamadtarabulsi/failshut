@@ -4,7 +4,7 @@ import importlib
 
 import pytest
 
-from agentfuse.cli.kill_switch import SERVED_SCOPE, parse_args
+from failshut.cli.kill_switch import SERVED_SCOPE, parse_args
 
 
 def test_the_default_scope_is_the_one_the_server_reads() -> None:
@@ -36,9 +36,9 @@ def test_the_status_help_names_the_exit_when_postgres_cannot_be_read(
 
 COMMANDS = [("kill_switch", ["status"]), ("spend_cap", ["status"]), ("migrate", [])]
 BAD = [
-    ("AGENTFUSE_MAX_LOS_LIMIT_USD", "1"),
-    ("AGENTFUSE_DB_STATEMENT_TIMEOUT_S", "inf"),
-    ("AGENTFUSE_KILL_SWITCH_CONFIRMATION", " " * 8),
+    ("FAILSHUT_MAX_LOS_LIMIT_USD", "1"),
+    ("FAILSHUT_DB_STATEMENT_TIMEOUT_S", "inf"),
+    ("FAILSHUT_KILL_SWITCH_CONFIRMATION", " " * 8),
 ]
 
 
@@ -52,7 +52,7 @@ def test_a_bad_setting_is_one_line_and_exit_2(
 ) -> None:
     monkeypatch.setenv(*setting)
     module, argv = command
-    cli = importlib.import_module(f"agentfuse.cli.{module}")
+    cli = importlib.import_module(f"failshut.cli.{module}")
     assert cli.main(argv) == 2
     err = capsys.readouterr().err
     assert err.startswith("settings refused:")

@@ -1,7 +1,7 @@
 # 0003. A fail-closed kill switch that only a person can clear
 
 - Status: accepted
-- Code: `src/agentfuse/rails/kill_switch.py`, `src/agentfuse/cli/kill_switch.py`, `src/agentfuse/migrations/0003_kill_switch.sql`
+- Code: `src/failshut/rails/kill_switch.py`, `src/failshut/cli/kill_switch.py`, `src/failshut/migrations/0003_kill_switch.sql`
 
 ## Context
 
@@ -27,7 +27,7 @@ broken: the reason someone pulls it is often that something is broken.
   constant time. A wrong attempt is refused *and recorded*. Clear writes Postgres first
   and Redis last, so tools resume only once the decision is on record. If the durable
   write fails, Redis is not touched and the switch stays engaged.
-- The switch is **not an MCP tool**. Operators use `agentfuse-kill-switch`, which reads
+- The switch is **not an MCP tool**. Operators use `failshut-kill-switch`, which reads
   the phrase from stdin so it does not land in shell history. An agent can be stopped by
   the switch but can never clear it.
 - Every MCP tool checks the switch before argument validation, so an engaged switch

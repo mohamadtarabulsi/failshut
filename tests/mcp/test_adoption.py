@@ -29,16 +29,16 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
-from agentfuse.core.db import ConnectionSource, SingleConnectionSource
-from agentfuse.core.settings import MissingSettingError, Settings
-from agentfuse.mcp.app import create_mcp_app
-from agentfuse.mcp.auth import JwksKeys, TokenVerifier
-from agentfuse.mcp.guard import GuardMiddleware, ProtectedResource
-from agentfuse.mcp.keys import KeyPair, generate_keypair
-from agentfuse.mcp.repository import TenantRepository
-from agentfuse.mcp.tenancy import current_tenant
-from agentfuse.mcp.tools import TOOLS, ToolDeps, ToolOutput, ToolSpec
 from demo.synthetic_market import SyntheticMarket
+from failshut.core.db import ConnectionSource, SingleConnectionSource
+from failshut.core.settings import MissingSettingError, Settings
+from failshut.mcp.app import create_mcp_app
+from failshut.mcp.auth import JwksKeys, TokenVerifier
+from failshut.mcp.guard import GuardMiddleware, ProtectedResource
+from failshut.mcp.keys import KeyPair, generate_keypair
+from failshut.mcp.repository import TenantRepository
+from failshut.mcp.tenancy import current_tenant
+from failshut.mcp.tools import TOOLS, ToolDeps, ToolOutput, ToolSpec
 from tests.conftest import REDIS_URL, backends
 from tests.mcp.harness import AUDIENCE, BODY_CAP, ISSUER, TENANT_A, running_server, seed_tenants
 
@@ -353,7 +353,7 @@ async def test_create_mcp_app_reads_tenants_as_the_configured_app_role(
         mcp_public_key_file=str(path),
         mcp_issuer=ISSUER,
         mcp_audience=AUDIENCE,
-        db_app_role="agentfuse_no_such_app_role",  # another deployment's name, never made here
+        db_app_role="failshut_no_such_app_role",  # another deployment's name, never made here
     )
     service = await create_mcp_app(settings, market=SyntheticMarket())
     try:
@@ -370,7 +370,7 @@ async def test_create_mcp_app_reads_tenants_as_the_configured_app_role(
     assert structured(result)["reason"] == "storage_unavailable", "the role it was told to use does not exist"
 
 
-@pytest.mark.parametrize("role", ["", "Agentfuse_App", 'app"; DROP TABLE tenant_accounts; --'])
+@pytest.mark.parametrize("role", ["", "Failshut_App", 'app"; DROP TABLE tenant_accounts; --'])
 def test_the_repository_refuses_an_app_role_that_is_not_a_plain_identifier(role: str) -> None:
     with pytest.raises(ValueError, match="not a lowercase SQL identifier"):
         TenantRepository(cast(ConnectionSource, None), timeout_s=5, app_role=role)
@@ -382,8 +382,8 @@ async def test_create_mcp_app_refuses_settings_that_do_not_name_both_stores(
     async def no_connection(*args: object, **kwargs: object) -> None:
         raise AssertionError("connected to a store nobody named")
 
-    monkeypatch.setattr("agentfuse.mcp.app.create_pool", no_connection)
-    with pytest.raises(MissingSettingError, match="AGENTFUSE_DATABASE_URL, AGENTFUSE_REDIS_URL"):
+    monkeypatch.setattr("failshut.mcp.app.create_pool", no_connection)
+    with pytest.raises(MissingSettingError, match="FAILSHUT_DATABASE_URL, FAILSHUT_REDIS_URL"):
         await create_mcp_app(Settings(mcp_jwks_url="http://localhost:1/jwks"), market=SyntheticMarket())
 
 
@@ -406,7 +406,7 @@ async def test_create_mcp_app_with_a_malformed_redis_url_leaves_no_pool_open(
 
 
 def test_cash_and_marks_are_plain_decimal_text() -> None:
-    from agentfuse.mcp.tools import money_text
+    from failshut.mcp.tools import money_text
 
     assert money_text(Decimal("5E+4")) == "50000"
     assert money_text(Decimal("5E+4").quantize(Decimal("0.01"))) == "50000.00"

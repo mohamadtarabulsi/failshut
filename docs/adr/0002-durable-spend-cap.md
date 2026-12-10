@@ -1,8 +1,8 @@
 # 0002. A durable spend cap: the ledger row comes first, reservations everywhere
 
 - Status: accepted
-- Code: `src/agentfuse/llm/{ledger,daily_cap,spend_cap,gateway}.py`,
-  `src/agentfuse/migrations/0001_llm_cost_ledger.sql`, `src/agentfuse/cli/spend_cap.py`
+- Code: `src/failshut/llm/{ledger,daily_cap,spend_cap,gateway}.py`,
+  `src/failshut/migrations/0001_llm_cost_ledger.sql`, `src/failshut/cli/spend_cap.py`
 
 ## Context
 
@@ -63,7 +63,7 @@ request) is spend the cap never sees.
   durable row and an append-only event log). Engaging writes Redis first; if Redis loses
   the key, the next read rehydrates from Postgres. If the durable write fails, the process
   keeps refusing and retries it on every call until it lands. **The gateway can engage the
-  flag but never clears it**, not even at month rollover. `agentfuse-spend-cap clear`
+  flag but never clears it**, not even at month rollover. `failshut-spend-cap clear`
   needs a named operator, a reason and a confirmation phrase; it refuses while settled
   spend is at or above the cap, and records every refused attempt.
 - **The flag is checked three times per call**: in Redis before any work, in Postgres
@@ -71,7 +71,7 @@ request) is spend the cap never sees.
   provider call, which closes the race with a flag set by another worker while this
   request was being prepared. The durable read means an engage that reached Postgres but
   not the Redis key this gateway reads (a failed Redis write, or an operator's shell with
-  another `AGENTFUSE_REDIS_KEY_PREFIX`) still refuses every call. It costs one more
+  another `FAILSHUT_REDIS_KEY_PREFIX`) still refuses every call. It costs one more
   statement in a transaction that is already open.
 - **Unknown state refuses.** A Redis error, an unreadable ledger or durable row, or an
   unknown flag value refuses the call.

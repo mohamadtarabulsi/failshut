@@ -4,7 +4,7 @@ from decimal import Decimal
 
 import pytest
 
-from agentfuse.core.decimal_money import (
+from failshut.core.decimal_money import (
     MoneyParseError,
     NonFiniteMoneyError,
     micros_to_usd,

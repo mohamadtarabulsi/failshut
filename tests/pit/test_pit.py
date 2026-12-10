@@ -8,8 +8,8 @@ from decimal import Decimal
 import asyncpg
 import pytest
 
-from agentfuse.core.db import SingleConnectionSource
-from agentfuse.pit.asof import (
+from failshut.core.db import SingleConnectionSource
+from failshut.pit.asof import (
     PitAsofError,
     asof_latest_sql,
     is_visible,
@@ -18,8 +18,8 @@ from agentfuse.pit.asof import (
     require_asof,
     session_close,
 )
-from agentfuse.pit.cv import purged_kfold
-from agentfuse.pit.lookahead import (
+from failshut.pit.cv import purged_kfold
+from failshut.pit.lookahead import (
     FeatureRow,
     LookaheadError,
     ViolationKind,
@@ -27,7 +27,7 @@ from agentfuse.pit.lookahead import (
     check_window_gap,
     require_clean,
 )
-from agentfuse.pit.store import Observation, PitConflictError, PitStore
+from failshut.pit.store import Observation, PitConflictError, PitStore
 
 T0 = datetime(2026, 3, 2, 21, 0, tzinfo=UTC)
 DAY = timedelta(days=1)

@@ -10,7 +10,7 @@ from functools import cache
 
 import pytest
 
-from agentfuse.rails.bounded_loss import (
+from failshut.rails.bounded_loss import (
     AccountSnapshot,
     Holding,
     OrderLeg,

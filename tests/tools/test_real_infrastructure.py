@@ -22,21 +22,21 @@ def test_settings_in_the_shell_that_runs_the_suite_change_nothing_it_tests() -> 
     """The no-Docker path sources ``.env`` and then runs ``make test``."""
     done = run_suite(
         "tests/rails/test_cli.py",
-        AGENTFUSE_REDIS_KEY_PREFIX="from-the-shell",
-        AGENTFUSE_DATABASE_URL="postgresql://nobody:nothing@localhost:1/none",
-        AGENTFUSE_DB_APP_ROLE="from_the_shell",
+        FAILSHUT_REDIS_KEY_PREFIX="from-the-shell",
+        FAILSHUT_DATABASE_URL="postgresql://nobody:nothing@localhost:1/none",
+        FAILSHUT_DB_APP_ROLE="from_the_shell",
     )
     assert done.returncode == 0, done.stdout + done.stderr
 
 
 def test_an_unreachable_database_fails_the_run() -> None:
-    done = run_suite(AGENTFUSE_TEST_DATABASE_URL="postgresql://nobody:nothing@localhost:1/none")
+    done = run_suite(FAILSHUT_TEST_DATABASE_URL="postgresql://nobody:nothing@localhost:1/none")
     assert done.returncode == 3, done.stdout + done.stderr
     assert "real infrastructure required" in done.stdout + done.stderr
     assert "skipped" not in done.stdout
 
 
 def test_an_unreachable_redis_fails_the_run() -> None:
-    done = run_suite(AGENTFUSE_TEST_REDIS_URL="redis://localhost:1/0")
+    done = run_suite(FAILSHUT_TEST_REDIS_URL="redis://localhost:1/0")
     assert done.returncode == 3, done.stdout + done.stderr
     assert "skipped" not in done.stdout

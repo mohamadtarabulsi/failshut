@@ -16,9 +16,9 @@ import redis.asyncio as aioredis
 from mcp import types
 from structlog.testing import capture_logs
 
-from agentfuse.core.db import SingleConnectionSource
-from agentfuse.mcp.keys import generate_keypair
-from agentfuse.rails.kill_switch import KillMode
+from failshut.core.db import SingleConnectionSource
+from failshut.mcp.keys import generate_keypair
+from failshut.rails.kill_switch import KillMode
 from tests.mcp.harness import (
     AUDIENCE,
     BODY_CAP,

@@ -17,14 +17,14 @@ import redis.asyncio as aioredis
 from pydantic import ValidationError
 from structlog.testing import capture_logs
 
-from agentfuse.core.clock import ManualClock
-from agentfuse.core.db import PoolSource, SingleConnectionSource, create_pool
-from agentfuse.core.decimal_money import usd_to_micros
-from agentfuse.llm import gateway as gateway_module
-from agentfuse.llm.budgets import BudgetAlert
-from agentfuse.llm.circuit_breaker import BreakerState
-from agentfuse.llm.daily_cap import Reservation
-from agentfuse.llm.errors import (
+from failshut.core.clock import ManualClock
+from failshut.core.db import PoolSource, SingleConnectionSource, create_pool
+from failshut.core.decimal_money import usd_to_micros
+from failshut.llm import gateway as gateway_module
+from failshut.llm.budgets import BudgetAlert
+from failshut.llm.circuit_breaker import BreakerState
+from failshut.llm.daily_cap import Reservation
+from failshut.llm.errors import (
     CacheGuardError,
     DailyCapUnavailableError,
     DuplicateRequestError,
@@ -38,18 +38,18 @@ from agentfuse.llm.errors import (
     SpendCapEngagedError,
     UnknownTierError,
 )
-from agentfuse.llm.ledger import CostLedger, LedgerHold
-from agentfuse.llm.pii import ScrubReport, scrub_text
-from agentfuse.llm.pricing import LongContextPrice, ModelPrice, cost_usd
-from agentfuse.llm.providers.fake import (
+from failshut.llm.ledger import CostLedger, LedgerHold
+from failshut.llm.pii import ScrubReport, scrub_text
+from failshut.llm.pricing import LongContextPrice, ModelPrice, cost_usd
+from failshut.llm.providers.fake import (
     FakeFailure,
     FakeHang,
     FakeReply,
     estimate_tokens,
     request_input_tokens,
 )
-from agentfuse.llm.spend_cap import CLEAR, SpendCapGuard
-from agentfuse.llm.types import LLMRequest, Message, ProviderRequest, ProviderResponse, Usage
+from failshut.llm.spend_cap import CLEAR, SpendCapGuard
+from failshut.llm.types import LLMRequest, Message, ProviderRequest, ProviderResponse, Usage
 from tests.llm.stack import PRICE, ask, build_stack
 
 Fixtures = tuple[SingleConnectionSource, aioredis.Redis, str, ManualClock]

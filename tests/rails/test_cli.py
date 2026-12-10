@@ -15,8 +15,8 @@ import pytest
 import redis.asyncio as aioredis
 import structlog
 
-from agentfuse.cli import kill_switch as cli
-from agentfuse.cli import migrate
+from failshut.cli import kill_switch as cli
+from failshut.cli import migrate
 from tests.conftest import CONNECT_TIMEOUT_S, DATABASE_URL, MIGRATIONS, REDIS_URL
 
 PHRASE = "resume: the drill is over and checked"
@@ -30,9 +30,9 @@ def default_logging() -> Iterator[None]:
 
 @pytest.fixture
 def env(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("AGENTFUSE_DATABASE_URL", DATABASE_URL)
-    monkeypatch.setenv("AGENTFUSE_REDIS_URL", REDIS_URL)
-    monkeypatch.setenv("AGENTFUSE_KILL_SWITCH_CONFIRMATION", PHRASE)
+    monkeypatch.setenv("FAILSHUT_DATABASE_URL", DATABASE_URL)
+    monkeypatch.setenv("FAILSHUT_REDIS_URL", REDIS_URL)
+    monkeypatch.setenv("FAILSHUT_KILL_SWITCH_CONFIRMATION", PHRASE)
 
 
 async def _cleanup(scope: str) -> list[str]:
@@ -42,7 +42,7 @@ async def _cleanup(scope: str) -> list[str]:
         events = await conn.fetch("SELECT action FROM kill_switch_events WHERE scope = $1 ORDER BY id", scope)
         await conn.execute("DELETE FROM kill_switch_events WHERE scope = $1", scope)
         await conn.execute("DELETE FROM kill_switch_state WHERE scope = $1", scope)
-        await redis.delete(f"agentfuse:killswitch:{scope}")
+        await redis.delete(f"failshut:killswitch:{scope}")
         return [row["action"] for row in events]
     finally:
         await redis.aclose()
@@ -52,7 +52,7 @@ async def _cleanup(scope: str) -> list[str]:
 async def _redis_mode(scope: str) -> str | None:
     redis = aioredis.Redis.from_url(REDIS_URL, socket_timeout=1, decode_responses=True)
     try:
-        value = await redis.get(f"agentfuse:killswitch:{scope}")
+        value = await redis.get(f"failshut:killswitch:{scope}")
     finally:
         await redis.aclose()
     return None if value is None else str(value)
@@ -89,9 +89,9 @@ def test_kill_switch_cli_round_trip(
             monkeypatch, capsys, [*base, "engage", "--mode", "PAUSE", "--reason", "drill", "--actor", "ops"]
         )
         assert code == 0
-        assert f"Redis key 'agentfuse:killswitch:{scope}'" in out, "the operator sees which key was written"
+        assert f"Redis key 'failshut:killswitch:{scope}'" in out, "the operator sees which key was written"
         status = json.loads(_run(monkeypatch, capsys, [*base, "status"])[1])
-        assert (status["effective_mode"], status["redis_key"]) == ("PAUSE", f"agentfuse:killswitch:{scope}")
+        assert (status["effective_mode"], status["redis_key"]) == ("PAUSE", f"failshut:killswitch:{scope}")
         assert status["changed_at"] is not None
 
         wrong = ["clear", "--reason", "drill over", "--actor", "ops"]
@@ -133,8 +133,8 @@ def test_clear_reads_the_phrase_as_bytes(
 def test_status_prints_only_json_on_stdout_while_log_lines_go_to_stderr(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    monkeypatch.setenv("AGENTFUSE_REDIS_URL", "redis://localhost:1/0")
-    monkeypatch.setenv("AGENTFUSE_REDIS_CONNECT_TIMEOUT_S", "0.2")
+    monkeypatch.setenv("FAILSHUT_REDIS_URL", "redis://localhost:1/0")
+    monkeypatch.setenv("FAILSHUT_REDIS_CONNECT_TIMEOUT_S", "0.2")
     assert cli.main(["status"]) == 3
     captured = capsys.readouterr()
     assert json.loads(captured.out)["effective_mode"] == "HALT", "an abnormal state still parses"
@@ -142,7 +142,7 @@ def test_status_prints_only_json_on_stdout_while_log_lines_go_to_stderr(
 
 
 @pytest.mark.usefixtures("env")
-@pytest.mark.parametrize("unset", ["AGENTFUSE_DATABASE_URL", "AGENTFUSE_REDIS_URL"])
+@pytest.mark.parametrize("unset", ["FAILSHUT_DATABASE_URL", "FAILSHUT_REDIS_URL"])
 def test_a_store_left_unset_is_refused_rather_than_defaulted(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], unset: str
 ) -> None:
@@ -158,7 +158,7 @@ def test_a_store_left_unset_is_refused_rather_than_defaulted(
             capsys.readouterr().err
             == f"settings refused: {unset} not set: there is no default, so name the store explicitly\n"
         )
-    if unset == "AGENTFUSE_DATABASE_URL":
+    if unset == "FAILSHUT_DATABASE_URL":
         assert migrate.main([]) == 2
         assert unset in capsys.readouterr().err
 
@@ -168,8 +168,8 @@ def test_engage_still_stops_tools_while_postgres_is_down(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     scope = f"cli-{uuid.uuid4().hex[:8]}"
-    monkeypatch.setenv("AGENTFUSE_DATABASE_URL", "postgresql://nobody:nothing@localhost:1/none")
-    monkeypatch.setenv("AGENTFUSE_DB_CONNECT_TIMEOUT_S", "0.5")
+    monkeypatch.setenv("FAILSHUT_DATABASE_URL", "postgresql://nobody:nothing@localhost:1/none")
+    monkeypatch.setenv("FAILSHUT_DB_CONNECT_TIMEOUT_S", "0.5")
     try:
         engage = ["engage", "--reason", "db down", "--actor", "ops"]
         code = cli.main(["--scope", scope, "--custom-scope", *engage])
@@ -179,7 +179,7 @@ def test_engage_still_stops_tools_while_postgres_is_down(
         assert code == 1, "status cannot read the durable row, so it reports failure"
         assert out == "", "and prints nothing a status probe could parse as a state"
     finally:
-        monkeypatch.setenv("AGENTFUSE_DATABASE_URL", DATABASE_URL)
+        monkeypatch.setenv("FAILSHUT_DATABASE_URL", DATABASE_URL)
         live = asyncio.run(_redis_mode(scope))
         asyncio.run(_cleanup(scope))
     assert live == "HALT", "Redis was written first, so every tool already refuses"
@@ -189,9 +189,9 @@ def test_engage_still_stops_tools_while_postgres_is_down(
 @pytest.mark.parametrize(
     ("name", "value", "named"),
     [
-        ("AGENTFUSE_DATABSE_URL", "postgresql://agentfuse@localhost:1/none", "AGENTFUSE_DATABSE_URL"),
-        ("AGENTFUSE_PROVIDER_TIMEOUT_S", "inf", "AGENTFUSE_PROVIDER_TIMEOUT_S"),
-        ("AGENTFUSE_DAILY_CAP_USD_PER_PROVIDER", "-5", "AGENTFUSE_DAILY_CAP_USD_PER_PROVIDER"),
+        ("FAILSHUT_DATABSE_URL", "postgresql://failshut@localhost:1/none", "FAILSHUT_DATABSE_URL"),
+        ("FAILSHUT_PROVIDER_TIMEOUT_S", "inf", "FAILSHUT_PROVIDER_TIMEOUT_S"),
+        ("FAILSHUT_DAILY_CAP_USD_PER_PROVIDER", "-5", "FAILSHUT_DAILY_CAP_USD_PER_PROVIDER"),
     ],
     ids=["unknown-name", "infinite-timeout", "negative-cap"],
 )
@@ -234,7 +234,7 @@ async def test_migrate_cli_names_the_failed_version_and_prints_the_detail(
         "CREATE TABLE fc_detail (id integer PRIMARY KEY); INSERT INTO fc_detail VALUES (1);", encoding="utf-8"
     )
     (tmp_path / "0002_fc_detail_again.sql").write_text("INSERT INTO fc_detail VALUES (1);", encoding="utf-8")
-    monkeypatch.setenv("AGENTFUSE_DATABASE_URL", scratch_database)
+    monkeypatch.setenv("FAILSHUT_DATABASE_URL", scratch_database)
     assert await asyncio.to_thread(migrate.main, ["--dir", str(tmp_path)]) == 1
     err = capsys.readouterr().err
     assert "migration 0002_fc_detail_again failed: UniqueViolationError: duplicate key value" in err
@@ -251,14 +251,14 @@ def test_migrate_cli_fails_when_it_finds_no_migrations(
 def test_migrate_cli_prints_the_sql_for_other_migration_tools(capsys: pytest.CaptureFixture[str]) -> None:
     assert migrate.main(["--print-sql"]) == 0
     out = capsys.readouterr().out
-    assert "-- agentfuse migration 0001_llm_cost_ledger" in out
+    assert "-- failshut migration 0001_llm_cost_ledger" in out
     assert "CREATE TABLE IF NOT EXISTS llm_cost_ledger" in out
 
 
 def test_migrate_cli_waits_a_bounded_time_for_the_database(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    monkeypatch.setenv("AGENTFUSE_DATABASE_URL", "postgresql://agentfuse:agentfuse@localhost:1/agentfuse")
+    monkeypatch.setenv("FAILSHUT_DATABASE_URL", "postgresql://failshut:failshut@localhost:1/failshut")
     monkeypatch.setattr(migrate, "RETRY_INTERVAL_S", 0.05)
     started = time.monotonic()
     assert migrate.main(["--wait", "0.3"]) == 1

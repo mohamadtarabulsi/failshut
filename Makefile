@@ -17,10 +17,10 @@ endif
 
 export HOST_PORT_POSTGRES ?= 5432
 export HOST_PORT_REDIS ?= 6379
-export AGENTFUSE_DATABASE_URL ?= postgresql://agentfuse:agentfuse@localhost:$(HOST_PORT_POSTGRES)/agentfuse
-export AGENTFUSE_REDIS_URL ?= redis://localhost:$(HOST_PORT_REDIS)/0
-export AGENTFUSE_TEST_DATABASE_URL ?= postgresql://agentfuse:agentfuse@localhost:$(HOST_PORT_POSTGRES)/agentfuse_test
-export AGENTFUSE_TEST_REDIS_URL ?= redis://localhost:$(HOST_PORT_REDIS)/15
+export FAILSHUT_DATABASE_URL ?= postgresql://failshut:failshut@localhost:$(HOST_PORT_POSTGRES)/failshut
+export FAILSHUT_REDIS_URL ?= redis://localhost:$(HOST_PORT_REDIS)/0
+export FAILSHUT_TEST_DATABASE_URL ?= postgresql://failshut:failshut@localhost:$(HOST_PORT_POSTGRES)/failshut_test
+export FAILSHUT_TEST_REDIS_URL ?= redis://localhost:$(HOST_PORT_REDIS)/15
 
 .PHONY: help install up down test lint typecheck pit-check mutation mutation-selftest licenses secrets demo demo-logs check
 
@@ -52,10 +52,10 @@ typecheck: ## mypy --strict
 	$(PYTHON) -m mypy
 
 pit-check: ## Every read of a point-in-time table bounds both time axes
-	$(PYTHON) -m agentfuse.tools.pit_scan
+	$(PYTHON) -m failshut.tools.pit_scan
 
 mutation: ## Mutation gate on lines changed since BASE (default origin/main)
-	$(PYTHON) -m agentfuse.tools.mutation_gate --base $(BASE)
+	$(PYTHON) -m failshut.tools.mutation_gate --base $(BASE)
 
 mutation-selftest: ## Show the gate going red on an unpinned guard
 	$(PYTHON) tools/mutation_selftest.py

@@ -7,21 +7,21 @@ from decimal import Decimal
 
 import redis.asyncio as aioredis
 
-from agentfuse.core.clock import ManualClock
-from agentfuse.core.db import ConnectionSource
-from agentfuse.core.redis_atomic import CappedCounter
-from agentfuse.llm.budgets import BudgetAlert, BudgetMonitor
-from agentfuse.llm.cache_guard import StaticBlockRegistry
-from agentfuse.llm.circuit_breaker import BreakerConfig, BreakerRegistry
-from agentfuse.llm.daily_cap import DailyCap
-from agentfuse.llm.errors import HEALTH_NEUTRAL_ERRORS
-from agentfuse.llm.gateway import Gateway
-from agentfuse.llm.ledger import CostLedger
-from agentfuse.llm.pricing import ModelPrice
-from agentfuse.llm.providers.fake import FakeProvider
-from agentfuse.llm.router import ModelSpec, TierRouter
-from agentfuse.llm.spend_cap import SpendCapGuard
-from agentfuse.llm.types import LLMRequest, Message
+from failshut.core.clock import ManualClock
+from failshut.core.db import ConnectionSource
+from failshut.core.redis_atomic import CappedCounter
+from failshut.llm.budgets import BudgetAlert, BudgetMonitor
+from failshut.llm.cache_guard import StaticBlockRegistry
+from failshut.llm.circuit_breaker import BreakerConfig, BreakerRegistry
+from failshut.llm.daily_cap import DailyCap
+from failshut.llm.errors import HEALTH_NEUTRAL_ERRORS
+from failshut.llm.gateway import Gateway
+from failshut.llm.ledger import CostLedger
+from failshut.llm.pricing import ModelPrice
+from failshut.llm.providers.fake import FakeProvider
+from failshut.llm.router import ModelSpec, TierRouter
+from failshut.llm.spend_cap import SpendCapGuard
+from failshut.llm.types import LLMRequest, Message
 
 PRICE = ModelPrice(
     input_per_mtok=Decimal("3"),

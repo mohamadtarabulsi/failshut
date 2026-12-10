@@ -32,11 +32,11 @@ jobs:
         run: |
           python -m venv /tmp/wheel
           /tmp/wheel/bin/pip install dist/*.whl
-          /tmp/wheel/bin/agentfuse-migrate --print-sql > /dev/null
+          /tmp/wheel/bin/failshut-migrate --print-sql > /dev/null
           for command in kill-switch spend-cap pit-check mutation-gate; do
-            /tmp/wheel/bin/agentfuse-$command --help > /dev/null
+            /tmp/wheel/bin/failshut-$command --help > /dev/null
           done
-          /tmp/wheel/bin/python -c "import agentfuse.llm, agentfuse.mcp, agentfuse.llm.providers.openrouter"
+          /tmp/wheel/bin/python -c "import failshut.llm, failshut.mcp, failshut.llm.providers.openrouter"
       - uses: actions/upload-artifact@v4
         with:
           name: dist
@@ -51,7 +51,7 @@ jobs:
     # Add required reviewers to this environment to approve releases by hand.
     environment:
       name: pypi
-      url: https://pypi.org/project/agentfuse/
+      url: https://pypi.org/project/failshut/
     permissions:
       id-token: write
     steps:

@@ -7,9 +7,9 @@ from dataclasses import dataclass
 
 import redis.asyncio as aioredis
 
-from agentfuse.core.clock import ManualClock
-from agentfuse.core.db import ConnectionSource
-from agentfuse.core.settings import DEFAULT_APP_ROLE
+from failshut.core.clock import ManualClock
+from failshut.core.db import ConnectionSource
+from failshut.core.settings import DEFAULT_APP_ROLE
 
 CONFIRMATION = "resume: the demo operator has checked the cause"
 
@@ -41,4 +41,4 @@ class DemoContext:
     key_prefix: str
     clock: ManualClock
     out: Callable[[str], None]
-    app_role: str = DEFAULT_APP_ROLE  # role tenant reads run as (AGENTFUSE_DB_APP_ROLE)
+    app_role: str = DEFAULT_APP_ROLE  # role tenant reads run as (FAILSHUT_DB_APP_ROLE)

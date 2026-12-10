@@ -13,18 +13,18 @@ import pytest
 import redis.asyncio as aioredis
 from redis.exceptions import RedisError
 
-from agentfuse.core.clock import ManualClock
-from agentfuse.core.db import DB_ERRORS, SingleConnectionSource, apply_migrations, packaged_migrations
-from agentfuse.core.redis_client import make_redis
+from failshut.core.clock import ManualClock
+from failshut.core.db import DB_ERRORS, SingleConnectionSource, apply_migrations, packaged_migrations
+from failshut.core.redis_client import make_redis
 
 ROOT = Path(__file__).resolve().parents[1]
 # Test the migrations the installed package ships.
 MIGRATIONS = packaged_migrations()
 
 DATABASE_URL = os.environ.get(
-    "AGENTFUSE_TEST_DATABASE_URL", "postgresql://agentfuse:agentfuse@localhost:5432/agentfuse_test"
+    "FAILSHUT_TEST_DATABASE_URL", "postgresql://failshut:failshut@localhost:5432/failshut_test"
 )
-REDIS_URL = os.environ.get("AGENTFUSE_TEST_REDIS_URL", "redis://localhost:6379/15")
+REDIS_URL = os.environ.get("FAILSHUT_TEST_REDIS_URL", "redis://localhost:6379/15")
 CONNECT_TIMEOUT_S = 5.0
 
 # Nothing listens on this port.
@@ -79,7 +79,7 @@ def pytest_sessionstart(session: pytest.Session) -> None:
     except SharedDatabaseError as exc:
         pytest.exit(
             f"the test database must be dedicated to the suite and empty ({exc}): {DATABASE_URL}. "
-            "Point AGENTFUSE_TEST_DATABASE_URL at its own database (drop and recreate it to reset).",
+            "Point FAILSHUT_TEST_DATABASE_URL at its own database (drop and recreate it to reset).",
             returncode=3,
         )
     except (*DB_ERRORS, RedisError) as exc:
@@ -92,9 +92,9 @@ def pytest_sessionstart(session: pytest.Session) -> None:
 
 @pytest.fixture(autouse=True)
 def no_outside_settings(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Hide the shell's ``AGENTFUSE_*`` settings, except ``AGENTFUSE_TEST_*``."""
+    """Hide the shell's ``FAILSHUT_*`` settings, except ``FAILSHUT_TEST_*``."""
     for name in list(os.environ):
-        if name.startswith("AGENTFUSE_") and not name.startswith("AGENTFUSE_TEST_"):
+        if name.startswith("FAILSHUT_") and not name.startswith("FAILSHUT_TEST_"):
             monkeypatch.delenv(name)
 
 
@@ -120,7 +120,7 @@ def db(db_conn: asyncpg.Connection) -> SingleConnectionSource:
 @pytest.fixture
 async def scratch_database() -> AsyncIterator[str]:
     """A fresh migrated database for a test that commits; dropped afterwards."""
-    name = f"agentfuse_scratch_{uuid.uuid4().hex[:12]}"
+    name = f"failshut_scratch_{uuid.uuid4().hex[:12]}"
     admin = await asyncpg.connect(DATABASE_URL, timeout=CONNECT_TIMEOUT_S)
     try:
         await admin.execute(f'CREATE DATABASE "{name}"')

@@ -12,8 +12,8 @@ from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 
-from agentfuse.mcp.market import Quote, UnknownSymbolError
-from agentfuse.rails.bounded_loss import OptionContract, Right, format_osi, parse_instrument
+from failshut.mcp.market import Quote, UnknownSymbolError
+from failshut.rails.bounded_loss import OptionContract, Right, format_osi, parse_instrument
 
 STARTING_PRICES: dict[str, float] = {"ALFA": 100.0, "BRVO": 45.0, "CHRL": 230.0, "DLTA": 12.5}
 """Fictional tickers and their starting prices."""

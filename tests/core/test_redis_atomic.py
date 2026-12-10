@@ -5,7 +5,7 @@ import asyncio
 import pytest
 import redis.asyncio as aioredis
 
-from agentfuse.core.redis_atomic import COUNTED_SUFFIX, SEEDED_MARKER, CappedCounter, CounterUnavailableError
+from failshut.core.redis_atomic import COUNTED_SUFFIX, SEEDED_MARKER, CappedCounter, CounterUnavailableError
 
 
 async def test_reserve_admits_up_to_the_cap_and_refuses_beyond(

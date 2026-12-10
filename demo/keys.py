@@ -14,9 +14,9 @@ import sys
 from datetime import UTC, datetime
 from pathlib import Path
 
-from agentfuse.core.settings import Settings
-from agentfuse.mcp.keys import KeyPair, generate_keypair, issue_token
-from agentfuse.mcp.tools import BUILTIN_SCOPES
+from failshut.core.settings import Settings
+from failshut.mcp.keys import KeyPair, generate_keypair, issue_token
+from failshut.mcp.tools import BUILTIN_SCOPES
 
 PRIVATE_NAME = "issuer.pem"
 PUBLIC_NAME = "issuer.pub.pem"

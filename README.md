@@ -1,6 +1,6 @@
-# agentfuse
+# failshut
 
-[![ci](https://github.com/mohamadtarabulsi/agentfuse/actions/workflows/ci.yml/badge.svg)](https://github.com/mohamadtarabulsi/agentfuse/actions/workflows/ci.yml)
+[![ci](https://github.com/mohamadtarabulsi/failshut/actions/workflows/ci.yml/badge.svg)](https://github.com/mohamadtarabulsi/failshut/actions/workflows/ci.yml)
 
 Fail-closed infrastructure for LLM agents that touch money.
 
@@ -16,10 +16,10 @@ stands apart from the agent path:
 
 | Part | What it does |
 |---|---|
-| **LLM gateway** (`src/agentfuse/llm`) | Routes each request through PII scrubbing, a prompt-cache guard, a per-model circuit breaker, a per-provider daily cap, a global spend cap and a durable cost ledger, with fallback across models: your own provider adapters, or text models OpenRouter serves at fixed per-token prices. |
-| **Locked-down MCP server** (`src/agentfuse/mcp`, `src/agentfuse/rails`) | A Model Context Protocol server with three read-only tools (`get_quote`, `list_positions`, `check_max_loss`) over the market data you pass in (synthetic in the demo). It verifies its own JWTs, takes the tenant from the token, validates closed-set arguments, audits every call, refuses every tool call while a kill switch is engaged, and refuses option orders with unbounded loss. |
-| **Verification kit** (`tests`, `tools`, `src/agentfuse/tools`, `.github/workflows/ci.yml`) | Tests on real Postgres and Redis that fail rather than skip when those are missing, row-level security proven from a non-privileged login, and a mutation gate that fails a change whose guards the tests do not pin. |
-| **Point-in-time data guards** (`src/agentfuse/pit`, `src/agentfuse/tools/pit_scan.py`) | For machine-learning training data and backtests, not for the agent: nothing in the gateway or the MCP server uses them. They keep a model trained, or a strategy tested, on history from seeing a value before it was known: as-of reads, a bitemporal store, a CI check for reads not bounded in time, and purged k-fold splits with an embargo. |
+| **LLM gateway** (`src/failshut/llm`) | Routes each request through PII scrubbing, a prompt-cache guard, a per-model circuit breaker, a per-provider daily cap, a global spend cap and a durable cost ledger, with fallback across models: your own provider adapters, or text models OpenRouter serves at fixed per-token prices. |
+| **Locked-down MCP server** (`src/failshut/mcp`, `src/failshut/rails`) | A Model Context Protocol server with three read-only tools (`get_quote`, `list_positions`, `check_max_loss`) over the market data you pass in (synthetic in the demo). It verifies its own JWTs, takes the tenant from the token, validates closed-set arguments, audits every call, refuses every tool call while a kill switch is engaged, and refuses option orders with unbounded loss. |
+| **Verification kit** (`tests`, `tools`, `src/failshut/tools`, `.github/workflows/ci.yml`) | Tests on real Postgres and Redis that fail rather than skip when those are missing, row-level security proven from a non-privileged login, and a mutation gate that fails a change whose guards the tests do not pin. |
+| **Point-in-time data guards** (`src/failshut/pit`, `src/failshut/tools/pit_scan.py`) | For machine-learning training data and backtests, not for the agent: nothing in the gateway or the MCP server uses them. They keep a model trained, or a strategy tested, on history from seeing a value before it was known: as-of reads, a bitemporal store, a CI check for reads not bounded in time, and purged k-fold splits with an embargo. |
 
 The tests and the demo run on synthetic data and scriptable fake providers, so they need
 no API keys; to call real models, give `OpenRouterProvider` an OpenRouter key (see [Any
@@ -29,19 +29,19 @@ value, marked as illustrative, not production.
 
 ## Quick start: one guarded model call
 
-agentfuse is alpha software under Apache-2.0. It charges nothing itself; OpenRouter bills
+failshut is alpha software under Apache-2.0. It charges nothing itself; OpenRouter bills
 your own key for each call. You need Python 3.12, Docker with Compose 2.24+ and an
 [OpenRouter](https://openrouter.ai) API key, and a clone: the examples are not part of
 the installed package.
 
 ```bash
-git clone https://github.com/mohamadtarabulsi/agentfuse && cd agentfuse
+git clone https://github.com/mohamadtarabulsi/failshut && cd failshut
 make install && make up    # .venv, then Postgres and Redis in Docker, migrated (and the demo services)
-export AGENTFUSE_DATABASE_URL=postgresql://agentfuse:agentfuse@localhost:5432/agentfuse
-export AGENTFUSE_REDIS_URL=redis://localhost:6379/0
+export FAILSHUT_DATABASE_URL=postgresql://failshut:failshut@localhost:5432/failshut
+export FAILSHUT_REDIS_URL=redis://localhost:6379/0
 export OPENROUTER_API_KEY=...          # your own key: openrouter.ai, Settings, API Keys
 .venv/bin/python examples/openrouter_quickstart.py mistralai/mistral-nemo meta-llama/llama-3.1-8b-instruct
-.venv/bin/agentfuse-spend-cap status   # month-to-date spend against the monthly cap
+.venv/bin/failshut-spend-cap status   # month-to-date spend against the monthly cap
 make down                              # stop the stack and delete its volumes
 ```
 
@@ -54,7 +54,7 @@ read, the call is refused.
 
 ## Use it in your project
 
-agentfuse is a library first; the demo services are thin wrappers around it. It needs
+failshut is a library first; the demo services are thin wrappers around it. It needs
 Python 3.12+. The gateway, the MCP server and the kill switch also need Postgres and Redis
 (CI tests Postgres 16 and Redis 7): Postgres keeps the durable record (the cost ledger,
 the switches and their history, the audit rows) and Redis the counters and flags read on
@@ -66,80 +66,80 @@ from Postgres, and never reads as "go", but each rebuild is a burst of ledger re
 ### Install and create the tables
 
 ```bash
-pip install "agentfuse @ git+https://github.com/mohamadtarabulsi/agentfuse"
-# extras go before the @: "agentfuse[anthropic,gate] @ git+https://..." adds the
+pip install "failshut @ git+https://github.com/mohamadtarabulsi/failshut"
+# extras go before the @: "failshut[anthropic,gate] @ git+https://..." adds the
 # Anthropic SDK and the mutation gate's coverage dependency (OpenRouter needs no extra)
 
-export AGENTFUSE_DATABASE_URL=postgresql://app@localhost:5432/app?search_path=agentfuse
+export FAILSHUT_DATABASE_URL=postgresql://app@localhost:5432/app?search_path=failshut
 # (the schema it names must exist first, see below; or leave ?search_path= out)
-export AGENTFUSE_REDIS_URL=redis://localhost:6379/0
-psql postgresql://app@localhost:5432/app -c 'CREATE SCHEMA IF NOT EXISTS agentfuse'   # the schema search_path names
-agentfuse-migrate            # applies the packaged migrations, once each
-agentfuse-migrate --print-sql > agentfuse.sql   # or hand the SQL to your own migration tool
+export FAILSHUT_REDIS_URL=redis://localhost:6379/0
+psql postgresql://app@localhost:5432/app -c 'CREATE SCHEMA IF NOT EXISTS failshut'   # the schema search_path names
+failshut-migrate            # applies the packaged migrations, once each
+failshut-migrate --print-sql > failshut.sql   # or hand the SQL to your own migration tool
 ```
 
-agentfuse is not on PyPI yet: a version tag publishes it there once the one-time setup in
+failshut is not on PyPI yet: a version tag publishes it there once the one-time setup in
 [docs/releasing.md](docs/releasing.md) is done, and until then a project there under that
 name is not this one. Install from the repository or from a wheel you build with
 `pip wheel --no-deps -w dist .` (without `--no-deps`, `pip wheel` also writes a wheel for
 every dependency). Both URLs are required: there is no default, so a process that was not
 told where its stores are stops at start-up instead of reaching a local database by
-accident. `agentfuse-migrate` prints the database and schema it applied the migrations to.
+accident. `failshut-migrate` prints the database and schema it applied the migrations to.
 Naming a schema in `search_path` (create it first) keeps the tables out of yours; the
-suite passes with every table in one. Only asyncpg, which agentfuse uses, reads
-`?search_path=` in a URL; psql and psycopg refuse it. `?options=-csearch_path%3Dagentfuse`
+suite passes with every table in one. Only asyncpg, which failshut uses, reads
+`?search_path=` in a URL; psql and psycopg refuse it. `?options=-csearch_path%3Dfailshut`
 names the schema in a form all three accept, for a URL your own tools share. The printed
-SQL records each version in `agentfuse_schema_migrations` as `agentfuse-migrate` does, so
+SQL records each version in `failshut_schema_migrations` as `failshut-migrate` does, so
 running the command after the file was applied applies nothing twice. Apply the file as
-the login role in `AGENTFUSE_DATABASE_URL`, with the same `search_path`: the tables belong
+the login role in `FAILSHUT_DATABASE_URL`, with the same `search_path`: the tables belong
 to whoever runs it, and the only role it grants access to is the app role (below), which
 gets `USAGE` on the schema and `SELECT` on the two tenant tables. A DBA applying it for
 that role runs, for example:
 
 ```bash
-psql -d app -v ON_ERROR_STOP=1 -c 'SET ROLE app' -c 'SET search_path = agentfuse' -f agentfuse.sql
+psql -d app -v ON_ERROR_STOP=1 -c 'SET ROLE app' -c 'SET search_path = failshut' -f failshut.sql
 ```
 
-The tenant-data migration creates the app role named by `AGENTFUSE_DB_APP_ROLE`
-(`agentfuse_app` by default), a `NOLOGIN` role without `BYPASSRLS`, and refuses to reuse
+The tenant-data migration creates the app role named by `FAILSHUT_DB_APP_ROLE`
+(`failshut_app` by default), a `NOLOGIN` role without `BYPASSRLS`, and refuses to reuse
 an existing role of that name that can log in or bypass row-level security. The role that
 runs the migrations owns the tables, and the MCP server's login role switches to the app
 role for every tenant read, so it must be a member of it; run the migrations as that login
 role. Roles belong to the whole Postgres cluster, and every member of the app role can
 read the tenant tables of each database that ran the migrations with it, so deployments
 that share a cluster (staging and production on one instance, say) each set their own
-`AGENTFUSE_DB_APP_ROLE` before their first migration (the printed SQL carries it too), as
+`FAILSHUT_DB_APP_ROLE` before their first migration (the printed SQL carries it too), as
 they set their own Redis key prefix. A login role with `CREATEROLE` creates the app role
 and grants it to itself, but only while the role does not exist yet. Otherwise a DBA runs
-this once (with the app role's name), and then the login role runs `agentfuse-migrate`;
+this once (with the app role's name), and then the login role runs `failshut-migrate`;
 when a step is missing, the migration stops and its hint names the statement:
 
 ```sql
-CREATE ROLE agentfuse_app NOLOGIN NOBYPASSRLS;
-GRANT agentfuse_app TO app;                  -- the login role in AGENTFUSE_DATABASE_URL
--- Unless app owns the schema (CREATE SCHEMA agentfuse AUTHORIZATION app), also:
-GRANT USAGE, CREATE ON SCHEMA agentfuse TO app;
-GRANT USAGE ON SCHEMA agentfuse TO agentfuse_app;
+CREATE ROLE failshut_app NOLOGIN NOBYPASSRLS;
+GRANT failshut_app TO app;                  -- the login role in FAILSHUT_DATABASE_URL
+-- Unless app owns the schema (CREATE SCHEMA failshut AUTHORIZATION app), also:
+GRANT USAGE, CREATE ON SCHEMA failshut TO app;
+GRANT USAGE ON SCHEMA failshut TO failshut_app;
 ```
 
 From Postgres 16 on, a membership granted `WITH SET FALSE` does not let the login role
 switch to the app role; a plain `GRANT` leaves that option as it is, so the hint says
-`GRANT agentfuse_app TO app WITH SET TRUE`.
+`GRANT failshut_app TO app WITH SET TRUE`.
 
-Every setting is an `AGENTFUSE_*` environment variable read by `Settings.from_env()`;
+Every setting is a `FAILSHUT_*` environment variable read by `Settings.from_env()`;
 [`.env.example`](.env.example) lists them with their example values. A limit you do not
-set takes that illustrative default, so set `AGENTFUSE_DAILY_CAP_USD_PER_PROVIDER` and
-`AGENTFUSE_GLOBAL_MONTHLY_CAP_USD` to your own before the first real call. An unknown
-`AGENTFUSE_*` name stops start-up (`UnknownSettingError` lists it), so a misspelled limit
+set takes that illustrative default, so set `FAILSHUT_DAILY_CAP_USD_PER_PROVIDER` and
+`FAILSHUT_GLOBAL_MONTHLY_CAP_USD` to your own before the first real call. An unknown
+`FAILSHUT_*` name stops start-up (`UnknownSettingError` lists it), so a misspelled limit
 cannot leave the default in force; so does an infinite or negative limit, or a timeout
 above an hour. Processes that share caps and switches must share
-`AGENTFUSE_REDIS_KEY_PREFIX`; two deployments on one Redis must not.
+`FAILSHUT_REDIS_KEY_PREFIX`; two deployments on one Redis must not.
 
 ### The LLM gateway
 
 ```python
-from agentfuse.core import Settings, configure_logging
-from agentfuse.llm import LLMRequest, Message, ModelSpec, create_gateway
+from failshut.core import Settings, configure_logging
+from failshut.llm import LLMRequest, Message, ModelSpec, create_gateway
 
 configure_logging()
 service = await create_gateway(
@@ -178,8 +178,8 @@ tokens at the model's dearest input rate, plus `max_output_tokens` at its output
   `ProviderResponse` breaks the contract: it raises `TypeError`, counts against the
   model's breaker and keeps the worst case. `OpenRouterProvider`
   ([below](#any-model-through-openrouter)) and
-  `agentfuse.llm.providers.anthropic.AnthropicProvider` (extra `anthropic`, switched on by
-  `AGENTFUSE_ANTHROPIC_ENABLED=1`) are two.
+  `failshut.llm.providers.anthropic.AnthropicProvider` (extra `anthropic`, switched on by
+  `FAILSHUT_ANTHROPIC_ENABLED=1`) are two.
 - **Cancelling a call** (a timeout around `complete()`, a client that went away) leaves
   no row `reserved`: cancelled before the provider was called, the attempt is released;
   while it runs, the worst case is kept as `estimated`; after it replied, the exact cost
@@ -200,15 +200,15 @@ tokens at the model's dearest input rate, plus `max_output_tokens` at its output
   timeout, say) without naming that call (`no_model_available` does name every model
   tried): the ledger rows under the request id are the record of what was sent.
 - **Two caps limit spend; the tier budget only alerts.** Before a provider is called, the
-  call's worst case is reserved under `AGENTFUSE_DAILY_CAP_USD_PER_PROVIDER` (per
-  provider, per UTC day) and `AGENTFUSE_GLOBAL_MONTHLY_CAP_USD` (all spend, per UTC
+  call's worst case is reserved under `FAILSHUT_DAILY_CAP_USD_PER_PROVIDER` (per
+  provider, per UTC day) and `FAILSHUT_GLOBAL_MONTHLY_CAP_USD` (all spend, per UTC
   month). A model that does not fit is skipped for the next one in its tier; when none
   fits the call is refused (`no_model_available`, with `daily_cap_exceeded` or
   `monthly_cap_exceeded` in the trail), and when settled spend leaves no model room under
   the monthly cap the spend flag engages (`spend_cap_engaged`) until an operator clears
-  it. `AGENTFUSE_TIER_MONTHLY_BUDGET_USD` refuses nothing: once per tier and UTC month,
+  it. `FAILSHUT_TIER_MONTHLY_BUDGET_USD` refuses nothing: once per tier and UTC month,
   at 50, 75, 90 and 100 percent of it (illustrative thresholds,
-  `agentfuse.llm.budgets.ALERT_THRESHOLDS_PCT`), it logs a `budget.threshold_crossed`
+  `failshut.llm.budgets.ALERT_THRESHOLDS_PCT`), it logs a `budget.threshold_crossed`
   warning and writes an `llm_budget_alerts` row. The values in `.env.example` are
   illustrative.
 - **A request id is billed once.** `LLMRequest.request_id` defaults to a fresh UUID. Pass
@@ -234,7 +234,7 @@ tokens at the model's dearest input rate, plus `max_output_tokens` at its output
   addresses and phone numbers. The scan repeats until it finds nothing new, so scrubbing
   is idempotent (for text that stays under the 1 Mi-character scrub bound once
   scrubbed). Names, postal addresses, bank account numbers and secrets written as prose
-  are not caught; the module docstring of `agentfuse.llm.pii` has the full table. The
+  are not caught; the module docstring of `failshut.llm.pii` has the full table. The
   cost is linear, from about 0.1 to 1 s per MiB of ordinary text to about 6 s per MiB
   for the worst inputs found (illustrative, one laptop core). A request whose messages
   hold more than 1,024 characters is scrubbed in a worker thread, one such request at a
@@ -265,7 +265,7 @@ tokens at the model's dearest input rate, plus `max_output_tokens` at its output
   know passes, so put live data in `messages`. When a reviewed block of fixed text trips
   it (`US equities trade from 9:30 to 16:00 ET.`), name the kinds it may hold:
   `blocks.declare("hours", text, allow=("clock_time",))`; the kinds are listed in
-  `agentfuse.llm.cache_guard.LIVE_DATA_KINDS`. PII is always refused, and that includes
+  `failshut.llm.cache_guard.LIVE_DATA_KINDS`. PII is always refused, and that includes
   the scrubber's false positives (a list of strike prices that reads as a phone number,
   `Secret: never share it.`): reword such a block; the error names the kind.
 - **Prices** are `ModelPrice` per million tokens and take all four rates
@@ -280,8 +280,8 @@ tokens at the model's dearest input rate, plus `max_output_tokens` at its output
   source and a `redis.asyncio` client instead of building them from settings. It reads no
   settings itself: pass `limits=GatewayLimits.from_settings(settings, tiers=tiers)` and
   `key_prefix=settings.redis_key_prefix`, or it runs on the illustrative defaults under
-  the `agentfuse` prefix. The client must return `str`: build it with
-  `agentfuse.core.make_redis`, which also sets its timeouts. With a client that returns
+  the `failshut` prefix. The client must return `str`: build it with
+  `failshut.core.make_redis`, which also sets its timeouts. With a client that returns
   bytes, the spend flag never reads as clear and every call is refused
   (`spend_cap_engaged`).
 
@@ -291,7 +291,7 @@ One [OpenRouter](https://openrouter.ai) key reaches models from many vendors, an
 `OpenRouterProvider` puts each of them behind the gateway. It needs no extra:
 
 ```python
-from agentfuse.llm.providers.openrouter import OpenRouterProvider, openrouter_models
+from failshut.llm.providers.openrouter import OpenRouterProvider, openrouter_models
 
 # Ids from openrouter.ai/models, most preferred first, priced from OpenRouter's model list.
 models = await openrouter_models(["mistralai/mistral-nemo", "meta-llama/llama-3.1-8b-instruct"])
@@ -333,7 +333,7 @@ ids as arguments and makes one call. What the adapter does to keep the ledger ho
   the usage OpenRouter reports with them. Each failure is logged as `openrouter_error`
   with OpenRouter's message, since the gateway's fallback reports only the error's class.
 - **One provider name, one daily cap.** Every model reached this way has the provider name
-  `openrouter`, so `AGENTFUSE_DAILY_CAP_USD_PER_PROVIDER` caps them together. Breakers are
+  `openrouter`, so `FAILSHUT_DAILY_CAP_USD_PER_PROVIDER` caps them together. Breakers are
   per model, so one failing model does not stop the others.
 - **The ledger records what was charged.** When the `cost` OpenRouter reports (plus the
   upstream charge, with your own provider key) is above what the usage costs at the
@@ -347,7 +347,7 @@ ids as arguments and makes one call. What the adapter does to keep the ledger ho
 ### The MCP server
 
 ```python
-from agentfuse.mcp import TOOLS, create_mcp_app
+from failshut.mcp import TOOLS, create_mcp_app
 
 service = await create_mcp_app(Settings.from_env(), market=MyMarket(), tools=[*TOOLS, MY_TOOL])
 # service.app is an ASGI app: serve it with uvicorn, and await service.aclose() on shutdown.
@@ -359,23 +359,23 @@ service = await create_mcp_app(Settings.from_env(), market=MyMarket(), tools=[*T
 `Decimal`) or raises `UnknownSymbolError`.
 
 - **Tokens** come from your identity provider: set exactly one of
-  `AGENTFUSE_MCP_JWKS_URL` and `AGENTFUSE_MCP_PUBLIC_KEY_FILE` (one PEM public key;
+  `FAILSHUT_MCP_JWKS_URL` and `FAILSHUT_MCP_PUBLIC_KEY_FILE` (one PEM public key;
   `.env.example` sets this one, so empty it for a JWKS URL), the issuer and the audience,
-  and the claim and pattern that name the tenant. With `AGENTFUSE_MCP_RESOURCE_URL` and
-  `AGENTFUSE_MCP_AUTHORIZATION_SERVERS` set, the server publishes the OAuth metadata that
+  and the claim and pattern that name the tenant. With `FAILSHUT_MCP_RESOURCE_URL` and
+  `FAILSHUT_MCP_AUTHORIZATION_SERVERS` set, the server publishes the OAuth metadata that
   MCP clients use to find where to get a token.
-- **What a token must carry:** a signature in one of `AGENTFUSE_MCP_ALGORITHMS`; `iss`
+- **What a token must carry:** a signature in one of `FAILSHUT_MCP_ALGORITHMS`; `iss`
   and `aud` equal to the configured issuer and audience; `exp` and `iat`, at most
-  `AGENTFUSE_MCP_TOKEN_MAX_LIFETIME_S` apart; and the tenant claim
-  (`AGENTFUSE_MCP_TENANT_CLAIM`, `sub` by default), matching
-  `AGENTFUSE_MCP_TENANT_PATTERN` in full. The default pattern takes upper-case ids such as
+  `FAILSHUT_MCP_TOKEN_MAX_LIFETIME_S` apart; and the tenant claim
+  (`FAILSHUT_MCP_TENANT_CLAIM`, `sub` by default), matching
+  `FAILSHUT_MCP_TENANT_PATTERN` in full. The default pattern takes upper-case ids such as
   `ACCT-DEMO-0001`, so a `sub` from your identity provider (a UUID, say) is refused with
   401 until you set a pattern that fits it. A missing claim is a 401. Scopes are read from
   `scope` and `scp`, each a space-separated string or a list. The built-in tools need
   `quotes:read`, `positions:read` and `risk:check` (`BUILTIN_SCOPES`); a token without a
   tool's scope is refused that tool.
 - **Host names:** the server accepts only the `Host` headers in
-  `AGENTFUSE_MCP_ALLOWED_HOSTS` (DNS-rebinding protection; `localhost` and `127.0.0.1`
+  `FAILSHUT_MCP_ALLOWED_HOSTS` (DNS-rebinding protection; `localhost` and `127.0.0.1`
   with an explicit port by default) and answers 421 to any other, after the token check
   (a request without a valid token gets 401 first). List a host as clients send it:
   `mcp.example.com` (or `localhost`) on the scheme's default port, `mcp.example.com:*`
@@ -398,14 +398,14 @@ service = await create_mcp_app(Settings.from_env(), market=MyMarket(), tools=[*T
   `USAGE` on its schema, and read in one transaction, from any driver:
 
   ```sql
-  SET LOCAL ROLE agentfuse_app;                       -- AGENTFUSE_DB_APP_ROLE
+  SET LOCAL ROLE failshut_app;                       -- FAILSHUT_DB_APP_ROLE
   SELECT set_config('app.tenant_id', $1, true);       -- $1: current_tenant()
   SELECT row_security_active('customer_accounts');    -- refuse the call unless true
   SELECT balance FROM customer_accounts WHERE account_id = $2;
   ```
 
 - **Tenant data** for the built-in tools is read from `tenant_accounts` and
-  `tenant_positions` under row-level security, as the app role (`AGENTFUSE_DB_APP_ROLE`);
+  `tenant_positions` under row-level security, as the app role (`FAILSHUT_DB_APP_ROLE`);
   pass `tenants=` to read it from elsewhere.
   The policy is forced on the table owner too, so a role that writes these rows and does
   not bypass row-level security names the tenant in the same transaction first,
@@ -414,16 +414,16 @@ service = await create_mcp_app(Settings.from_env(), market=MyMarket(), tools=[*T
 
 ### The rails and guards on their own
 
-- `agentfuse.rails.bounded_loss.check_order(legs, account, max_loss_limit_usd=...)` is a
+- `failshut.rails.bounded_loss.check_order(legs, account, max_loss_limit_usd=...)` is a
   pure function: no database, no network. It returns a verdict with the structure, the
   refusal and the worst-case loss.
-- `agentfuse.rails.kill_switch.KillSwitch`: call `await switch.refuse_while_engaged()`
+- `failshut.rails.kill_switch.KillSwitch`: call `await switch.refuse_while_engaged()`
   before any action your own services take, and operate it with the CLI below. Build it
   with `KillSwitch.from_settings(settings, db, redis)`, where `db` is a connection source
   such as `PoolSource` and `redis` comes from `make_redis`: it reads the same Redis key
-  (`AGENTFUSE_REDIS_KEY_PREFIX`) and confirmation phrase as the CLI and the MCP server,
+  (`FAILSHUT_REDIS_KEY_PREFIX`) and confirmation phrase as the CLI and the MCP server,
   so one `engage` from the CLI stops your services and the MCP server alike.
-- `agentfuse.pit` is for machine-learning training data and backtests, not for the agent
+- `failshut.pit` is for machine-learning training data and backtests, not for the agent
   path: nothing in the gateway or the MCP server uses it. It holds an as-of contract, a
   bitemporal store, a lookahead check and purged k-fold splits with an embargo, so that a
   model trained, or a strategy tested, on history never sees a value before it was known.
@@ -439,14 +439,14 @@ service = await create_mcp_app(Settings.from_env(), market=MyMarket(), tools=[*T
 
 The library only emits [structlog](https://www.structlog.org) events and configures
 nothing on import. Call `configure_logging()` once for JSON lines on standard output, or
-`configure_logging(stdlib=True)` to hand them to `logging` under `agentfuse.*` logger
+`configure_logging(stdlib=True)` to hand them to `logging` under `failshut.*` logger
 names. Events logged at `critical` need a person: `kill_switch.redis_unreadable`,
 `spend_cap.engaged`, `mcp.audit_write_failed`, `mcp.row_security_off` and the rest. To
 list them all, search the installed package (`-A1` also prints the line after each
 match, where a call that spans lines names its event):
 
 ```bash
-grep -rn -A1 --include='*.py' 'logger.critical' "$(python -c 'import agentfuse, os; print(os.path.dirname(agentfuse.__file__))')"
+grep -rn -A1 --include='*.py' 'logger.critical' "$(python -c 'import failshut, os; print(os.path.dirname(failshut.__file__))')"
 ```
 
 The console scripts write their log lines to standard error, so the JSON that `status`
@@ -457,15 +457,15 @@ prints on standard output can be piped as is.
 Two console scripts check a project's own code. [`docs/ci-gates.md`](docs/ci-gates.md)
 covers their settings, exit codes, limits and a GitHub Actions job for each.
 
-- `agentfuse-pit-check` fails the build when code reads a point-in-time table without
-  bounding both time axes (settings under `[tool.agentfuse.pit]` in `pyproject.toml`).
+- `failshut-pit-check` fails the build when code reads a point-in-time table without
+  bounding both time axes (settings under `[tool.failshut.pit]` in `pyproject.toml`).
   It needs only the standard library: install it with `pip install --no-deps`, so that
-  agentfuse's runtime dependencies cannot clash with your pins.
-- `agentfuse-mutation-gate --base origin/main` breaks the comparisons, guards and
+  failshut's runtime dependencies cannot clash with your pins.
+- `failshut-mutation-gate --base origin/main` breaks the comparisons, guards and
   `raise` statements on the changed lines one at a time and fails the build when no test
-  notices (settings under `[tool.agentfuse.mutation]`). Beyond the standard library it
+  notices (settings under `[tool.failshut.mutation]`). Beyond the standard library it
   needs only `coverage`: install it in your test environment with `pip install --no-deps`
-  beside `coverage[toml]>=7.5`, so that agentfuse's runtime dependencies cannot clash
+  beside `coverage[toml]>=7.5`, so that failshut's runtime dependencies cannot clash
   with your pins.
 
 ## Operating it
@@ -474,35 +474,35 @@ Two switches stop an agent, and neither is an MCP tool: an agent can be stopped 
 but can never clear them. The kill switch stops tools: every MCP tool, and your own code
 that calls `refuse_while_engaged()`. The spend cap stops model calls through the gateway,
 which does not read the kill switch. To stop an agent outright, engage both. Both
-commands read the same `AGENTFUSE_*` settings as the services, read the confirmation
+commands read the same `FAILSHUT_*` settings as the services, read the confirmation
 phrase for `clear` from standard input (so it stays out of shell history), and record
 every attempt, refused ones included.
 
 | Command | What it does |
 |---|---|
-| `agentfuse-kill-switch status` | Prints the effective and the durable mode. Exit 0 when CLEAR, 3 otherwise (an unreadable Redis reads as HALT), and 1, with nothing on standard output, when the durable record in Postgres cannot be read. |
-| `agentfuse-kill-switch engage --mode HALT --reason R --actor A` | Every MCP tool refuses (`PAUSE` or `HALT`). |
-| `agentfuse-kill-switch clear --reason R --actor A` | Resumes, given the phrase in `AGENTFUSE_KILL_SWITCH_CONFIRMATION`. |
-| `agentfuse-spend-cap status` | Prints the flag, month-to-date spend, spend in flight (attempts still reserved at their worst case) and the cap. Exit 0 CLEAR, 3 ENGAGED, 1 when unreadable, and 4 when Redis reads CLEAR but the durable record reads ENGAGED: the gateway still refuses, at the ledger write after its first checks, until `engage` sets Redis too or `clear` resumes. |
-| `agentfuse-spend-cap engage --reason R --actor A` | The gateway refuses every call. |
-| `agentfuse-spend-cap clear --reason R --actor A` | Resumes spending, given the phrase in `AGENTFUSE_SPEND_CAP_CONFIRMATION`. Refused while month-to-date spend is at or above the cap: raise `AGENTFUSE_GLOBAL_MONTHLY_CAP_USD` or wait for the UTC month to roll over. |
+| `failshut-kill-switch status` | Prints the effective and the durable mode. Exit 0 when CLEAR, 3 otherwise (an unreadable Redis reads as HALT), and 1, with nothing on standard output, when the durable record in Postgres cannot be read. |
+| `failshut-kill-switch engage --mode HALT --reason R --actor A` | Every MCP tool refuses (`PAUSE` or `HALT`). |
+| `failshut-kill-switch clear --reason R --actor A` | Resumes, given the phrase in `FAILSHUT_KILL_SWITCH_CONFIRMATION`. |
+| `failshut-spend-cap status` | Prints the flag, month-to-date spend, spend in flight (attempts still reserved at their worst case) and the cap. Exit 0 CLEAR, 3 ENGAGED, 1 when unreadable, and 4 when Redis reads CLEAR but the durable record reads ENGAGED: the gateway still refuses, at the ledger write after its first checks, until `engage` sets Redis too or `clear` resumes. |
+| `failshut-spend-cap engage --reason R --actor A` | The gateway refuses every call. |
+| `failshut-spend-cap clear --reason R --actor A` | Resumes spending, given the phrase in `FAILSHUT_SPEND_CAP_CONFIRMATION`. Refused while month-to-date spend is at or above the cap: raise `FAILSHUT_GLOBAL_MONTHLY_CAP_USD` or wait for the UTC month to roll over. |
 
 Either command exits 2, having read and changed nothing, when its settings are refused
-(a missing URL, an unknown `AGENTFUSE_*` name), so a monitor that runs `status` should
+(a missing URL, an unknown `FAILSHUT_*` name), so a monitor that runs `status` should
 alert on every exit other than 0, not only on 3.
 
 Both act on scope `global`, the one the services read; another scope also needs
 `--custom-scope`, so a typo cannot engage a switch that nothing reads. Each command prints
 the Redis key it acted on (`status` as `redis_key`), so a process started with a different
-`AGENTFUSE_REDIS_KEY_PREFIX` shows up as a different key. Their log lines go to standard
+`FAILSHUT_REDIS_KEY_PREFIX` shows up as a different key. Their log lines go to standard
 error.
 
 ```bash
-agentfuse-kill-switch engage --reason "agent looping" --actor you  # its tools refuse
-agentfuse-spend-cap engage --reason "agent looping" --actor you    # its model calls refuse
-agentfuse-kill-switch clear --reason "loop fixed" --actor you
+failshut-kill-switch engage --reason "agent looping" --actor you  # its tools refuse
+failshut-spend-cap engage --reason "agent looping" --actor you    # its model calls refuse
+failshut-kill-switch clear --reason "loop fixed" --actor you
 # at the prompt, type: I confirm the cause is fixed and it is safe to resume
-agentfuse-spend-cap clear --reason "loop fixed" --actor you
+failshut-spend-cap clear --reason "loop fixed" --actor you
 # at the prompt, type: I confirm the budget is reviewed and it is safe to spend again
 ```
 
@@ -736,14 +736,14 @@ curl -s http://127.0.0.1:8765/mcp \
   -H "Accept: application/json, text/event-stream" -H "MCP-Protocol-Version: 2025-06-18" \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_quote","arguments":{"symbol":"ALFA"}}}'
 
-docker compose exec mcp-server agentfuse-kill-switch engage --reason drill --actor you
-docker compose exec mcp-server agentfuse-kill-switch clear --reason "drill over" --actor you
+docker compose exec mcp-server failshut-kill-switch engage --reason drill --actor you
+docker compose exec mcp-server failshut-kill-switch clear --reason "drill over" --actor you
 # at the prompt, type: I confirm the cause is fixed and it is safe to resume
 ```
 
 Without Docker, use your own Postgres 16 and Redis 7 with two empty databases, one for the
 demo and one for the tests (the suite refuses a database that holds committed rows). Log
-in to both as a superuser, as the Compose stack's `agentfuse` role does: the demo seed
+in to both as a superuser, as the Compose stack's `failshut` role does: the demo seed
 writes tenant rows under forced row-level security, and the suite makes roles and scratch
 databases of its own:
 
@@ -751,12 +751,12 @@ databases of its own:
 cp .env.example .env                        # then point the four URLs at your servers
 set -a && . ./.env && set +a
 make install && . .venv/bin/activate
-agentfuse-migrate && python -m demo.seed    # the demo database
+failshut-migrate && python -m demo.seed    # the demo database
 make test demo                              # the suite applies its own migrations
-python -m demo.keys init /tmp/agentfuse-keys
-python -m demo.serve_mcp &                  # reads AGENTFUSE_MCP_PUBLIC_KEY_FILE
+python -m demo.keys init /tmp/failshut-keys
+python -m demo.serve_mcp &                  # reads FAILSHUT_MCP_PUBLIC_KEY_FILE
 python -m demo.serve_gateway &
-TOKEN=$(python -m demo.keys token /tmp/agentfuse-keys ACCT-DEMO-0001)   # for the MCP call above
+TOKEN=$(python -m demo.keys token /tmp/failshut-keys ACCT-DEMO-0001)   # for the MCP call above
 ```
 
 CI (`.github/workflows/ci.yml`) runs: ruff (Google docstrings, no blind excepts,
@@ -773,14 +773,14 @@ in [docs/releasing.md](docs/releasing.md) is done; no release has been published
 ## Layout
 
 ```
-src/agentfuse/
+src/failshut/
   core/        Decimal money, clocks, atomic Redis counters, DB sources, settings, logging
   llm/         gateway, breaker, daily cap, spend cap, ledger, PII scrub, cache guard, providers
   mcp/         HTTP guard, JWT verification, tenancy, closed-set params, tools, audit, server
   rails/       kill switch, bounded-loss check (OSI parser, payoff-based max loss)
   pit/         for ML data and backtests: as-of reads, bitemporal store, lookahead check, purged k-fold
-  cli/         agentfuse-migrate, agentfuse-kill-switch, agentfuse-spend-cap
-  tools/       agentfuse-mutation-gate, agentfuse-pit-check
+  cli/         failshut-migrate, failshut-kill-switch, failshut-spend-cap
+  tools/       failshut-mutation-gate, failshut-pit-check
   migrations/  ledger, breaker transitions, kill switch, tool audit, tenants + RLS, PIT table
 examples/      the gateway (your provider, or OpenRouter), the MCP server and point-in-time
                reads, each in your own code
@@ -810,7 +810,7 @@ be placed is a different system from one that places it.
 
 ## Origin
 
-agentfuse distils the engineering behind Falak, my private automated investment system.
+failshut distils the engineering behind Falak, my private automated investment system.
 The code here was written fresh for this repository, so that the patterns can be read, run
 and tested in a few minutes.
 

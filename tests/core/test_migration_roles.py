@@ -15,13 +15,13 @@ import pytest
 import redis.asyncio as aioredis
 import structlog
 
-from agentfuse.cli import kill_switch as kill_switch_cli
-from agentfuse.cli import migrate
-from agentfuse.core.db import SingleConnectionSource, load_migrations
-from agentfuse.mcp.repository import APP_ROLE, TenantRepository
+from failshut.cli import kill_switch as kill_switch_cli
+from failshut.cli import migrate
+from failshut.core.db import SingleConnectionSource, load_migrations
+from failshut.mcp.repository import APP_ROLE, TenantRepository
 from tests.conftest import CONNECT_TIMEOUT_S, DATABASE_URL, MIGRATIONS, REDIS_URL
 
-SCHEMA = "acme_agentfuse"
+SCHEMA = "acme_failshut"
 
 
 @pytest.fixture(autouse=True)
@@ -48,7 +48,7 @@ def _admin_url(database: str) -> str:
 @asynccontextmanager
 async def _app_role(*, create: bool = True) -> AsyncIterator[str]:
     """An app role made as a DBA would; enter it before the login roles using it."""
-    name = f"agentfuse_mig_{uuid.uuid4().hex[:10]}_app"
+    name = f"failshut_mig_{uuid.uuid4().hex[:10]}_app"
     admin = await asyncpg.connect(DATABASE_URL, timeout=CONNECT_TIMEOUT_S)
     try:
         if create:
@@ -63,9 +63,9 @@ async def _app_role(*, create: bool = True) -> AsyncIterator[str]:
 async def _login(*, createrole: bool, member: bool) -> AsyncIterator[Login]:
     """A non-superuser login role with a database and schema it owns."""
     login = Login(
-        role=f"agentfuse_mig_{uuid.uuid4().hex[:10]}",
+        role=f"failshut_mig_{uuid.uuid4().hex[:10]}",
         password=secrets.token_urlsafe(24),
-        database=f"agentfuse_scratch_{uuid.uuid4().hex[:12]}",
+        database=f"failshut_scratch_{uuid.uuid4().hex[:12]}",
     )
     admin = await asyncpg.connect(DATABASE_URL, timeout=CONNECT_TIMEOUT_S)
     try:
@@ -95,7 +95,7 @@ async def _login(*, createrole: bool, member: bool) -> AsyncIterator[Login]:
 async def _migrate(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], url: str
 ) -> tuple[int, str, str]:
-    monkeypatch.setenv("AGENTFUSE_DATABASE_URL", url)
+    monkeypatch.setenv("FAILSHUT_DATABASE_URL", url)
     code = await asyncio.to_thread(migrate.main, [])
     captured = capsys.readouterr()
     return code, captured.out, captured.err
@@ -137,12 +137,11 @@ async def test_a_role_that_may_not_switch_to_the_app_role_is_told_what_a_dba_mus
         code, _, err = await _migrate(monkeypatch, capsys, login.url(f"?search_path={SCHEMA}"))
     assert code == 1
     assert (
-        f"migration 0005_tenant_rls failed: RaiseError: role {login.role} may not switch to agentfuse_app"
+        f"migration 0005_tenant_rls failed: RaiseError: role {login.role} may not switch to failshut_app"
         in err
     )
     assert (
-        f"hint: A DBA runs: GRANT agentfuse_app TO {login.role}{await _set_true()}; then migrate again."
-        in err
+        f"hint: A DBA runs: GRANT failshut_app TO {login.role}{await _set_true()}; then migrate again." in err
     )
 
 
@@ -185,7 +184,7 @@ async def test_a_role_that_may_not_create_the_app_role_is_told_what_a_dba_must_r
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     async with _app_role(create=False) as app_role, _login(createrole=False, member=False) as login:
-        monkeypatch.setenv("AGENTFUSE_DB_APP_ROLE", app_role)
+        monkeypatch.setenv("FAILSHUT_DB_APP_ROLE", app_role)
         code, _, err = await _migrate(monkeypatch, capsys, login.url(f"?search_path={SCHEMA}"))
         assert code == 1
         assert (
@@ -214,8 +213,8 @@ async def test_a_schema_the_app_role_cannot_reach_stops_the_migration_with_a_hin
             await admin.execute(f'GRANT USAGE, CREATE ON SCHEMA dba_owned TO "{login.role}"')
             code, _, err = await _migrate(monkeypatch, capsys, login.url("?search_path=dba_owned"))
             assert code == 1
-            assert f"role {login.role} may not grant USAGE on schema dba_owned to agentfuse_app" in err
-            assert _hinted(err) == "GRANT USAGE ON SCHEMA dba_owned TO agentfuse_app"
+            assert f"role {login.role} may not grant USAGE on schema dba_owned to failshut_app" in err
+            assert _hinted(err) == "GRANT USAGE ON SCHEMA dba_owned TO failshut_app"
             await admin.execute(_hinted(err))
             code, _, err = await _migrate(monkeypatch, capsys, login.url("?search_path=dba_owned"))
             assert code == 0, err
@@ -264,7 +263,7 @@ async def test_a_search_path_that_names_no_existing_schema_is_refused_before_any
         code, _, err = await _migrate(monkeypatch, capsys, login.url("?search_path=not_created_yet"))
         assert code == 1
         assert "InvalidSchemaNameError: no schema on the search_path (not_created_yet) exists" in err
-        assert "hint: Create the schema that AGENTFUSE_DATABASE_URL names, then migrate again." in err
+        assert "hint: Create the schema that FAILSHUT_DATABASE_URL names, then migrate again." in err
         conn = await asyncpg.connect(login.url(), timeout=CONNECT_TIMEOUT_S)
         try:
             made = await conn.fetchval("SELECT count(*) FROM pg_tables WHERE tableowner = $1", login.role)
@@ -276,7 +275,7 @@ async def test_a_search_path_that_names_no_existing_schema_is_refused_before_any
 async def test_deployments_that_share_a_cluster_cannot_read_each_others_tenants(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """Each deployment names its own app role; A by agentfuse-migrate, B by the printed SQL."""
+    """Each deployment names its own app role; A by failshut-migrate, B by the printed SQL."""
     async with (
         _app_role() as a_role,
         _app_role() as b_role,
@@ -290,13 +289,13 @@ async def test_deployments_that_share_a_cluster_cannot_read_each_others_tenants(
                 await admin.execute(f"GRANT {role} TO {login}")  # the DBA path, once per deployment
         finally:
             await admin.close(timeout=CONNECT_TIMEOUT_S)
-        monkeypatch.setenv("AGENTFUSE_DB_APP_ROLE", a_role)
+        monkeypatch.setenv("FAILSHUT_DB_APP_ROLE", a_role)
         code, _, err = await _migrate(monkeypatch, capsys, a.url(f"?search_path={SCHEMA}"))
         assert code == 0, err
-        monkeypatch.setenv("AGENTFUSE_DB_APP_ROLE", b_role)
+        monkeypatch.setenv("FAILSHUT_DB_APP_ROLE", b_role)
         assert migrate.main(["--print-sql"]) == 0
         printed = capsys.readouterr().out
-        assert f"SET agentfuse.app_role = '{b_role}';" in printed
+        assert f"SET failshut.app_role = '{b_role}';" in printed
         for login, sql in ((a, "SELECT 1"), (b, printed)):
             conn = await asyncpg.connect(login.url(f"?search_path={SCHEMA}"), timeout=CONNECT_TIMEOUT_S)
             try:
@@ -330,7 +329,7 @@ async def test_sql_printed_for_a_dba_works_when_applied_as_the_login_role(
     """A superuser applies the file after SET ROLE and SET search_path, as its header says."""
     assert migrate.main(["--print-sql"]) == 0
     printed = capsys.readouterr().out
-    assert "Apply this file as the login role in\n-- AGENTFUSE_DATABASE_URL, with the search_path" in printed
+    assert "Apply this file as the login role in\n-- FAILSHUT_DATABASE_URL, with the search_path" in printed
     prefix = f"fcmig{uuid.uuid4().hex[:8]}"
     async with _login(createrole=False, member=True) as login:
         admin = await asyncpg.connect(_admin_url(login.database), timeout=CONNECT_TIMEOUT_S)
@@ -345,8 +344,8 @@ async def test_sql_printed_for_a_dba_works_when_applied_as_the_login_role(
             0,
             f"applied 0 migration(s) (database {login.database!r}, schema {SCHEMA!r})\n",
         ), err
-        monkeypatch.setenv("AGENTFUSE_REDIS_URL", REDIS_URL)
-        monkeypatch.setenv("AGENTFUSE_REDIS_KEY_PREFIX", prefix)
+        monkeypatch.setenv("FAILSHUT_REDIS_URL", REDIS_URL)
+        monkeypatch.setenv("FAILSHUT_REDIS_KEY_PREFIX", prefix)
         try:
             engage = ["engage", "--reason", "drill", "--actor", "ops"]
             assert await asyncio.to_thread(kill_switch_cli.main, engage) == 0, capsys.readouterr().err

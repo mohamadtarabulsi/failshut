@@ -3,7 +3,7 @@ requires = ["hatchling>=1.26"]
 build-backend = "hatchling.build"
 
 [project]
-name = "agentfuse"
+name = "failshut"
 version = "0.1.0"
 description = "Fail-closed infrastructure for LLM agents that touch money."
 readme = "README.md"
@@ -39,16 +39,16 @@ dependencies = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/mohamadtarabulsi/agentfuse"
-Source = "https://github.com/mohamadtarabulsi/agentfuse"
-Issues = "https://github.com/mohamadtarabulsi/agentfuse/issues"
+Homepage = "https://github.com/mohamadtarabulsi/failshut"
+Source = "https://github.com/mohamadtarabulsi/failshut"
+Issues = "https://github.com/mohamadtarabulsi/failshut/issues"
 
 [project.scripts]
-agentfuse-migrate = "agentfuse.cli.migrate:main"
-agentfuse-kill-switch = "agentfuse.cli.kill_switch:main"
-agentfuse-spend-cap = "agentfuse.cli.spend_cap:main"
-agentfuse-pit-check = "agentfuse.tools.pit_scan:main"
-agentfuse-mutation-gate = "agentfuse.tools.mutation_gate:main"
+failshut-migrate = "failshut.cli.migrate:main"
+failshut-kill-switch = "failshut.cli.kill_switch:main"
+failshut-spend-cap = "failshut.cli.spend_cap:main"
+failshut-pit-check = "failshut.tools.pit_scan:main"
+failshut-mutation-gate = "failshut.tools.mutation_gate:main"
 
 [project.optional-dependencies]
 # The Anthropic adapter's SDK. OpenRouter needs no extra.
@@ -68,7 +68,7 @@ dev = [
 ]
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/agentfuse"]
+packages = ["src/failshut"]
 
 # --------------------------------------------------------------------------- ruff
 [tool.ruff]
@@ -104,7 +104,7 @@ max-complexity = 10
 # Tests run git with fixed argv and feed SQL text to the scanner.
 "tests/tools/**" = ["S603", "S607", "S608"]
 "tools/**" = ["S603", "S607"]
-"src/agentfuse/tools/**" = ["S603", "S607"]
+"src/failshut/tools/**" = ["S603", "S607"]
 
 # --------------------------------------------------------------------------- mypy
 [tool.mypy]
@@ -129,12 +129,12 @@ filterwarnings = ["error"]
 
 # --------------------------------------------------------------------------- coverage
 [tool.coverage.run]
-source = ["src/agentfuse"]
+source = ["src/failshut"]
 branch = true
 
 # --------------------------------------------------------------------------- mutation gate
-[tool.agentfuse.mutation]
-src_paths = ["src/agentfuse"]
+[tool.failshut.mutation]
+src_paths = ["src/failshut"]
 test_paths = ["tests"]
 test_command = ["python", "-m", "pytest", "-x", "-q", "-p", "no:cacheprovider"]
 mutant_timeout_s = 300
@@ -142,7 +142,7 @@ mutant_timeout_s = 300
 runner_image = ""
 
 # --------------------------------------------------------------------------- point-in-time check
-[tool.agentfuse.pit]
+[tool.failshut.pit]
 tables = ["pit_observations"]
 # Scans .py and .sql files; virtualenvs and build output are skipped.
 paths = ["src", "demo", "tools", "examples"]

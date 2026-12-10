@@ -2,13 +2,13 @@
 
 Run::
 
-    agentfuse-migrate
-    export AGENTFUSE_MCP_JWKS_URL=https://auth.example.com/.well-known/jwks.json
-    export AGENTFUSE_MCP_ISSUER=https://auth.example.com/
-    export AGENTFUSE_MCP_AUDIENCE=https://mcp.example.com/mcp
+    failshut-migrate
+    export FAILSHUT_MCP_JWKS_URL=https://auth.example.com/.well-known/jwks.json
+    export FAILSHUT_MCP_ISSUER=https://auth.example.com/
+    export FAILSHUT_MCP_AUDIENCE=https://mcp.example.com/mcp
     python examples/mcp_server.py
 
-``AGENTFUSE_MCP_PUBLIC_KEY_FILE`` (a PEM public key) can replace the JWKS URL.
+``FAILSHUT_MCP_PUBLIC_KEY_FILE`` (a PEM public key) can replace the JWKS URL.
 """
 
 from __future__ import annotations
@@ -20,8 +20,8 @@ from decimal import Decimal
 import uvicorn
 from pydantic import BaseModel, ConfigDict, Field
 
-from agentfuse.core import Settings, configure_logging
-from agentfuse.mcp import (
+from failshut.core import Settings, configure_logging
+from failshut.mcp import (
     DEFAULT_INSTRUCTIONS,
     TOOLS,
     McpService,
@@ -120,7 +120,7 @@ async def build(settings: Settings) -> McpService:
     """The built-in tools plus ``quoted_spread``, over your market data.
 
     Args:
-        settings: Process settings (``AGENTFUSE_*``).
+        settings: Process settings (``FAILSHUT_*``).
 
     Returns:
         The service; close it on shutdown.

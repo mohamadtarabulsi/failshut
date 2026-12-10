@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from agentfuse.core.verified_artifacts import (
+from failshut.core.verified_artifacts import (
     ArtifactDigestMismatchError,
     ArtifactSwappedError,
     ArtifactUnrecordedError,

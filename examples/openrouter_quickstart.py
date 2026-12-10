@@ -3,11 +3,11 @@
 Name the models to try, most preferred first::
 
     export OPENROUTER_API_KEY=...   # openrouter.ai: Settings, then API Keys
-    agentfuse-migrate
+    failshut-migrate
     python examples/openrouter_quickstart.py mistralai/mistral-nemo meta-llama/llama-3.1-8b-instruct
 
-Without a key it only prices the models. It also reads ``AGENTFUSE_DATABASE_URL`` and
-``AGENTFUSE_REDIS_URL``. One call costs a small fraction of a cent.
+Without a key it only prices the models. It also reads ``FAILSHUT_DATABASE_URL`` and
+``FAILSHUT_REDIS_URL``. One call costs a small fraction of a cent.
 """
 
 from __future__ import annotations
@@ -19,8 +19,8 @@ from collections.abc import Sequence
 
 import httpx2
 
-from agentfuse.core import Settings, configure_logging
-from agentfuse.llm import (
+from failshut.core import Settings, configure_logging
+from failshut.llm import (
     GatewayRefusedError,
     GatewayResponse,
     LLMRequest,
@@ -28,7 +28,7 @@ from agentfuse.llm import (
     ProviderError,
     create_gateway,
 )
-from agentfuse.llm.providers.openrouter import (
+from failshut.llm.providers.openrouter import (
     API_KEY_ENV,
     ModelListUnavailableError,
     OpenRouterProvider,
@@ -47,7 +47,7 @@ async def run(
     """Price the models, then make one call through the gateway if a key is set.
 
     Args:
-        settings: Process settings (``AGENTFUSE_*``).
+        settings: Process settings (``FAILSHUT_*``).
         model_ids: OpenRouter model ids, in the order the gateway tries them.
         client: HTTP client for OpenRouter; one is made if omitted.
 
@@ -60,7 +60,7 @@ async def run(
         print(f"{spec.name}: ${price.input_per_mtok} in, ${price.output_per_mtok} out per million tokens")
     if not os.environ.get(API_KEY_ENV, "").strip():
         return None
-    provider = OpenRouterProvider(models, client=client, app_title="agentfuse example")
+    provider = OpenRouterProvider(models, client=client, app_title="failshut example")
     try:
         service = await create_gateway(
             settings, providers=[provider], models=models, tiers={"standard": list(model_ids)}

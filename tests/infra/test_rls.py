@@ -10,11 +10,11 @@ from decimal import Decimal
 import asyncpg
 import pytest
 
-from agentfuse.core.db import SingleConnectionSource
-from agentfuse.mcp.repository import APP_ROLE, TenantRepository
+from failshut.core.db import SingleConnectionSource
+from failshut.mcp.repository import APP_ROLE, TenantRepository
 from tests.conftest import CONNECT_TIMEOUT_S, DATABASE_URL
 
-PROBE_ROLE = "agentfuse_rls_probe"
+PROBE_ROLE = "failshut_rls_probe"
 
 
 @dataclass

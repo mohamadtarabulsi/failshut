@@ -17,12 +17,12 @@ from collections.abc import Awaitable, Callable
 import asyncpg
 from redis.exceptions import RedisError
 
-from agentfuse.core.clock import ManualClock
-from agentfuse.core.db import DB_ERRORS, SingleConnectionSource, apply_migrations
-from agentfuse.core.logging import configure_logging
-from agentfuse.core.redis_client import make_redis
-from agentfuse.core.settings import Settings
 from demo.scenarios import DemoContext, DemoFailure, kill_switch, naked_short, outage, spend_cap
+from failshut.core.clock import ManualClock
+from failshut.core.db import DB_ERRORS, SingleConnectionSource, apply_migrations
+from failshut.core.logging import configure_logging
+from failshut.core.redis_client import make_redis
+from failshut.core.settings import Settings
 
 _UNREACHABLE: tuple[type[Exception], ...] = (*DB_ERRORS, RedisError)
 Scenario = tuple[str, Callable[[DemoContext], Awaitable[None]]]
@@ -47,7 +47,7 @@ async def run_all(settings: Settings) -> None:
         socket_timeout_s=settings.redis_socket_timeout_s,
         connect_timeout_s=settings.redis_connect_timeout_s,
     )
-    run_prefix = f"agentfuse-demo:{uuid.uuid4().hex[:8]}"
+    run_prefix = f"failshut-demo:{uuid.uuid4().hex[:8]}"
     try:
         await apply_migrations(conn, timeout_s=30, app_role=settings.db_app_role)
         for number, (title, scenario) in enumerate(SCENARIOS, start=1):

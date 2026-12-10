@@ -4,7 +4,7 @@ Run::
 
     python -m demo.serve_gateway
 
-Binds to ``AGENTFUSE_GATEWAY_HOST`` and ``AGENTFUSE_GATEWAY_PORT``.
+Binds to ``FAILSHUT_GATEWAY_HOST`` and ``FAILSHUT_GATEWAY_PORT``.
 Limits come from settings and are illustrative, not production.
 """
 
@@ -19,13 +19,13 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
-from agentfuse.core.logging import configure_logging
-from agentfuse.core.settings import Settings
-from agentfuse.llm.errors import GatewayRefusedError
-from agentfuse.llm.gateway import Gateway
-from agentfuse.llm.providers.fake import FakeProvider
-from agentfuse.llm.stack import create_gateway
 from demo.llm_stack import MODELS, TIERS, ask, demo_blocks
+from failshut.core.logging import configure_logging
+from failshut.core.settings import Settings
+from failshut.llm.errors import GatewayRefusedError
+from failshut.llm.gateway import Gateway
+from failshut.llm.providers.fake import FakeProvider
+from failshut.llm.stack import create_gateway
 
 MAX_BODY_BYTES = 16_384
 

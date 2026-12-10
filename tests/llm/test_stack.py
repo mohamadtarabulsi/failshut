@@ -8,13 +8,13 @@ import asyncpg
 import pytest
 import redis.asyncio as aioredis
 
-from agentfuse.core.db import SingleConnectionSource
-from agentfuse.core.settings import MissingSettingError, Settings
-from agentfuse.llm.errors import ProviderUnavailableError, SpendCapEngagedError
-from agentfuse.llm.pricing import ModelPrice
-from agentfuse.llm.router import ModelSpec
-from agentfuse.llm.stack import GatewayLimits, build_gateway, create_gateway
-from agentfuse.llm.types import LLMRequest, Message, ProviderRequest, ProviderResponse, Usage
+from failshut.core.db import SingleConnectionSource
+from failshut.core.settings import MissingSettingError, Settings
+from failshut.llm.errors import ProviderUnavailableError, SpendCapEngagedError
+from failshut.llm.pricing import ModelPrice
+from failshut.llm.router import ModelSpec
+from failshut.llm.stack import GatewayLimits, build_gateway, create_gateway
+from failshut.llm.types import LLMRequest, Message, ProviderRequest, ProviderResponse, Usage
 from tests.conftest import REDIS_URL, backends
 
 PRICE = ModelPrice(
@@ -101,10 +101,10 @@ async def test_create_gateway_refuses_settings_that_do_not_name_both_stores(
     async def no_connection(*args: object, **kwargs: object) -> None:
         raise AssertionError("connected to a store nobody named")
 
-    monkeypatch.setattr("agentfuse.llm.stack.create_pool", no_connection)
+    monkeypatch.setattr("failshut.llm.stack.create_pool", no_connection)
     for settings, missing in [
-        (Settings(), "AGENTFUSE_DATABASE_URL, AGENTFUSE_REDIS_URL"),
-        (Settings(database_url="postgresql://app@localhost:5432/app"), "AGENTFUSE_REDIS_URL"),
+        (Settings(), "FAILSHUT_DATABASE_URL, FAILSHUT_REDIS_URL"),
+        (Settings(database_url="postgresql://app@localhost:5432/app"), "FAILSHUT_REDIS_URL"),
     ]:
         with pytest.raises(MissingSettingError, match=missing):
             await create_gateway(

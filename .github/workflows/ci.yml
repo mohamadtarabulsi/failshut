@@ -15,11 +15,11 @@ concurrency:
 
 env:
   PYTHON_VERSION: "3.12"
-  AGENTFUSE_TEST_DATABASE_URL: postgresql://agentfuse:agentfuse@localhost:5432/agentfuse_test
-  AGENTFUSE_TEST_REDIS_URL: redis://localhost:6379/15
+  FAILSHUT_TEST_DATABASE_URL: postgresql://failshut:failshut@localhost:5432/failshut_test
+  FAILSHUT_TEST_REDIS_URL: redis://localhost:6379/15
   # The demo shares the CI database; it rolls back everything it writes.
-  AGENTFUSE_DATABASE_URL: postgresql://agentfuse:agentfuse@localhost:5432/agentfuse_test
-  AGENTFUSE_REDIS_URL: redis://localhost:6379/14
+  FAILSHUT_DATABASE_URL: postgresql://failshut:failshut@localhost:5432/failshut_test
+  FAILSHUT_REDIS_URL: redis://localhost:6379/14
 
 jobs:
   lint:
@@ -36,7 +36,7 @@ jobs:
       - run: ruff check src tests tools demo examples
       - run: ruff format --check src tests tools demo examples
       - run: mypy
-      - run: agentfuse-pit-check
+      - run: failshut-pit-check
 
   test:
     name: pytest on Postgres 16 and Redis 7, then the demo
@@ -46,12 +46,12 @@ jobs:
       postgres:
         image: postgres:16
         env:
-          POSTGRES_USER: agentfuse
-          POSTGRES_PASSWORD: agentfuse
-          POSTGRES_DB: agentfuse_test
+          POSTGRES_USER: failshut
+          POSTGRES_PASSWORD: failshut
+          POSTGRES_DB: failshut_test
         ports: ["5432:5432"]
         options: >-
-          --health-cmd "pg_isready -h 127.0.0.1 -U agentfuse -d agentfuse_test"
+          --health-cmd "pg_isready -h 127.0.0.1 -U failshut -d failshut_test"
           --health-interval 2s --health-timeout 3s --health-retries 30
       redis:
         image: redis:7
@@ -79,12 +79,12 @@ jobs:
       postgres:
         image: postgres:16
         env:
-          POSTGRES_USER: agentfuse
-          POSTGRES_PASSWORD: agentfuse
-          POSTGRES_DB: agentfuse_test
+          POSTGRES_USER: failshut
+          POSTGRES_PASSWORD: failshut
+          POSTGRES_DB: failshut_test
         ports: ["5432:5432"]
         options: >-
-          --health-cmd "pg_isready -h 127.0.0.1 -U agentfuse -d agentfuse_test"
+          --health-cmd "pg_isready -h 127.0.0.1 -U failshut -d failshut_test"
           --health-interval 2s --health-timeout 3s --health-retries 30
       redis:
         image: redis:7
@@ -101,7 +101,7 @@ jobs:
           python-version: ${{ env.PYTHON_VERSION }}
           cache: pip
       - run: pip install -e '.[dev,anthropic]'
-      - run: agentfuse-mutation-gate --base "origin/${{ github.base_ref }}"
+      - run: failshut-mutation-gate --base "origin/${{ github.base_ref }}"
 
   mutation-gate-self-test:
     name: the gate goes red on an unpinned guard
@@ -111,12 +111,12 @@ jobs:
       postgres:
         image: postgres:16
         env:
-          POSTGRES_USER: agentfuse
-          POSTGRES_PASSWORD: agentfuse
-          POSTGRES_DB: agentfuse_test
+          POSTGRES_USER: failshut
+          POSTGRES_PASSWORD: failshut
+          POSTGRES_DB: failshut_test
         ports: ["5432:5432"]
         options: >-
-          --health-cmd "pg_isready -h 127.0.0.1 -U agentfuse -d agentfuse_test"
+          --health-cmd "pg_isready -h 127.0.0.1 -U failshut -d failshut_test"
           --health-interval 2s --health-timeout 3s --health-retries 30
       redis:
         image: redis:7
@@ -166,15 +166,15 @@ jobs:
         run: docker compose exec -T mcp-server sh -c 'test ! -e /keys/issuer.pem && test -r /pub/issuer.pub.pem'
       - name: The operator kill switch round trip
         run: |
-          docker compose exec -T mcp-server agentfuse-kill-switch engage --reason ci --actor ci
+          docker compose exec -T mcp-server failshut-kill-switch engage --reason ci --actor ci
           set +e
-          docker compose exec -T mcp-server agentfuse-kill-switch status
+          docker compose exec -T mcp-server failshut-kill-switch status
           code=$?
           set -e
           test "$code" = 3
-          docker compose exec -T mcp-server agentfuse-kill-switch clear --reason "ci done" --actor ci \
+          docker compose exec -T mcp-server failshut-kill-switch clear --reason "ci done" --actor ci \
             <<< "I confirm the cause is fixed and it is safe to resume"
-          docker compose exec -T mcp-server agentfuse-kill-switch status
+          docker compose exec -T mcp-server failshut-kill-switch status
       - run: docker compose --profile demo run --rm demo
       - if: failure()
         run: docker compose logs --no-color
