@@ -19,6 +19,8 @@ AWS_SHAPED = "AKIA" + "TESTONLY" + "0" * 8
         ("ssn 123-45-6789 on file", "ssn [redacted:ssn] on file", "ssn"),
         ("call (555) 010-0199 today", "call [redacted:phone] today", "phone"),
         ("intl +442079460123 ok", "intl [redacted:phone] ok", "phone"),
+        ("ring +44 20 7946 0123 today", "ring [redacted:phone] today", "phone"),
+        ("fax +49-30-1234-5678.", "fax [redacted:phone].", "phone"),
         ("mail ops.team+alerts@example.com now", "mail [redacted:email] now", "email"),
         (
             f"card {VISA_TEST[:4]} {VISA_TEST[4:8]} {VISA_TEST[8:12]} {VISA_TEST[12:]}",
@@ -31,7 +33,19 @@ AWS_SHAPED = "AKIA" + "TESTONLY" + "0" * 8
         ('{"token": "' + "t" * 5 + '42"}', '{"token": "[redacted:api_key]"}', "api_key"),
     ],
     # Explicit ids: the default ids would copy the key-shaped samples into pytest's cache.
-    ids=["ssn", "phone-us", "phone-intl", "email", "card", "ipv4", "aws-key", "api-key", "api-key-json"],
+    ids=[
+        "ssn",
+        "phone-us",
+        "phone-intl",
+        "phone-intl-spaced",
+        "phone-intl-dashed",
+        "email",
+        "card",
+        "ipv4",
+        "aws-key",
+        "api-key",
+        "api-key-json",
+    ],
 )
 def test_each_pattern_gets_a_typed_placeholder(text: str, expected: str, kind: str) -> None:
     out, report = scrub_text(text)
@@ -46,6 +60,8 @@ def test_each_pattern_gets_a_typed_placeholder(text: str, expected: str, kind: s
         "build 999.12.1.1",  # not an IPv4 address
         "ssn-like 000-12-3456",  # invalid SSN area
         "version 1.2.3, 2026 roadmap",
+        "score +3 4 5",  # too few digits for a phone number
+        "total +12.50 today",
     ],
 )
 def test_lookalikes_are_left_alone(text: str) -> None:

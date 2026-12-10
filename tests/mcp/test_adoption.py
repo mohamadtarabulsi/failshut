@@ -38,7 +38,7 @@ from failclosed.mcp.guard import GuardMiddleware, ProtectedResource
 from failclosed.mcp.keys import KeyPair, generate_keypair
 from failclosed.mcp.tenancy import current_tenant
 from failclosed.mcp.tools import TOOLS, ToolDeps, ToolOutput, ToolSpec
-from tests.conftest import DATABASE_URL, REDIS_URL
+from tests.conftest import REDIS_URL
 from tests.mcp.harness import AUDIENCE, BODY_CAP, ISSUER, TENANT_A, running_server, seed_tenants
 
 
@@ -256,13 +256,16 @@ async def test_websockets_never_reach_the_mcp_app() -> None:
     assert sent == [{"type": "websocket.close", "code": 1008}]
 
 
-async def test_create_mcp_app_serves_from_settings_alone(tmp_path: Path) -> None:
+async def test_create_mcp_app_serves_from_settings_alone(
+    tmp_path: Path, scratch_database: str, key_prefix: str
+) -> None:
     keys = generate_keypair()
     path = tmp_path / "issuer.pub.pem"
     path.write_bytes(keys.public_pem)
     settings = Settings(
-        database_url=DATABASE_URL,
+        database_url=scratch_database,
         redis_url=REDIS_URL,
+        redis_key_prefix=key_prefix,
         mcp_public_key_file=str(path),
         mcp_issuer=ISSUER,
         mcp_audience=AUDIENCE,

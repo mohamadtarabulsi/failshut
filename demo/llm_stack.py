@@ -1,28 +1,25 @@
-"""A gateway over two scriptable providers, for the demo and the gateway service.
+"""The demo's gateway: the library's ``build_gateway`` over two scriptable providers.
 
 Prices and caps are illustrative, not production.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import Decimal
 
 import redis.asyncio as aioredis
 
 from failclosed.core.clock import Clock
 from failclosed.core.db import ConnectionSource
-from failclosed.core.redis_atomic import CappedCounter
 from failclosed.llm.cache_guard import StaticBlockRegistry
-from failclosed.llm.circuit_breaker import BreakerConfig, BreakerRegistry
-from failclosed.llm.daily_cap import DailyCap
-from failclosed.llm.errors import HEALTH_NEUTRAL_ERRORS
+from failclosed.llm.circuit_breaker import BreakerRegistry, TransitionSink
 from failclosed.llm.gateway import Gateway
-from failclosed.llm.ledger import CostLedger
 from failclosed.llm.pricing import ModelPrice
 from failclosed.llm.providers.fake import FakeProvider
-from failclosed.llm.router import ModelSpec, TierRouter
-from failclosed.llm.spend_cap import SpendCapGuard
+from failclosed.llm.router import ModelSpec
+from failclosed.llm.stack import GatewayLimits
+from failclosed.llm.stack import build_gateway as build_library_gateway
 from failclosed.llm.types import LLMRequest, Message
 
 LARGE = ModelPrice(
@@ -38,6 +35,13 @@ SMALL = ModelPrice(
     cache_write_per_mtok=Decimal("0.3"),
 )
 POLICY = "You are a careful assistant. Answer only from the supplied material."
+MODELS = (
+    ModelSpec(name="model-large", provider="provider-a", price=LARGE),
+    ModelSpec(name="model-small", provider="provider-b", price=SMALL),
+)
+TIERS = {"standard": ["model-large", "model-small"]}
+# The demo trips its breaker after three failures (illustrative, not production).
+DEMO_LIMITS = GatewayLimits(breaker_failure_threshold=3, provider_timeout_s=5.0)
 
 
 @dataclass(frozen=True)
@@ -50,14 +54,15 @@ class DemoGateway:
     breakers: BreakerRegistry
 
 
-@dataclass(frozen=True)
-class Limits:
-    """Illustrative limits, not production."""
+def demo_blocks() -> StaticBlockRegistry:
+    """The demo's one declared static block.
 
-    monthly_cap_usd: Decimal = Decimal("500")
-    daily_cap_usd: Decimal = Decimal("25")
-    breaker_failures: int = 3
-    provider_timeout_s: float = 5.0
+    Returns:
+        A registry holding the ``policy`` block.
+    """
+    blocks = StaticBlockRegistry()
+    blocks.declare("policy", POLICY)
+    return blocks
 
 
 def build_gateway(
@@ -65,68 +70,49 @@ def build_gateway(
     redis: aioredis.Redis,
     *,
     key_prefix: str,
-    clock: Clock,
-    limits: Limits | None = None,
+    clock: Clock | None = None,
+    limits: GatewayLimits = DEMO_LIMITS,
+    transitions: TransitionSink | None = None,
 ) -> DemoGateway:
-    """Wire a full gateway: two providers, one fallback tier, every rail on.
+    """Wire the full gateway over two fake providers, one fallback tier, every rail on.
 
     Args:
-        db: Postgres source (ledger, spend flag, breaker transitions).
+        db: Postgres source (ledger, spend flag).
         redis: Redis client (daily caps, spend flag).
         key_prefix: Redis namespace.
         clock: Time source.
         limits: Illustrative limits.
+        transitions: Where breaker transitions go.
 
     Returns:
         The gateway and its fakes.
     """
-    limits = limits or Limits()
     provider_a, provider_b = FakeProvider("provider-a"), FakeProvider("provider-b")
-    blocks = StaticBlockRegistry()
-    blocks.declare("policy", POLICY)
-    router = TierRouter(
-        {"standard": ["model-large", "model-small"]},
-        [
-            ModelSpec(name="model-large", provider="provider-a", price=LARGE),
-            ModelSpec(name="model-small", provider="provider-b", price=SMALL),
-        ],
-    )
-    breakers = BreakerRegistry(
-        BreakerConfig(
-            failure_threshold=limits.breaker_failures,
-            window_s=60,
-            cooldown_s=30,
-            ignored_exceptions=HEALTH_NEUTRAL_ERRORS,
-        ),
-        clock=clock,
-    )
-    daily_cap = DailyCap(
-        CappedCounter(redis, ttl_s=2 * 86_400),
-        caps_usd={"provider-a": limits.daily_cap_usd, "provider-b": limits.daily_cap_usd},
-        key_prefix=key_prefix,
-        clock=clock,
-    )
-    spend_cap = SpendCapGuard(
+    stack = build_library_gateway(
         db,
         redis,
-        CostLedger(db, timeout_s=5),
-        monthly_cap_usd=limits.monthly_cap_usd,
-        timeout_s=5,
+        providers=[provider_a, provider_b],
+        models=MODELS,
+        tiers=TIERS,
+        limits=limits,
+        static_blocks=demo_blocks(),
         key_prefix=key_prefix,
         clock=clock,
+        transitions=transitions,
     )
-    gateway = Gateway(
-        providers={"provider-a": provider_a, "provider-b": provider_b},
-        router=router,
-        breakers=breakers,
-        daily_cap=daily_cap,
-        spend_cap=spend_cap,
-        ledger=CostLedger(db, timeout_s=5),
-        static_blocks=blocks,
-        provider_timeout_s=limits.provider_timeout_s,
-        clock=clock,
-    )
-    return DemoGateway(gateway, provider_a, provider_b, breakers)
+    return DemoGateway(stack.gateway, provider_a, provider_b, stack.breakers)
+
+
+def with_cap(monthly_cap_usd: Decimal) -> GatewayLimits:
+    """The demo limits with another monthly cap.
+
+    Args:
+        monthly_cap_usd: The cap.
+
+    Returns:
+        The limits.
+    """
+    return replace(DEMO_LIMITS, monthly_cap_usd=monthly_cap_usd)
 
 
 def ask(text: str = "Summarise the passage.", *, max_output_tokens: int = 200) -> LLMRequest:

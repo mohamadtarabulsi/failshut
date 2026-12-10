@@ -108,7 +108,7 @@ max-complexity = 10
 python_version = "3.12"
 strict = true
 mypy_path = "src"
-files = ["src", "tools", "demo"]
+files = ["src", "tools", "demo", "examples"]
 explicit_package_bases = true
 
 [[tool.mypy.overrides]]

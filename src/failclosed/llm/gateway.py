@@ -257,6 +257,23 @@ class Gateway:
         task.add_done_callback(self._estimate_written)
         await asyncio.wait({task})
 
+    async def drain(self, *, timeout_s: float = 5.0) -> bool:
+        """Wait for estimate writes that outlived their callers; call before closing the pool.
+
+        Args:
+            timeout_s: Longest wait.
+
+        Returns:
+            ``True`` when none is left pending.
+        """
+        pending = set(self._background)
+        if pending:
+            _, still = await asyncio.wait(pending, timeout=timeout_s)
+            if still:
+                logger.critical("gateway.estimate_writes_abandoned", pending=len(still))
+                return False
+        return True
+
     def _estimate_written(self, task: asyncio.Task[None]) -> None:
         self._background.discard(task)
         if not task.cancelled() and task.exception() is not None:

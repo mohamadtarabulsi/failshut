@@ -32,8 +32,8 @@ jobs:
           python-version: ${{ env.PYTHON_VERSION }}
           cache: pip
       - run: pip install -e '.[dev]'
-      - run: ruff check src tests tools demo
-      - run: ruff format --check src tests tools demo
+      - run: ruff check src tests tools demo examples
+      - run: ruff format --check src tests tools demo examples
       - run: mypy
       - run: failclosed-pit-check
 

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from decimal import Decimal
 
-from demo.llm_stack import Limits, ask, build_gateway
+from demo.llm_stack import ask, build_gateway, with_cap
 from demo.scenarios import DemoContext, expect
 from failclosed.llm.errors import SpendCapEngagedError
 from failclosed.llm.providers.fake import FakeReply
@@ -19,7 +19,7 @@ async def run(ctx: DemoContext) -> None:
     Args:
         ctx: Demo infrastructure.
     """
-    limits = Limits(monthly_cap_usd=CAP)
+    limits = with_cap(CAP)
     client_a = build_gateway(ctx.db, ctx.redis, key_prefix=ctx.key_prefix, clock=ctx.clock, limits=limits)
     client_b = build_gateway(ctx.db, ctx.redis, key_prefix=ctx.key_prefix, clock=ctx.clock, limits=limits)
     client_a.provider_a.script("model-large", *[FakeReply(output_tokens=200)] * 20)

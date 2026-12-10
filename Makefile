@@ -28,8 +28,8 @@ test: ## Run the suite against real Postgres and Redis (fails, never skips, if t
 	$(PYTHON) -m pytest -q
 
 lint: ## ruff (lint and format check)
-	$(PYTHON) -m ruff check src tests tools demo
-	$(PYTHON) -m ruff format --check src tests tools demo
+	$(PYTHON) -m ruff check src tests tools demo examples
+	$(PYTHON) -m ruff format --check src tests tools demo examples
 
 typecheck: ## mypy --strict
 	$(PYTHON) -m mypy

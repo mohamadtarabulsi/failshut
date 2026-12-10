@@ -95,6 +95,7 @@ async def _run(settings: Settings, args: argparse.Namespace) -> int:
             confirmation_phrase=settings.kill_switch_confirmation,
             timeout_s=settings.db_statement_timeout_s,
             scope=args.scope,
+            key_prefix=settings.redis_key_prefix,
         )
         return await ACTIONS[args.action](switch, args)
     finally:

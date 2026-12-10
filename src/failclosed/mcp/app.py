@@ -126,7 +126,11 @@ def _wire(
             max_loss_limit_usd=settings.max_loss_limit_usd,
         ),
         kill_switch=KillSwitch(
-            db, redis, confirmation_phrase=settings.kill_switch_confirmation, timeout_s=timeout
+            db,
+            redis,
+            confirmation_phrase=settings.kill_switch_confirmation,
+            timeout_s=timeout,
+            key_prefix=settings.redis_key_prefix,
         ),
         audit=ToolAudit(db, timeout_s=timeout),
         tool_timeout_s=settings.mcp_tool_timeout_s,

@@ -6,3 +6,51 @@ A read at ``asof`` may use a row only if ``event_time <= asof AND knowledge_time
 Bounding only the first axis is the classic leak: a restated value, or one published
 after the fact, reads as if it had been known all along.
 """
+
+from __future__ import annotations
+
+from failclosed.pit.asof import (
+    PitAsofError,
+    asof_latest_sql,
+    is_visible,
+    knowable_at,
+    last_completed_session,
+    require_asof,
+)
+from failclosed.pit.cv import (
+    Fold,
+    purged_kfold,
+)
+from failclosed.pit.lookahead import (
+    FeatureRow,
+    LookaheadError,
+    Violation,
+    ViolationKind,
+    check_rows,
+    check_window_gap,
+    require_clean,
+)
+from failclosed.pit.store import (
+    Observation,
+    PitStore,
+)
+
+__all__ = [
+    "FeatureRow",
+    "Fold",
+    "LookaheadError",
+    "Observation",
+    "PitAsofError",
+    "PitStore",
+    "Violation",
+    "ViolationKind",
+    "asof_latest_sql",
+    "check_rows",
+    "check_window_gap",
+    "is_visible",
+    "knowable_at",
+    "last_completed_session",
+    "purged_kfold",
+    "require_asof",
+    "require_clean",
+]

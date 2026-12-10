@@ -5,7 +5,7 @@ model still knows *what kind* of thing was there. Covered shapes:
 
 =============  ==========================================================
 ssn            ``123-45-6789`` (SSA-invalid area/group/serial excluded)
-phone          US formats and E.164 (``+14155550123``)
+phone          US formats; international with a country code (``+44 20 7946 0123``)
 email          bounded-length local part and labels (linear-time regex)
 card           13-19 digits with optional separators, **Luhn-checked**
 ipv4           dotted quad with octets 0-255
@@ -72,7 +72,9 @@ _OCTET = r"(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)"
 _IPV4_RE = re.compile(rf"(?<![\d.]){_OCTET}(?:\.{_OCTET}){{3}}(?![\d.])")
 _PHONE_RE = re.compile(
     r"(?<![\w+])(?:\+?1[ .-]?)?(?:\(\d{3}\)\s?|\d{3}[ .-]?)\d{3}[ .-]?\d{4}(?!\d)"
-    r"|(?<![\w+])\+[1-9]\d{7,14}(?!\d)"
+    # International, with a country code: 8-15 digits, single separators allowed between
+    # them (``+14155550123``, ``+44 20 7946 0123``, ``+49-30-1234-5678``).
+    r"|(?<![\w+])\+[1-9](?:[ .-]?\d){7,14}(?![\d])"
 )
 
 

@@ -23,6 +23,8 @@ class Settings(BaseModel):
 
     database_url: str = "postgresql://failclosed:failclosed@localhost:5432/failclosed"
     redis_url: str = "redis://localhost:6379/0"
+    # Namespace for every Redis key; all processes of one deployment must share it.
+    redis_key_prefix: str = Field(default="failclosed", pattern=r"^[A-Za-z0-9][A-Za-z0-9:_.-]{0,63}$")
 
     # Timeouts (seconds) on every outbound call.
     db_connect_timeout_s: float = Field(default=5.0, gt=0)
@@ -42,6 +44,10 @@ class Settings(BaseModel):
     daily_cap_usd_per_provider: Decimal = Decimal("25")
     global_monthly_cap_usd: Decimal = Decimal("500")
     tier_monthly_budget_usd: Decimal = Decimal("200")
+
+    # The demo gateway service's bind address.
+    gateway_host: str = "127.0.0.1"
+    gateway_port: int = Field(default=8080, gt=0, lt=65536)
 
     # MCP server (illustrative, not production).
     mcp_host: str = "127.0.0.1"

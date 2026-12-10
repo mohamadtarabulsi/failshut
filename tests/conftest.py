@@ -6,6 +6,11 @@ a suite that quietly skips its database tests reports green while proving nothin
 * ``db``: one connection per test inside a transaction that is rolled back afterwards,
   wrapped as a :class:`ConnectionSource` so production code runs unchanged.
 * ``redis``: Redis DB 15 (configurable) with a per-test key prefix, cleaned up afterwards.
+* ``scratch_database``: a fresh, migrated database for a test that opens its own pool
+  (and so commits); dropped afterwards.
+
+The suite needs a dedicated database that holds no committed rows: assertions count
+rows. It refuses to start on one that does, such as the database the demo seeds.
 """
 
 from __future__ import annotations
@@ -39,10 +44,30 @@ CONNECT_TIMEOUT_S = 5.0
 DEAD_REDIS_URL = "redis://localhost:1/0"
 
 
+# Tables whose committed rows would change what the tests count.
+STATE_TABLES = (
+    "llm_cost_ledger",
+    "tool_audit",
+    "kill_switch_events",
+    "tenant_accounts",
+    "breaker_transitions",
+    "spend_cap_events",
+    "spend_cap_flags",
+    "llm_budget_alerts",
+)
+
+
+class SharedDatabaseError(RuntimeError):
+    """The test database holds committed rows, so it is not dedicated to the suite."""
+
+
 async def _prepare_infra() -> None:
     conn = await asyncpg.connect(DATABASE_URL, timeout=CONNECT_TIMEOUT_S)
     try:
         await apply_migrations(conn, MIGRATIONS, timeout_s=30.0)
+        used = [t for t in STATE_TABLES if await conn.fetchval(f"SELECT EXISTS (SELECT 1 FROM {t})")]  # noqa: S608 - constant names
+        if used:
+            raise SharedDatabaseError(f"committed rows in {', '.join(used)}")
     finally:
         await conn.close(timeout=CONNECT_TIMEOUT_S)
     client = make_redis(REDIS_URL, socket_timeout_s=CONNECT_TIMEOUT_S, connect_timeout_s=CONNECT_TIMEOUT_S)
@@ -56,6 +81,12 @@ def pytest_sessionstart(session: pytest.Session) -> None:
     """Fail the run, never skip it, when Postgres or Redis is unreachable."""
     try:
         asyncio.run(_prepare_infra())
+    except SharedDatabaseError as exc:
+        pytest.exit(
+            f"the test database must be dedicated to the suite and empty ({exc}): {DATABASE_URL}. "
+            "Point FAILCLOSED_TEST_DATABASE_URL at its own database (drop and recreate it to reset).",
+            returncode=3,
+        )
     except (*DB_ERRORS, RedisError) as exc:
         pytest.exit(
             f"real infrastructure required: cannot reach Postgres ({DATABASE_URL}) or Redis ({REDIS_URL}): "
@@ -81,6 +112,29 @@ async def db_conn() -> AsyncIterator[asyncpg.Connection]:
 def db(db_conn: asyncpg.Connection) -> SingleConnectionSource:
     """The test connection as a connection source."""
     return SingleConnectionSource(db_conn)
+
+
+@pytest.fixture
+async def scratch_database() -> AsyncIterator[str]:
+    """A fresh database with every migration applied, dropped after the test.
+
+    For a test that opens its own pool and therefore commits. Needs a role that may
+    create databases (the suite's role already creates roles in a migration).
+    """
+    name = f"failclosed_scratch_{uuid.uuid4().hex[:12]}"
+    admin = await asyncpg.connect(DATABASE_URL, timeout=CONNECT_TIMEOUT_S)
+    try:
+        await admin.execute(f'CREATE DATABASE "{name}"')
+        url = DATABASE_URL.rsplit("/", 1)[0] + "/" + name
+        conn = await asyncpg.connect(url, timeout=CONNECT_TIMEOUT_S)
+        try:
+            await apply_migrations(conn, MIGRATIONS, timeout_s=30.0)
+        finally:
+            await conn.close(timeout=CONNECT_TIMEOUT_S)
+        yield url
+    finally:
+        await admin.execute(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)')
+        await admin.close(timeout=CONNECT_TIMEOUT_S)
 
 
 @pytest.fixture

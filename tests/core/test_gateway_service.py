@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+from decimal import Decimal
+
 import httpx
 import redis.asyncio as aioredis
 
-from demo.llm_stack import Limits, build_gateway
+from demo.llm_stack import build_gateway, with_cap
 from demo.serve_gateway import MAX_BODY_BYTES, build_app
 from failclosed.core.clock import ManualClock
 from failclosed.core.db import SingleConnectionSource
@@ -15,8 +17,8 @@ from failclosed.llm.errors import ProviderUnavailableError
 async def test_gateway_service_serves_falls_back_and_refuses(
     db: SingleConnectionSource, redis: aioredis.Redis, key_prefix: str, clock: ManualClock
 ) -> None:
-    stack = build_gateway(db, redis, key_prefix=key_prefix, clock=clock, limits=Limits(monthly_cap_usd=0))
-    transport = httpx.ASGITransport(app=build_app(stack))
+    stack = build_gateway(db, redis, key_prefix=key_prefix, clock=clock, limits=with_cap(Decimal(0)))
+    transport = httpx.ASGITransport(app=build_app(stack.gateway))
     async with httpx.AsyncClient(transport=transport, base_url="http://localhost", timeout=5) as http:
         assert (await http.get("/healthz")).json() == {"status": "ok"}
         assert (await http.post("/v1/complete", content=b"x" * (MAX_BODY_BYTES + 1))).status_code == 413
