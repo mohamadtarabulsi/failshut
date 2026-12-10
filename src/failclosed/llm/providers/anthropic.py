@@ -1,6 +1,6 @@
 """Thin Anthropic Messages API adapter, enabled by ``FAILCLOSED_ANTHROPIC_ENABLED=1``.
 
-Requires the optional extra: ``pip install 'failclosed[anthropic]'``. The SDK reads its
+Requires the optional ``anthropic`` extra (see the README's install section). The SDK reads its
 credentials from the environment (``ANTHROPIC_API_KEY`` or an ``ant auth login``
 profile); nothing here stores a key.
 

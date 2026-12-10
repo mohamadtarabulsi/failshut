@@ -7,7 +7,7 @@ Apply the schema once, then run against your own Postgres and Redis::
 
 Both read ``FAILCLOSED_DATABASE_URL`` and ``FAILCLOSED_REDIS_URL``. Replace ``EchoProvider``
 with your adapter: anything with a ``name`` and an async ``complete`` works, such as
-``failclosed.llm.providers.anthropic.AnthropicProvider`` (extra ``failclosed[anthropic]``).
+``failclosed.llm.providers.anthropic.AnthropicProvider`` (the ``anthropic`` extra).
 Prices and limits here are placeholders: illustrative, not production.
 """
 

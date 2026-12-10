@@ -95,7 +95,8 @@ admission path by design: when either cannot be read, calls are refused.
 
 ```bash
 pip install "failclosed @ git+https://github.com/mohamadtarabulsi/failclosed"
-# extras: failclosed[anthropic] for the hosted-model adapter, failclosed[gate] for the mutation gate
+# extras go before the @: "failclosed[anthropic,gate] @ git+https://..." adds the
+# hosted-model adapter and the mutation gate's coverage dependency
 
 export FAILCLOSED_DATABASE_URL=postgresql://app@localhost:5432/app?search_path=failclosed
 export FAILCLOSED_REDIS_URL=redis://localhost:6379/0
