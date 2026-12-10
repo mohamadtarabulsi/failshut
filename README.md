@@ -115,9 +115,9 @@ bypass row-level security.
 Every setting is a `FAILCLOSED_*` environment variable read by `Settings.from_env()`;
 [`.env.example`](.env.example) lists them with their example values. An unknown
 `FAILCLOSED_*` name stops start-up (`UnknownSettingError` lists it), so a misspelled limit
-cannot leave the default in force. Processes that share
-caps and switches must share `FAILCLOSED_REDIS_KEY_PREFIX`; two deployments on one Redis
-must not.
+cannot leave the default in force; so does an infinite or negative limit, or a timeout
+above an hour. Processes that share caps and switches must share
+`FAILCLOSED_REDIS_KEY_PREFIX`; two deployments on one Redis must not.
 
 ### The LLM gateway
 
@@ -166,8 +166,9 @@ finally:
   bank account numbers and secrets written as prose are not caught; the module docstring
   of `failclosed.llm.pii` has the full table. Keep secrets out of prompts anyway.
 - **Static blocks are for static text.** Blocks declared for the prompt cache are refused
-  when they look like live data (dates, times, amounts, prices): a heuristic, so put live
-  data in `messages`.
+  when they look like live data (dates, times, amounts, prices), and template field values
+  that read as a number, a date or a time are refused too. The text check is a heuristic,
+  so put live data in `messages`.
 - **Prices** are `ModelPrice` per million tokens; a model that charges more for long
   prompts takes a `LongContextPrice` as well, used for the whole call above its threshold
   and for the worst case reserved before it.

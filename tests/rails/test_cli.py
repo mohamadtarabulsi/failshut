@@ -120,6 +120,41 @@ def test_engage_still_stops_tools_while_postgres_is_down(
 
 
 @pytest.mark.usefixtures("env")
+@pytest.mark.parametrize(
+    ("name", "value", "named"),
+    [
+        ("FAILCLOSED_DATABSE_URL", "postgresql://failclosed@localhost:1/none", "FAILCLOSED_DATABSE_URL"),
+        ("FAILCLOSED_PROVIDER_TIMEOUT_S", "inf", "FAILCLOSED_PROVIDER_TIMEOUT_S"),
+        ("FAILCLOSED_DAILY_CAP_USD_PER_PROVIDER", "-5", "FAILCLOSED_DAILY_CAP_USD_PER_PROVIDER"),
+    ],
+    ids=["unknown-name", "infinite-timeout", "negative-cap"],
+)
+def test_bad_settings_are_a_one_line_refusal_that_touches_nothing(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], name: str, value: str, named: str
+) -> None:
+    scope = f"cli-{uuid.uuid4().hex[:8]}"
+    monkeypatch.setenv(name, value)
+    try:
+        for command in (
+            lambda: cli.main(
+                ["--scope", scope, "--custom-scope", "engage", "--reason", "drill", "--actor", "ops"]
+            ),
+            lambda: cli.main(["--scope", scope, "--custom-scope", "status"]),
+            lambda: migrate.main([]),
+        ):
+            assert command() == 2
+            err = capsys.readouterr().err
+            assert err.count("\n") == 1
+            assert err.startswith("settings refused:")
+            assert named in err
+    finally:
+        live = asyncio.run(_redis_mode(scope))
+        actions = asyncio.run(_cleanup(scope))
+    assert live is None
+    assert actions == []
+
+
+@pytest.mark.usefixtures("env")
 def test_migrate_cli_is_idempotent(capsys: pytest.CaptureFixture[str]) -> None:
     assert migrate.main([]) == 0, "the packaged migrations are the default"
     assert "applied 0 migration(s)" in capsys.readouterr().out

@@ -7,7 +7,8 @@ gets served from cache. So:
 
 * Static blocks are declared once, by name, at start-up. Declaration refuses
   live-data field names (``price``, ``timestamp``, ``balance`` ...), template field
-  values that parse as a number or a date, live-data text, PII, and ``str.format``
+  values that read as a number, a date or a time (even ``{"retries": "3"}``: write a
+  fixed number into the text instead), live-data text, PII, and ``str.format``
   placeholders that could be filled per call.
 * A request names the blocks it wants; unknown names are refused. Free text cannot
   enter the prefix.
@@ -15,13 +16,16 @@ gets served from cache. So:
 * The prefix is stamped with a sha256 over the block names and texts, so a changed
   prefix shows up in telemetry as a new hash.
 
-The live-data check on text is a heuristic: a set of patterns for the usual ways live
-values are written. It refuses ISO dates and timestamps, dates with month names
-(``Jan 15 2026``, ``15 January``), clock times (``14:30``, ``3pm``), amounts with a
-currency symbol or an ISO currency code (``$12``, ``101.5 USD``, ``EUR 250``), and
-market words followed by a number (``bid: 101.5``, ``last close 99.2``). Text that says
-the same thing in other words (``ninety-nine and a quarter``) passes. Declaration is a
-guard against accidents, not a proof that a block is static: keep live data in
+The live-data check on text is a heuristic, not a proof: a set of patterns for some
+common ways live values are written. Among others it refuses ISO and numeric dates
+(``2026-01-15``, ``01/15/2026``, ``15.01.2026``), dates with month names
+(``Jan 15 2026``, ``15 January``), clock times (``14:30``, ``3pm``, ``at 3 PM``),
+amounts with a currency symbol or an ISO currency code (``$12``, ``101.5 USD``,
+``EUR 250``), and market words with a price (``Spot: 101.5``, ``last close 99.2``,
+``bid 101``). Plenty of live data still passes: a bare number (``101.5``), a percentage
+on its own, a value in words (``ninety-nine and a quarter``) or in a layout the patterns
+do not know. Some harmless text is refused too (``Ask 10.``, ``1/2/10``). Declaration
+guards against accidents; it does not prove a block is static. Keep live data in
 ``messages``, after the cache breakpoint, where it belongs.
 """
 
@@ -94,54 +98,84 @@ _MONTHS = (
     *("September", "October", "November", "December"),
     *("Jan", "Feb", "Mar", "Apr", "Jun", "Jul", "Aug", "Sep", "Sept", "Oct", "Nov", "Dec"),
 )
-# Title case and upper case only, so the verb "may" in an instruction is not a month.
-_MONTH = "(?:" + "|".join(sorted({*_MONTHS, *(m.upper() for m in _MONTHS)}, key=len, reverse=True)) + r")\.?"
-# ISO 4217 codes of widely traded currencies (illustrative, not exhaustive).
-_CURRENCY_CODES = (
-    "(?:USD|EUR|GBP|JPY|CHF|CAD|AUD|NZD|CNY|CNH|HKD|SGD|SEK|NOK|DKK|INR|KRW|BRL|MXN|ZAR"
-    "|PLN|CZK|HUF|ILS|TRY|TWD|THB|SAR|AED)"
+# Title case and upper case only, so the verb "may" in an instruction is not a month. Upper
+# case MAY is left out too ("Step 2 MAY be skipped"); it counts only before a year.
+_MONTH = (
+    "(?:"
+    + "|".join(sorted({*_MONTHS, *(m.upper() for m in _MONTHS)} - {"MAY"}, key=len, reverse=True))
+    + r")\.?"
 )
+# ISO 4217 codes of widely traded currencies (illustrative, not exhaustive). TRY is also an
+# English word, so it counts only after a number.
+_CURRENCY_CODES = (
+    "USD",
+    *("EUR", "GBP", "JPY", "CHF", "CAD", "AUD", "NZD", "CNY", "CNH", "HKD", "SGD", "SEK", "NOK"),
+    *("DKK", "INR", "KRW", "BRL", "MXN", "ZAR", "PLN", "CZK", "HUF", "ILS", "TRY", "TWD", "THB"),
+    *("SAR", "AED"),
+)
+_WORDLESS_CODES = "|".join(code for code in _CURRENCY_CODES if code != "TRY")
+_CODE_AFTER_NUMBER = f"(?:{'|'.join(_CURRENCY_CODES)}|(?i:{_WORDLESS_CODES}))"  # 101.5 USD, 101.5 usd
+_CODE_BEFORE_NUMBER = f"(?:{_WORDLESS_CODES})"  # EUR 250
 _NUMBER = r"\d[\d,]*(?:\.\d+)?"
+_DAY_OR_MONTH = r"(?:0?[1-9]|[12]\d|3[01])"
+# Words that come before a quoted price. Any of them with a decimal number is live data;
+# the first group also with a whole number of two or more digits ("bid 101"). "Last",
+# "rate" and "yield" with a whole number read as instructions ("the last 25 messages").
+_QUOTE_WORDS = r"bid|ask|spot|close|mark|settle|price|quote"
+_MARKET_WORDS = rf"{_QUOTE_WORDS}|last|rate|yield"
 
 _LIVE_VALUE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("iso_timestamp", re.compile(r"\b\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2})?")),
+    (
+        "numeric_date",
+        re.compile(
+            # 15/01/2026, 01-15-2026, 15.01.2026, 1/15/26, 2026/01/15, 2026.01.15
+            rf"\b{_DAY_OR_MONTH}([/.-]){_DAY_OR_MONTH}\1(?:19|20)\d{{2}}\b"
+            rf"|\b{_DAY_OR_MONTH}/{_DAY_OR_MONTH}/\d{{2}}\b"
+            rf"|\b(?:19|20)\d{{2}}([/.])(?:0?[1-9]|1[0-2])\2{_DAY_OR_MONTH}\b"
+        ),
+    ),
     (
         "month_date",
         re.compile(
             rf"\b{_MONTH}\s+\d{{1,2}}(?:st|nd|rd|th)?\b"
             rf"|\b\d{{1,2}}(?:st|nd|rd|th)?\s+(?:of\s+)?{_MONTH}(?![A-Za-z])"
-            rf"|\b{_MONTH}\s+\d{{4}}\b"
+            rf"|\b(?:{_MONTH}|MAY\.?)\s+\d{{4}}\b"
         ),
     ),
     (
         "clock_time",
         re.compile(
             r"\b\d{1,2}:\d{2}(?::\d{2})?\s?(?:am|pm|AM|PM|UTC|ET)?\b"
-            # An hour with am/pm and no minutes: 3pm, 11 AM, 9 a.m.
-            r"|(?i:\b\d{1,2}\s?[ap]\.?m\b)"
+            # An hour and am/pm with no minutes: 3pm, 9 a.m., 11AM. Upper case after a space
+            # only after a word that introduces a time ("at 3 PM", not "to 1 PM on the team").
+            r"|\b\d{1,2}\s?(?:am|pm|a\.m\.|p\.m\.)(?![A-Za-z])"
+            r"|\b\d{1,2}(?:AM|PM)\b"
+            r"|(?i:\b(?:at|by|until|till|before|after|from|around|since|between)\s+)\d{1,2}\s(?:AM|PM)\b"
         ),
     ),
     ("dollar_amount", re.compile(r"\$\s?\d")),
     (
         "currency_amount",
         re.compile(
-            rf"\b{_NUMBER}\s?{_CURRENCY_CODES}\b|\b{_CURRENCY_CODES}\s?-?\d|[\u20ac\u00a3\u00a5\u20b9]\s?\d"
+            rf"\b{_NUMBER}\s?{_CODE_AFTER_NUMBER}\b|\b{_CODE_BEFORE_NUMBER}\s?-?\d"
+            r"|[\u20ac\u00a3\u00a5\u20b9]\s?\d"
         ),
     ),
     (
         "labelled_number",
         re.compile(
-            r"(?i)\b(?:price|bid|ask|last|mark|balance|equity|cash|pnl|nav|buying power)\b\s*[:=]\s*-?\d"
+            rf"(?i)\b(?:{_QUOTE_WORDS}|last|balance|equity|cash|pnl|nav|buying power)\b\s*[:=]\s*[-+]?\d"
         ),
     ),
     (
-        # A market word and a number with no colon: "last close 99.2", "spot is 101.5",
-        # "bid 101". A whole number followed by a word ("last 5 messages", "ask 2
-        # questions") is an instruction, not a quote.
+        # A market word and a number: "last close 99.2", "spot is 101.5", "Rate: 4.25%",
+        # "bid 101". A whole number followed by a word ("ask 2 questions") is an instruction.
         "market_number",
         re.compile(
-            r"(?i)\b(?:close|last|spot|bid|ask)\b(?:\s+(?:price|is|was|at|of))*\s+[-+]?"
-            r"(?:\d[\d,]*\.\d+|\d[\d,]*(?![\d,]|\s*[A-Za-z]))"
+            rf"(?i)\b(?:(?:{_MARKET_WORDS})\b(?:\s+(?:price|is|was|at|of)\b)*\s*[:=]?\s*[-+]?\d[\d,]*\.\d"
+            rf"|(?:{_QUOTE_WORDS})\b(?:\s+(?:price|is|was|at|of)\b)*\s+[-+]?\d[\d,]*\d"
+            r"(?![\d,]|\.\d|\s*[A-Za-z]))"
         ),
     ),
     ("format_placeholder", re.compile(r"\{[A-Za-z_][A-Za-z0-9_]*\}")),

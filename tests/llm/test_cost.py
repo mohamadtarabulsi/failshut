@@ -115,7 +115,16 @@ def test_long_context_rates_below_the_base_rates_are_refused(rate: str) -> None:
 
 
 @pytest.mark.parametrize(
-    "change", [{"above_input_tokens": 0}, {"input_per_mtok": "NaN"}, {"output_per_mtok": "0.0000001"}]
+    "change",
+    [
+        {"above_input_tokens": 0},
+        {"above_input_tokens": True},  # a bool is not a token count
+        {"above_input_tokens": "1000"},
+        {"above_input_tokens": 1000.5},
+        {"input_per_mtok": "NaN"},
+        {"output_per_mtok": "0.0000001"},
+    ],
+    ids=["zero-threshold", "bool-threshold", "text-threshold", "fraction-threshold", "nan-rate", "sub-micro"],
 )
 def test_long_context_threshold_and_rates_are_validated(change: dict[str, object]) -> None:
     with pytest.raises(ValidationError):

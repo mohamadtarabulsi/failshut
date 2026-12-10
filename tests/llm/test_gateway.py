@@ -75,6 +75,20 @@ async def test_a_secret_in_a_prefixed_variable_never_reaches_the_provider(infra:
     assert response.pii_redactions == 1
 
 
+async def test_listed_cards_and_camel_case_keys_never_reach_the_provider(infra: Fixtures) -> None:
+    stack = build_stack(*infra)
+    card, other_card = "4111" + "1111" * 3, "55" + "0" * 13 + "4"  # Luhn-valid test numbers
+    token = "abc123" + "def456ghi789"
+    prompt = f'cards: {card} {other_card}\nJane 555-123-4567 {card} exp 12/28\n{{"accessToken": "{token}"}}'
+    response = await stack.gateway.complete(ask(prompt))
+    assert stack.primary.calls[0].messages[0].content == (
+        "cards: [redacted:card] [redacted:card]\n"
+        "Jane [redacted:phone] [redacted:card] exp 12/28\n"
+        '{"accessToken": "[redacted:api_key]"}'
+    )
+    assert response.pii_redactions == 5
+
+
 # Illustrative rates: the long-context card doubles every rate above 2,000 prompt tokens.
 LONG_PRICED = ModelPrice(
     input_per_mtok=Decimal("3"),

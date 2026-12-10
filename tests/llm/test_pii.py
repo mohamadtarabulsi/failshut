@@ -3,13 +3,18 @@
 Secret-shaped test values are assembled at runtime so the repository itself holds none.
 """
 
+import random
+import time
 from decimal import Decimal
 
 import pytest
 
+from failclosed.llm import pii
 from failclosed.llm.pii import MAX_DEPTH, MAX_SCRUB_CHARS, luhn_valid, scrub, scrub_text
 
 VISA_TEST = "4111" + "1111" * 3  # the standard Luhn-valid test card number
+SECOND_CARD = "55" + "0" * 13 + "4"  # Luhn-valid test numbers of other networks
+THIRD_CARD = "6011" + "1111" * 2 + "1117"
 AWS_SHAPED = "AKIA" + "TESTONLY" + "0" * 8
 # Fake values in the shapes real credentials take. None is a working key.
 LIVE_SHAPED_KEY = "sk_" + "live_" + "51Habcdef" + "GHIJKL0123"
@@ -223,7 +228,7 @@ def test_oversized_text_is_truncated_and_flagged() -> None:
         (f"ref X{VISA_TEST} ok", "ref X[redacted:card] ok", "card"),
         (f"card {' '.join(GROUPS)} 12/28", "card [redacted:card] 12/28", "card"),
         (f"card {' '.join(GROUPS)} 123", "card [redacted:card] 123", "card"),
-        ("amex 3782 822463 10005", "amex [redacted:card]", "card"),
+        ("card 3782 822463 10005", "card [redacted:card]", "card"),
         # SSNs and emails with invisible or fullwidth characters.
         (f"ssn 123-45{ZWSP}-6789 on file", "ssn [redacted:ssn] on file", "ssn"),
         (f"ssn 123{NBSP}45{NBSP}6789 on file", "ssn [redacted:ssn] on file", "ssn"),
@@ -376,3 +381,204 @@ def test_every_new_kind_is_idempotent() -> None:
     twice, second = scrub_text(once)
     assert twice == once
     assert second.total == 0
+
+
+def _with_check_digit(body: str) -> str:
+    """``body`` and the digit that makes it Luhn-valid."""
+    return next(body + digit for digit in "0123456789" if luhn_valid(body + digit))
+
+
+def _spaced(number: str) -> str:
+    return " ".join(number[index : index + 4] for index in range(0, len(number), 4))
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        (
+            f"cards: {VISA_TEST} {SECOND_CARD} {THIRD_CARD}",
+            "cards: [redacted:card] [redacted:card] [redacted:card]",
+        ),
+        (" ".join([_spaced(VISA_TEST)] * 5), " ".join(["[redacted:card]"] * 5)),
+        (f"ACCT 12345678 {VISA_TEST}", "ACCT 12345678 [redacted:card]"),
+        (f"ref 5678 {_spaced(VISA_TEST)}", "ref 5678 [redacted:card]"),
+        (f"Jane 555-123-4567 {VISA_TEST} exp 12/28", "Jane [redacted:phone] [redacted:card] exp 12/28"),
+        (f"{_spaced(VISA_TEST)} 555-123-4567", "[redacted:card] [redacted:phone]"),
+        (f"{_spaced(SECOND_CARD)} 0828 737", "[redacted:card] 0828 737"),
+        (f"card {VISA_TEST} 1228 123", "card [redacted:card] 1228 123"),
+        (f"card {_spaced(VISA_TEST)} 12 28", "card [redacted:card] 12 28"),
+        (f"card {' '.join(VISA_TEST)} exp 1 2 2 8", "card [redacted:card] exp 1 2 2 8"),
+    ],
+    ids=[
+        "three-cards",
+        "five-spaced-cards",
+        "after-account-number",
+        "after-four-digit-group",
+        "after-phone",
+        "before-phone",
+        "then-expiry-and-cvv-spaced",
+        "then-expiry-and-cvv",
+        "then-month-and-year",
+        "one-digit-at-a-time",
+    ],
+)
+def test_cards_next_to_other_numbers_are_found(text: str, expected: str) -> None:
+    out, report = scrub_text(text)
+    assert out == expected
+    assert report.counts["card"] == expected.count("[redacted:card]")
+
+
+@pytest.mark.parametrize(
+    "body",
+    ["220000000000000", "220400000000000", "810000000000000", "820000000000000", "979200000000000"],
+    ids=["2200", "2204", "81", "82", "9792"],
+)
+def test_cards_of_networks_outside_the_common_ranges_are_found(body: str) -> None:
+    out, report = scrub_text(f"pay with {_spaced(_with_check_digit(body))} today")
+    assert out == "pay with [redacted:card] today"
+    assert report.counts == {"card": 1}
+
+
+def test_a_fifteen_digit_card_starting_with_one_is_found() -> None:
+    out, report = scrub_text(f"ticket card {_with_check_digit('1' + '0' * 13)}")
+    assert out == "ticket card [redacted:card]"
+    assert report.counts == {"card": 1}
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("host 10.0.0.1 555-123-4567", "host [redacted:ipv4]"),
+        (f"+1 {_spaced(VISA_TEST)}", "[redacted:phone]"),
+        (f"x@example.{LIVE_SHAPED_KEY}", "[redacted:email]"),
+    ],
+    ids=["ip-then-phone", "country-code-then-card", "email-then-key"],
+)
+def test_overlapping_matches_are_merged_not_dropped(text: str, expected: str) -> None:
+    assert scrub_text(text)[0] == expected
+
+
+FRAGMENTS = [
+    VISA_TEST,
+    _spaced(VISA_TEST),
+    SECOND_CARD,
+    "555-123-4567",
+    "(555) 010-0199",
+    "+44 20 7946 0123",
+    "10.0.0.1",
+    "192.0.2.44",
+    "123-45-6789",
+    "jane@example.com",
+    AWS_SHAPED,
+    LIVE_SHAPED_KEY,
+    REPO_TOKEN,
+    JWT_SHAPED,
+    f"api_key={OPAQUE_TOKEN}",
+    f"Authorization: Bearer {OPAQUE_TOKEN}",
+    "2026-01-15",
+    "1.5",
+    "INV",
+    "x",
+    "1",
+    "42",
+    "0828",
+]
+GLUES = ["", " ", "  ", ".", "-", "@", "_", "\n", ": ", "=", ZWSP, NBSP, "+1 "]
+
+
+def test_every_match_of_every_rule_lies_inside_a_redaction() -> None:
+    rng = random.Random(20261210)
+    for _ in range(3000):
+        parts = rng.choices(FRAGMENTS, k=rng.randint(2, 5))
+        glues = rng.choices(GLUES, k=len(parts))
+        text = "".join(glue + part for glue, part in zip(glues, parts, strict=True))
+        shadow = pii._shadow(text).text
+        spans = pii._redactions(shadow)
+        for kind, finder in pii._RULES:
+            for start, end in finder(shadow):
+                assert any(first <= start and end <= stop for first, stop, _ in spans), (kind, text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        f'{{"accessToken": "{OPAQUE_TOKEN}"}}',
+        f'{{"clientSecret": "{CLOUD_SECRET}"}}',
+        f"authToken={OPAQUE_TOKEN}",
+        f"refreshToken: {OPAQUE_TOKEN}",
+        f"dbPassword={PLAIN_PASSWORD}",
+        f"repoToken={REPO_TOKEN}",
+    ],
+    ids=["access-token", "client-secret", "auth-token", "refresh-token", "db-password", "repo-token"],
+)
+def test_camel_case_secret_keys_are_redacted(text: str) -> None:
+    out, report = scrub_text(text)
+    assert report.counts == {"api_key": 1}
+    assert "[redacted:api_key]" in out
+    for secret in (OPAQUE_TOKEN, CLOUD_SECRET, PLAIN_PASSWORD, REPO_TOKEN):
+        assert secret not in out
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("password:\n  hunter2hunter2", "password:\n  [redacted:api_key]"),
+        (
+            f"db:\n  token:\n    {OPAQUE_TOKEN}\n  user: demo",
+            "db:\n  token:\n    [redacted:api_key]\n  user: demo",
+        ),
+        (f"secret:\r\n\t'{PASSPHRASE}'\r\n", "secret:\r\n\t'[redacted:api_key]'\r\n"),
+    ],
+    ids=["yaml-block", "nested-yaml-block", "quoted-crlf"],
+)
+def test_a_value_on_the_next_indented_line_is_redacted(text: str, expected: str) -> None:
+    assert scrub_text(text)[0] == expected
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Quantities 100 250 75 300 125 80 60 40 20 10 5 were shipped.",
+        "Prices 101 102 103 104 105 106 107 108 are list prices.",
+        "Set maxTokens: 1024 and accessTokenTtl: 3600; passwordPolicy: strict.",
+        "secret:\n  name: demo-config\n  namespace: payments",
+        "Reset your password:\n    Open settings, then sign in again.",
+        "password=\nnext line",
+        "authorization = base64.decodebytes(raw)",
+        "reset_password: enabled",
+    ],
+    ids=[
+        "number-list",
+        "price-list",
+        "camel-case-settings",
+        "yaml-mapping-under-secret",
+        "indented-prose",
+        "unindented-next-line",
+        "authorization-call",
+        "enabled-flag",
+    ],
+)
+def test_more_ordinary_text_passes_through_unchanged(text: str) -> None:
+    assert scrub_text(text) == (text, scrub_text(text)[1])
+    assert scrub_text(text)[1].total == 0
+
+
+def test_a_ligature_inside_an_email_is_redacted_with_it() -> None:
+    assert scrub_text("mail \ufb01nance@example.com now")[0] == "mail [redacted:email] now"
+
+
+def test_the_shadow_copy_is_never_more_than_twice_the_text() -> None:
+    # U+FDFA folds to 18 characters and U+247D to four: both are copied as they are.
+    for char in ("\ufdfa", "\u247d", "\ufb03", "\ufb00", ZWSP, "\uff21", NBSP):
+        text = f"a{char}b" * 1000
+        assert len(pii._shadow(text).text) <= 2 * len(text)
+    assert pii._shadow("\ufdfa\u247d").text == "\ufdfa\u247d"
+
+
+def test_a_megabyte_of_long_folding_code_points_is_scrubbed_quickly() -> None:
+    text = "\ufdfa" * MAX_SCRUB_CHARS
+    started = time.perf_counter()
+    out, report = scrub_text(text)
+    assert time.perf_counter() - started < 3.0
+    assert out == text
+    assert report.total == 0

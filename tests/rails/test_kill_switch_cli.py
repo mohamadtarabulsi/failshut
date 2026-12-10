@@ -42,4 +42,6 @@ def test_a_bad_setting_is_one_line_and_exit_2(
     assert cli.main(argv) == 2
     err = capsys.readouterr().err
     assert err.startswith("settings refused:")
+    assert err.count("\n") == 1
+    assert setting[0] in err
     assert "Traceback" not in err

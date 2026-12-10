@@ -18,9 +18,13 @@ from decimal import Decimal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from failclosed.core.decimal_money import to_non_negative_money
+from failclosed.core.decimal_money import MoneyError, to_non_negative_money
 
 ENV_PREFIX = "FAILCLOSED_"
+# Upper bounds (illustrative) that keep a typo such as 1e308 from meaning "wait forever": a
+# hung call would hold its spend reservation and the breaker's half-open probe slot.
+MAX_TIMEOUT_S = 3600.0
+MAX_WINDOW_S = 86_400.0
 # FAILCLOSED_* names accepted besides the ones the Settings fields read.
 OTHER_ENV_NAMES: frozenset[str] = frozenset(
     {
@@ -49,8 +53,10 @@ class UnknownSettingError(ValueError):
 class Settings(BaseModel):
     """Process configuration. Limits are illustrative, not production.
 
-    Float settings refuse infinity and NaN; money settings refuse negative amounts,
-    whether built from the environment or constructed directly.
+    Float settings refuse infinity and NaN; timeouts refuse more than
+    :data:`MAX_TIMEOUT_S` and the breaker's window and cooldown more than
+    :data:`MAX_WINDOW_S`. Money settings refuse negative amounts. All of this holds
+    whether the settings come from the environment or are constructed directly.
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
@@ -61,17 +67,17 @@ class Settings(BaseModel):
     redis_key_prefix: str = Field(default="failclosed", pattern=r"^[A-Za-z0-9][A-Za-z0-9:_.-]{0,63}$")
 
     # Timeouts (seconds) on every outbound call.
-    db_connect_timeout_s: float = Field(default=5.0, gt=0)
-    db_statement_timeout_s: float = Field(default=5.0, gt=0)
-    db_acquire_timeout_s: float = Field(default=5.0, gt=0)
-    redis_socket_timeout_s: float = Field(default=1.0, gt=0)
-    redis_connect_timeout_s: float = Field(default=1.0, gt=0)
-    provider_timeout_s: float = Field(default=30.0, gt=0)
+    db_connect_timeout_s: float = Field(default=5.0, gt=0, le=MAX_TIMEOUT_S)
+    db_statement_timeout_s: float = Field(default=5.0, gt=0, le=MAX_TIMEOUT_S)
+    db_acquire_timeout_s: float = Field(default=5.0, gt=0, le=MAX_TIMEOUT_S)
+    redis_socket_timeout_s: float = Field(default=1.0, gt=0, le=MAX_TIMEOUT_S)
+    redis_connect_timeout_s: float = Field(default=1.0, gt=0, le=MAX_TIMEOUT_S)
+    provider_timeout_s: float = Field(default=30.0, gt=0, le=MAX_TIMEOUT_S)
 
     # Circuit breaker (illustrative, not production).
     breaker_failure_threshold: int = Field(default=5, gt=0)
-    breaker_window_s: float = Field(default=60.0, gt=0)
-    breaker_cooldown_s: float = Field(default=30.0, gt=0)
+    breaker_window_s: float = Field(default=60.0, gt=0, le=MAX_WINDOW_S)
+    breaker_cooldown_s: float = Field(default=30.0, gt=0, le=MAX_WINDOW_S)
     breaker_telemetry_queue: int = Field(default=1024, gt=0)
 
     # Spend limits in USD (illustrative, not production).
@@ -89,14 +95,14 @@ class Settings(BaseModel):
     mcp_issuer: str = "failclosed-demo-issuer"
     mcp_audience: str = "failclosed-mcp"
     mcp_max_body_bytes: int = Field(default=65_536, gt=0)
-    mcp_tool_timeout_s: float = Field(default=5.0, gt=0)
+    mcp_tool_timeout_s: float = Field(default=5.0, gt=0, le=MAX_TIMEOUT_S)
     mcp_token_max_lifetime_s: int = Field(default=3600, gt=0)
     max_loss_limit_usd: Decimal = Field(default=Decimal("25000"), ge=0)
     # Where token signing keys come from: a PEM file holding the issuer's PUBLIC key (the
     # private key never reaches the server), or an identity provider's JWKS URL. One of them.
     mcp_public_key_file: str = ""
     mcp_jwks_url: str = ""
-    mcp_jwks_timeout_s: float = Field(default=5.0, gt=0)
+    mcp_jwks_timeout_s: float = Field(default=5.0, gt=0, le=MAX_TIMEOUT_S)
     # Accepted signature algorithms, comma separated; asymmetric only.
     mcp_algorithms: str = "RS256"
     # The token claim naming the tenant, and the pattern a tenant id must match in full.
@@ -150,5 +156,12 @@ class Settings(BaseModel):
             raw = env.get(ENV_PREFIX + name.upper())
             if raw is None:
                 continue
-            values[name] = to_non_negative_money(raw) if field.annotation is Decimal else raw
+            values[name] = _money(name, raw) if field.annotation is Decimal else raw
         return cls.model_validate(values)
+
+
+def _money(name: str, raw: str) -> Decimal:
+    try:
+        return to_non_negative_money(raw)
+    except MoneyError as exc:
+        raise MoneyError(f"{ENV_PREFIX}{name.upper()}: {exc}") from exc

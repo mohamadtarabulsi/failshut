@@ -7,7 +7,7 @@ import pytest
 from pydantic import ValidationError
 
 from failclosed.core.decimal_money import MoneyError
-from failclosed.core.settings import Settings, UnknownSettingError
+from failclosed.core.settings import MAX_TIMEOUT_S, MAX_WINDOW_S, Settings, UnknownSettingError
 from tests.conftest import ROOT
 
 FLOAT_FIELDS = sorted(name for name, field in Settings.model_fields.items() if field.annotation is float)
@@ -66,6 +66,19 @@ def test_every_float_setting_refuses_infinity_when_constructed_directly(name: st
         Settings(**{name: float("inf")})  # type: ignore[arg-type]
 
 
+def test_a_huge_but_finite_timeout_is_refused() -> None:
+    with pytest.raises(ValidationError, match="less than or equal"):
+        Settings.from_env({"FAILCLOSED_PROVIDER_TIMEOUT_S": "1e308"})
+
+
+@pytest.mark.parametrize("name", FLOAT_FIELDS)
+def test_every_float_setting_has_an_upper_bound(name: str) -> None:
+    bound = MAX_WINDOW_S if name.startswith("breaker_") else MAX_TIMEOUT_S
+    assert getattr(Settings(**{name: bound}), name) == bound  # type: ignore[arg-type]
+    with pytest.raises(ValidationError, match="less than or equal"):
+        Settings(**{name: bound * 2})  # type: ignore[arg-type]
+
+
 @pytest.mark.parametrize("name", MONEY_FIELDS)
 @pytest.mark.parametrize("amount", ["-0.01", "-5", "NaN", "Infinity"])
 def test_money_settings_refuse_negative_or_non_finite_amounts_when_constructed_directly(
@@ -73,6 +86,11 @@ def test_money_settings_refuse_negative_or_non_finite_amounts_when_constructed_d
 ) -> None:
     with pytest.raises(ValidationError):
         Settings(**{name: Decimal(amount)})  # type: ignore[arg-type]
+
+
+def test_a_bad_money_variable_is_named_in_the_error() -> None:
+    with pytest.raises(MoneyError, match="FAILCLOSED_GLOBAL_MONTHLY_CAP_USD"):
+        Settings.from_env({"FAILCLOSED_GLOBAL_MONTHLY_CAP_USD": "-5"})
 
 
 def test_a_zero_money_limit_is_allowed() -> None:

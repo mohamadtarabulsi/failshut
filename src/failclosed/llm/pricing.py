@@ -49,10 +49,11 @@ class LongContextPrice(_Rates):
     """Rates for a call whose prompt is longer than ``above_input_tokens``.
 
     The prompt counts input, cache-read and cache-write tokens together. Above the
-    threshold these rates apply to the whole call, output included.
+    threshold these rates apply to the whole call, output included. The threshold must be
+    a positive ``int``: text, floats and booleans are refused rather than converted.
     """
 
-    above_input_tokens: int = Field(gt=0)
+    above_input_tokens: int = Field(gt=0, strict=True)
 
 
 class ModelPrice(_Rates):
