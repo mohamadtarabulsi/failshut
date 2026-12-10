@@ -2,17 +2,21 @@
 
 from __future__ import annotations
 
+import ast
 import io
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import textwrap
 import threading
 import time
 from collections.abc import Iterator, Mapping
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -436,6 +440,116 @@ def test_a_guard_whose_raise_is_added_counts_as_changed() -> None:
     assert gate.mutants_for("src/bank.py", GUARD_GAINS_A_RAISE, {3}) == []
 
 
+NESTED_EXITS = """\
+def withdraw(balance: int, amount: int) -> int | None:
+    if amount > balance:
+        if STRICT:
+            raise LimitError("overdraft")  # added
+    if amount > LIMIT:
+        with audit("refused"):
+            raise LimitError("over the limit")  # added
+    if amount < balance:
+        try:
+            notify(amount)
+        except OSError:
+            raise LimitError("not notified") from None  # added
+    if amount == balance:
+        with audit("whole balance"):
+            return None  # added
+    match amount:
+        case int(n) if n > balance:
+            raise LimitError("overdraft")  # added
+    return balance - amount
+
+
+def not_decided(balance: int, amount: int) -> int:
+    if amount > balance:
+        for _ in range(3):
+            raise LimitError("in a loop")  # added
+    if amount < balance:
+        try:
+            raise LimitError("caught")  # added
+        except LimitError:
+            pass
+    if amount == balance:
+        return 0  # added
+    else:
+        return 1
+"""
+
+
+def test_an_exit_added_in_a_nested_block_counts_its_conditions_as_changed() -> None:
+    # Before, only an if whose own last statement was the added exit counted: under an
+    # inner if, a with block, a try handler or in a match case, the condition that decides
+    # the new refusal (an overdraft boundary, say) was never mutated, and green.
+    added = {n for n, line in enumerate(NESTED_EXITS.splitlines(), start=1) if line.endswith("# added")}
+    mutants = gate.mutants_for("src/bank.py", NESTED_EXITS, added)
+    assert [(m.line, m.description) for m in mutants] == [
+        (2, "`amount > balance` -> `amount <= balance`"),
+        (2, "`amount > balance` -> `amount >= balance`"),
+        (3, "guard `if STRICT:` deleted"),
+        (5, "`amount > LIMIT` -> `amount <= LIMIT`"),
+        (5, "`amount > LIMIT` -> `amount >= LIMIT`"),
+        (7, "`raise LimitError(...)` -> `pass`"),
+        (8, "`amount < balance` -> `amount <= balance`"),
+        (8, "`amount < balance` -> `amount >= balance`"),
+        (12, "`raise LimitError(...)` -> `pass`"),
+        # A return that ends a guard, here through a with block.
+        (13, "`amount == balance` -> `amount != balance`"),
+        # The guard of a match case.
+        (17, "`n > balance` -> `n <= balance`"),
+        (17, "`n > balance` -> `n >= balance`"),
+        (18, "`raise LimitError(...)` -> `pass`"),
+        # A loop ends the path, a try body's raise can be caught by its own handler, and
+        # a return in an if with an else is one result of two: their conditions stay.
+        (25, "`raise LimitError(...)` -> `pass`"),
+        (28, "`raise LimitError(...)` -> `pass`"),
+    ]
+    assert {m.lines for m in mutants if m.line == 2} == {frozenset({2})}
+    for mutant in mutants:
+        compile(mutant.source, "mutant", "exec")
+    # A new final `else: raise` is reached only when every condition of the elif chain is
+    # false, so each of them counts as changed, not only the last.
+    chain = textwrap.dedent(
+        """\
+        def side(kind: str) -> int:
+            if kind == "buy":
+                return 1
+            elif kind == "sell":
+                return -1
+            else:
+                raise ValueError(kind)
+        """
+    )
+    assert [(m.line, m.description) for m in gate.mutants_for("src/side.py", chain, {6, 7})] == [
+        (2, "`kind == 'buy'` -> `kind != 'buy'`"),
+        (4, "`kind == 'sell'` -> `kind != 'sell'`"),
+        (7, "`raise ValueError(...)` -> `pass`"),
+    ]
+
+
+def test_a_raise_that_ends_an_iteration_is_not_replaced() -> None:
+    # Before, `raise StopIteration` became `pass`: __next__ then returned None forever,
+    # the mutant ran until mutant_timeout_s, and a correct, tested iterator exited 2.
+    source = textwrap.dedent(
+        """\
+        class Pages:
+            def __next__(self) -> int:
+                try:
+                    return self.items.pop(0)
+                except IndexError:
+                    raise StopIteration from None
+
+            async def __anext__(self) -> int:
+                if self.items:
+                    return self.items.pop(0)
+                else:
+                    raise StopAsyncIteration()
+        """
+    )
+    assert [m.description for m in gate.mutants_for("src/pages.py", source, set(range(1, 13)))] == []
+
+
 def test_the_script_entry_check_is_not_mutated() -> None:
     # Before: flipped, it ran main() with pytest's arguments on import (exit 2), and
     # deleted, it survived (RED), for every module with a command line.
@@ -493,6 +607,32 @@ def test_a_self_documenting_f_string_is_not_mutated() -> None:
         (4, "`amount > balance` -> `amount >= balance`"),
         (4, "guard `if amount > balance:` deleted"),
     ]
+
+
+def test_a_parenthesised_self_documenting_field_is_not_mutated() -> None:
+    # The closing bracket stands between the expression and the `=`. Before, the field
+    # was mutated, the mutant could not be written exactly and the whole gate exited 2.
+    source = textwrap.dedent(
+        """\
+        def withdraw(balance: int, amount: int) -> int:
+            log.debug(f"{(amount > balance)=} {( amount < 0 ) = }")
+            log.debug(f"{(amount == balance)!r}")
+            return balance - amount
+        """
+    )
+    mutants = gate.mutants_for("src/bank.py", source, {2, 3})
+    assert [m.description for m in mutants] == ["`amount == balance` -> `amount != balance`"]
+
+
+def test_a_template_string_field_is_not_mutated(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Python 3.14 copies the text of each t-string field into its `str`, so a mutant of
+    # the expression cannot be written exactly: before, `t"{amount > balance}"` made the
+    # whole gate exit 2. On Python 3.12 the f-string field stands in for the t-string
+    # field, which this version cannot parse.
+    source = 'def entry(balance: int, amount: int) -> str:\n    return f"refused={amount > balance}"\n'
+    assert len(gate.mutants_for("src/bank.py", source, {2})) == 2
+    monkeypatch.setattr(gate, "_TEMPLATE_FIELD", ast.FormattedValue)
+    assert gate.mutants_for("src/bank.py", source, {2}) == []
 
 
 def test_a_lone_carriage_return_does_not_shift_the_changed_lines() -> None:
@@ -778,6 +918,80 @@ def test_a_new_refusal_the_tests_check_is_green(tmp_path: Path, capsys: pytest.C
     assert code == 0, out
     assert "killed      src/bank.py:33 `raise LimitError(...)` -> `pass`" in out
     assert out.count("killed") == 3
+
+
+NESTED_BASE = '''
+import contextlib
+import logging
+
+log = logging.getLogger(__name__)
+STRICT = True
+
+
+class LimitError(Exception):
+    """Refused."""
+
+
+def withdraw(balance: int, amount: int) -> int:
+    """Take amount out of balance."""
+    if amount > balance:
+        if STRICT:
+            log.warning("overdraft")
+    return balance - amount
+
+
+def transfer(balance: int, amount: int) -> int:
+    """Move amount out of balance."""
+    if amount > balance:
+        with contextlib.nullcontext():
+            log.warning("overdraft")
+    return balance - amount
+
+
+def place(order: dict[str, int], limit: int) -> int:
+    """The quantity of an order."""
+    match order:
+        case {"qty": qty} if qty > limit:
+            log.warning("too big")
+        case _:
+            pass
+    return order["qty"]
+'''
+
+NESTED_TESTS = """
+import pytest
+from bank import LimitError, place, transfer, withdraw
+
+def test_withdraw():
+    assert withdraw(10, 3) == 7
+    with pytest.raises(LimitError):
+        withdraw(10, 20)
+
+def test_transfer():
+    assert transfer(10, 3) == 7
+    with pytest.raises(LimitError):
+        transfer(10, 20)
+
+def test_place():
+    assert place({"qty": 3}, 10) == 3
+    with pytest.raises(LimitError):
+        place({"qty": 20}, 10)
+"""
+
+
+def test_a_new_refusal_in_a_nested_block_checks_the_boundary_above_it(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # The tests check a far overdraft and never the boundary (withdraw(10, 10)). Before,
+    # only the inner `if STRICT:` and the raises were mutated: all killed, green (exit 0).
+    change = NESTED_BASE.replace('log.warning("overdraft")', 'raise LimitError("overdraft")').replace(
+        'log.warning("too big")', 'raise LimitError("too big")'
+    )
+    code, out = run_gate(make_repo(tmp_path, tests=NESTED_TESTS, base=NESTED_BASE, change=change), capsys)
+    assert code == 1, out
+    assert "SURVIVED    src/bank.py:15 `amount > balance` -> `amount >= balance`" in out
+    assert "SURVIVED    src/bank.py:23 `amount > balance` -> `amount >= balance`" in out
+    assert "SURVIVED    src/bank.py:32 `qty > limit` -> `qty >= limit`" in out
 
 
 def test_a_failing_baseline_is_undecidable(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -1087,6 +1301,24 @@ def test_an_output_encoding_without_the_characters_still_reports(
     assert "killed      src/fx.py:3 `currency == '\\u20ac'`" in stdout.buffer.getvalue().decode("ascii")
 
 
+def test_a_report_nobody_reads_is_undecidable(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # As with `failclosed-mutation-gate | head -0`. Before, printing the first result
+    # raised BrokenPipeError: a green run exited 1, which the contract reads as red.
+    class ClosedPipe(io.StringIO):
+        def write(self, _: str) -> int:
+            raise BrokenPipeError(32, "Broken pipe")
+
+    mutant = gate.Mutant("src/bank.py", 4, frozenset({4}), "`amount > balance` -> `amount >= balance`", "")
+    monkeypatch.setattr(
+        gate, "gate", lambda *_: gate.Report([(mutant, gate.Status.KILLED, "1 test file(s)")])
+    )
+    monkeypatch.setattr(sys, "stdout", ClosedPipe())
+    assert gate.main(["--repo", str(tmp_path), "--base", "HEAD~1"]) == 2
+    assert "UNDECIDABLE: cannot write the report to standard output" in capsys.readouterr().err
+
+
 def test_the_gate_imports_only_the_standard_library() -> None:
     # The documented install is `pip install --no-deps` beside coverage, so the gate must
     # not need any of the package's runtime dependencies.
@@ -1135,6 +1367,20 @@ def _alive(pid: int) -> bool:
     return True
 
 
+def _survivors(pid_dir: Path, wait_s: float = 10) -> list[int]:
+    """The processes recorded in ``pid_dir`` that are still running after up to ``wait_s``.
+
+    SIGKILL is queued, not instant: under load, a process killed a moment before the gate
+    returned can still be finishing a system call. One that was never killed stays
+    running for the whole wait and is returned.
+    """
+    pids = [int(p.name) for p in pid_dir.iterdir()]
+    deadline = time.monotonic() + wait_s
+    while (alive := [pid for pid in pids if _alive(pid)]) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    return alive
+
+
 @pytest.fixture
 def pid_dir(tmp_path: Path) -> Iterator[Path]:
     pids = tmp_path / "pids"
@@ -1167,8 +1413,8 @@ def test_a_timed_out_mutant_leaves_no_process_behind(
     pyproject = PYPROJECT.replace("mutant_timeout_s = 60", "mutant_timeout_s = 10")
     repo = make_repo(tmp_path, tests=tests, base=COUNTDOWN_BASE, change=COUNTDOWN, pyproject=pyproject)
     code, out = run_gate(repo, capsys)
-    pids = [int(p.name) for p in pid_dir.iterdir()]
-    assert [pid for pid in pids if _alive(pid)] == [], "helpers outlived their runs"
+    assert _survivors(pid_dir) == [], "helpers outlived their runs"
+    pids = list(pid_dir.iterdir())
     assert code == 2, out
     assert "undecidable src/bank.py:6 guard `if n == 0:` deleted (timed out)" in out
     assert out.count("killed") == 3
@@ -1218,7 +1464,36 @@ def test_sigterm_kills_the_running_tests_and_removes_the_copy(tmp_path: Path, pi
                 running.kill()
     assert running.returncode == 2, err
     assert b"UNDECIDABLE: stopped by SIGTERM" in err
-    assert [pid for pid in (int(p.name) for p in pid_dir.iterdir()) if _alive(pid)] == []
+    assert _survivors(pid_dir) == []
+    assert list(scratch.iterdir()) == [], "the scratch copy outlived the gate"
+
+
+def test_sigterm_while_the_copy_is_removed_still_removes_it(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # SIGTERM can land while the scratch copy is being removed, which takes seconds for a
+    # repository of many files. Before, it stopped the removal half way: the copy stayed
+    # behind, and the message said it had been removed.
+    repo = make_repo(tmp_path, change=BASE.replace("Take amount", "Subtract amount"))
+    scratch = tmp_path / "tmp"
+    scratch.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(scratch))
+    real_rmtree = shutil.rmtree
+    interrupted: list[str] = []
+
+    def rmtree_interrupted(path: str, *args: Any, **kwargs: Any) -> None:
+        if not interrupted:
+            interrupted.append(path)
+            signal.raise_signal(signal.SIGTERM)  # the gate's handler raises here
+        real_rmtree(path, *args, **kwargs)
+
+    monkeypatch.setattr(shutil, "rmtree", rmtree_interrupted)
+    # Some Python versions bind shutil.rmtree inside tempfile when it is imported.
+    monkeypatch.setattr(tempfile, "_rmtree", rmtree_interrupted, raising=False)
+    code, out = run_gate(repo, capsys)
+    assert code == 2, out
+    assert "UNDECIDABLE: stopped by SIGTERM" in out
+    assert interrupted, "the removal was never interrupted"
     assert list(scratch.iterdir()) == [], "the scratch copy outlived the gate"
 
 
@@ -1277,7 +1552,7 @@ def test_a_run_cut_short_kills_its_group_and_stops_the_container(tmp_path: Path,
         signal.setitimer(signal.ITIMER_REAL, 0)
         signal.signal(signal.SIGALRM, previous)
     assert stopped == [True]
-    assert [pid for pid in (int(p.name) for p in pid_dir.iterdir()) if _alive(pid)] == []
+    assert _survivors(pid_dir) == []
 
 
 # --------------------------------------------------------------------------- runner_image

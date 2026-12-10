@@ -20,7 +20,7 @@ pip install "coverage[toml]>=7.5"
 pip install --no-deps "failclosed @ git+https://github.com/mohamadtarabulsi/failclosed"
 ```
 
-`pip check` then reports those dependencies as missing, which is expected for this install. If your project already uses failclosed as a library, the gate is installed with it: add `coverage[toml]>=7.5` (the dependency the `gate` extra names) to your test dependencies instead. The `failclosed` name on PyPI belongs to an unrelated project, so always install from the URL or from a wheel you build: `pip install 'failclosed[gate]'` without the URL installs that project instead.
+This takes the newest commit of the default branch. In CI, pin the commit you adopted by appending `@` and its full id to the URL (`.../failclosed@<commit id>`): the gate then changes only when you move the pin. A newer gate may mutate more, and turn red a change that an older one passed. `pip check` then reports failclosed's dependencies as missing, or as conflicting with the versions your project pins (`pydantic`, say), which is expected for this install. If your project already uses failclosed as a library, the gate is installed with it: add `coverage[toml]>=7.5` (the dependency the `gate` extra names) to your test dependencies instead. The `failclosed` name on PyPI belongs to an unrelated project, so always install from the URL or from a wheel you build: `pip install 'failclosed[gate]'` without the URL installs that project instead.
 
 ### Configure
 
@@ -77,13 +77,16 @@ Causes of exit 2:
 - the settings or the diff cannot be read;
 - the unmutated tests fail;
 - coverage recorded nothing under `src_paths`;
-- a run errors (for example, a mutant that breaks import) or times out;
+- a run errors (for example, a mutant that breaks import) or times out (see below);
 - a kill did not repeat (the second run on the mutant passed, or the clean re-run failed);
 - a mutant cannot be written into the source exactly;
 - the gate received SIGTERM (it kills the running tests and removes its scratch copy first);
+- the report cannot be written to standard output (a reader such as `| head` went away);
 - the gate itself failed.
 
 A CI step fails on any nonzero exit, so 2 fails the job.
+
+A mutant that makes the code loop forever, such as `raise` replaced by `pass` in the only exit of a `while True:` loop, runs until `mutant_timeout_s` and is undecidable. Give the test command a per-test timeout well below `mutant_timeout_s`, so that the test fails instead and the mutant counts as killed: with the pytest-timeout plugin, add `"--timeout=10"` (an example value) to `test_command`. Or mark the line with the pragma (see below).
 
 ### Requirements
 
@@ -99,7 +102,7 @@ A CI step fails on any nonzero exit, so 2 fails the job.
   - Code that runs only in subprocesses your tests start is not measured. Lines run only there are reported UNTESTED (red). If nothing under `src_paths` is measured at all, the gate exits 2.
 - **Run it on the repository's top level.** `--repo` (default: the current directory) must be the top level. A subproject of a monorepo with its own `pyproject.toml` is not supported.
 - **Linux or macOS.** Each run leads its own process group, which is killed when the run ends or times out. A process that leaves the group (`setsid`, `start_new_session=True`, a daemon) is not stopped: tests must stop such helpers themselves.
-- **Stopping it.** On SIGTERM (what `timeout`, `docker stop` and a cancelled CI job send) or Ctrl-C, the gate kills the running tests' process group (under `runner_image`, it also stops the container with `docker kill`) and removes its scratch copy before it exits. After SIGTERM the exit code is 2.
+- **Stopping it.** On SIGTERM (what `timeout`, `docker stop` and a cancelled CI job send) or Ctrl-C, the gate kills the running tests' process group (under `runner_image`, it also stops the container with `docker kill`) and removes its scratch copy before it exits. SIGTERM or Ctrl-C that lands while the copy is being removed does not stop the removal; if the copy cannot be removed, the gate prints its path. After SIGTERM the exit code is 2.
 
 ### What it mutates, and what it does not
 
@@ -109,9 +112,11 @@ These are mutated, on lines the change adds under `src_paths` only:
 - boundaries shifted: `<` to `<=`, `>` to `>=`, and back;
 - integer literals in a comparison moved by one in each direction;
 - guard branches deleted: an `if` or `elif` with no `else` whose body ends in `raise` or `return` is replaced by `pass`;
-- an added `raise` replaced by `pass`: in an `else` or `except` branch, a `match` case, or anywhere else. The `raise` that ends a guard is covered by deleting the guard, and `raise NotImplementedError` is left alone.
+- an added `raise` replaced by `pass`: in an `else` or `except` branch, a `match` case, or anywhere else. The `raise` that ends a guard is covered by deleting the guard. `raise NotImplementedError` (a stub), `raise StopIteration` and `raise StopAsyncIteration` (the end of an iteration, whose mutant would loop forever) are left alone.
 
-An `if` also counts as changed when the change adds the `raise` that ends one of its branches, or the `return` that ends a guard, even if the condition's own line is untouched. Turning `log.warning("overdraft")` into `raise LimitError("overdraft")` under an existing `if amount > balance:` therefore mutates that condition and deletes the guard.
+An `if` also counts as changed when the change adds the `raise` that ends one of its branches, or the `return` that ends a guard, even if the condition's own line is untouched. Turning `log.warning("overdraft")` into `raise LimitError("overdraft")` under an existing `if amount > balance:` therefore mutates that condition and deletes the guard. The same holds when the new `raise` or `return` ends a block nested at the end of the branch: an inner `if` branch, a `with` block, a `try` handler, `else` or `finally` (or the body of a `try` without `except`), or a `match` case. Every `if` condition on the way counts as changed, and so does the `if` guard of that `match` case: under `if amount > balance:` then `if strict:`, both conditions are mutated, and a new `else: raise` at the end of an `elif` chain makes every condition of the chain count. A loop or a nested function ends the way up.
+
+Any edit to that `raise` or `return` counts as adding it, a new message or a renamed exception included. Rewording a refusal therefore re-checks the condition above it, and turns the gate red if the tests never pinned its boundary, although the change did not touch the condition.
 
 A mutant changes only the text of that operator, literal or statement. Comments, formatting and line numbers stay as they are, so a test that reads the source cannot tell a mutant by its layout.
 
@@ -121,14 +126,15 @@ These are not checked:
 - `and`, `or` and `not`;
 - arithmetic and assignments;
 - an `if` that clamps a value without `raise` or `return`, and an `if` with an `else` unless the change adds the `raise` that ends one of its branches;
+- the condition of a branch that refuses by calling a function (`reject(...)`, `abort(...)`) or skips with `continue` or `break`, when the change edits only the branch: only an added `raise`, or a `return` that ends a guard, makes the condition count as changed. Test its boundary yourself, or write the refusal as a `raise` in the branch;
 - a `return` other than the one that ends a guard;
 - limits that are not integer literals, such as `Decimal("100")`, floats or named constants (only the operator next to them is flipped);
-- the script entry point `if __name__ == "__main__":`, which the tests import rather than run;
-- comparisons inside a self-documenting f-string field (`f"{amount > cap=}"`), whose text Python also copies into a string;
+- the script entry check `if __name__ == "__main__":` itself, which the tests import rather than run. The code under it is mutated like any other, and since no test runs it, its mutants are UNTESTED (red): keep that code in a function the tests call (`raise SystemExit(main())`), or mark its lines with the pragma;
+- comparisons inside a self-documenting f-string field (`f"{amount > cap=}"`, also parenthesised: `f"{(amount > cap)=}"`) and inside any t-string field (`t"{amount > cap}"`, Python 3.14), whose text Python also copies into a string;
 - deleted lines, and lines that a rename only moves;
 - files outside `src_paths`, such as SQL migrations, scripts and configuration.
 
-A guard at module level whose mutant breaks import makes pytest exit 2, so it is undecidable. A `raise` no test can reach, such as the default case of a `match` that covers every value, is reported UNTESTED. Mark such a line, or a line whose mutant is equivalent, with `# mutation: skip <reason>`. The pragma skips every mutant on that line; a guard's deletion belongs to its `if` line.
+A guard at module level whose mutant breaks import makes pytest exit 2, so it is undecidable. A `raise` no test can reach, such as the default case of a `match` that covers every value, is reported UNTESTED. Mark such a line, or a line whose mutant is equivalent, with `# mutation: skip <reason>`. The pragma skips every mutant on that line: put it on the `raise` line itself (not on its `case _:` or `else:` line). A guard's deletion belongs to its `if` line.
 
 ### Cost
 
@@ -139,7 +145,7 @@ Every run is a fresh interpreter, limited by `mutant_timeout_s`:
 3. one run per mutant, of only the test files that executed its line, and a second run for each mutant those files fail on;
 4. one re-run on the clean source per distinct set of test files that killed a mutant.
 
-`<`, `<=`, `>` and `>=` give 2 mutants each (a flip and a boundary shift); `==`, `!=`, `in`, `not in`, `is` and `is not` give 1 (a flip). Each integer literal in a comparison gives 2 more, a guard 1 and an added `raise` outside a guard 1. For example, `if amount > cap: raise ...` gives 3, and `if currency == "EUR": raise ...` gives 2. The baseline dominates small changes. On this repository, the self-test (one changed guard, 3 mutants, a baseline of 33 test files, the gate's own tests among them) takes a few minutes. Use `exclude_tests` for test files that can never execute `src_paths`.
+`<`, `<=`, `>` and `>=` give 2 mutants each (a flip and a boundary shift); `==`, `!=`, `in`, `not in`, `is` and `is not` give 1 (a flip). Each integer literal in a comparison gives 2 more, a guard 1 and an added `raise` outside a guard 1. For example, `if amount > cap: raise ...` gives 3, and `if currency == "EUR": raise ...` gives 2. The baseline dominates small changes. On this repository, the self-test (one changed guard, 3 mutants, a baseline that runs every test file under `tests/`, the gate's own tests among them) takes a few minutes. Use `exclude_tests` for test files that can never execute `src_paths`.
 
 ### GitHub Actions
 
@@ -160,7 +166,9 @@ Every run is a fresh interpreter, limited by `mutant_timeout_s`:
       # The gate without failclosed's runtime dependencies, which could clash with your pins.
       - run: |
           pip install "coverage[toml]>=7.5"
-          pip install --no-deps "failclosed @ git+https://github.com/mohamadtarabulsi/failclosed"
+          pip install --no-deps "failclosed @ git+https://github.com/mohamadtarabulsi/failclosed@${GATE_REF}"
+        env:
+          GATE_REF: main            # replace with a commit id, so that the gate changes only when you move it
       - run: failclosed-mutation-gate --base "origin/${{ github.base_ref }}"
 ```
 

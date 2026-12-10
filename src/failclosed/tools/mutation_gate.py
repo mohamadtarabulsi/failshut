@@ -8,14 +8,18 @@ bugs usually do and runs the tests that execute that line:
 * deleted guard branches (an ``if`` with no ``else`` whose body ends in ``raise`` or
   ``return`` is removed);
 * added ``raise`` statements replaced by ``pass`` (one that ends a guard is covered by
-  the guard's deletion, and ``raise NotImplementedError`` is left alone).
+  the guard's deletion; ``NotImplementedError``, ``StopIteration`` and
+  ``StopAsyncIteration`` are left alone).
 
 When a change adds the ``raise`` that ends a branch of an ``if``, or the ``return`` that
 ends a guard, the ``if`` counts as changed: its condition is mutated as if its line had
-been added. The script entry point ``if __name__ == "__main__":`` and comparisons inside
-a self-documenting f-string (``f"{a > b=}"``, whose text is also a string constant) are
-not mutated. Line numbers are Python's: a carriage return that no line feed follows ends
-a line for Python but not for git, and the gate translates between the two.
+been added. So does every ``if`` and ``case`` guard above it whose branch the exit also
+ends, through inner ``if`` branches, ``with`` blocks, ``try`` handlers and ``match``
+cases. The script entry check ``if __name__ == "__main__":`` (not the code under it),
+comparisons inside a self-documenting f-string (``f"{a > b=}"``, whose text is also a
+string constant) and inside a t-string field are not mutated. Line numbers are Python's:
+a carriage return that no line feed follows ends a line for Python but not for git, and
+the gate translates between the two.
 
 Nothing else is mutated: caps written as ``min``/``max``, ``and``/``or``/``not``,
 arithmetic, an ``if`` that clamps a value without ``raise`` or ``return``, deleted lines,
@@ -80,8 +84,8 @@ Usage: ``failclosed-mutation-gate [--repo .] [--base origin/main] [--head HEAD]`
 repository's top level. The gate imports only the standard library and ``coverage``, so
 ``pip install --no-deps`` of this package next to ``coverage[toml]>=7.5`` is enough.
 Exit codes: 0 every mutant killed (or nothing to mutate), 1 survivor or untested guard,
-2 undecidable, also when SIGTERM stops the gate; it then kills the running tests and
-removes its scratch copy first.
+2 undecidable, also when SIGTERM stops the gate or the report cannot be written; on
+SIGTERM it kills the running tests and removes its scratch copy first.
 """
 
 from __future__ import annotations
@@ -146,8 +150,13 @@ _XDIST_LOADED = re.compile(r"--numprocesses\b")
 _LINE = re.compile(r"[^\r\n]*(?:\r\n|\r|\n)|[^\r\n]+\Z")
 _LINE_BREAK = re.compile(r"\r\n|\r|\n")
 _OPERATOR_WORD = re.compile(r"[<>=!]+|[A-Za-z]+")
-# What follows the expression of a self-documenting f-string field: ``{a > b=}``, ``{a > b = }``.
-_SELF_DOCUMENTING = re.compile(r"[ \t\f\r\n]*=")
+# What follows the expression of a self-documenting f-string field: ``{a > b=}``, ``{a > b = }``,
+# ``{(a > b)=}`` (the closing brackets of a parenthesised expression are part of its text).
+_SELF_DOCUMENTING = re.compile(r"[ \t\f\r\n)]*=")
+# A t-string field (Python 3.14 and later), whose ``str`` holds the text of its expression.
+_TEMPLATE_FIELD: type[ast.AST] | None = getattr(ast, "Interpolation", None)
+# Raised exceptions that are not refusals: a stub, and the end of an iteration.
+_NOT_REFUSALS = frozenset({"NotImplementedError", "StopIteration", "StopAsyncIteration"})
 _BOM = "\ufeff"
 # Environment variables that change git diff's output whatever its options say.
 _GIT_DIFF_ENV = frozenset({"GIT_DIFF_OPTS", "GIT_EXTERNAL_DIFF"})
@@ -657,10 +666,15 @@ def _is_main_check(node: ast.expr) -> bool:
     return len(names) == len(mains) == 1
 
 
-def _raises_not_implemented(node: ast.Raise) -> bool:
-    """Whether ``node`` raises ``NotImplementedError``, which marks a stub, not a refusal."""
+def _raises_no_refusal(node: ast.Raise) -> bool:
+    """Whether ``node`` raises an exception that marks a stub or ends an iteration, not a refusal.
+
+    ``NotImplementedError`` marks a stub. ``StopIteration`` and ``StopAsyncIteration`` end
+    an iteration; replaced by ``pass``, ``__next__`` returns ``None`` instead, and a loop
+    over it never ends, so the mutant could only time out.
+    """
     raised = node.exc.func if isinstance(node.exc, ast.Call) else node.exc
-    return isinstance(raised, ast.Name) and raised.id == "NotImplementedError"
+    return isinstance(raised, ast.Name) and raised.id in _NOT_REFUSALS
 
 
 def _raise_text(node: ast.Raise) -> str:
@@ -952,38 +966,119 @@ def _raise_mutants(file: _Source, index: int, node: ast.Raise, guard_exits: set[
     span = _span(node)
     if not span & file.added or file.skipped(span) or id(node) in guard_exits:
         return []
-    if _raises_not_implemented(node):
+    if _raises_no_refusal(node):
         return []
     return [file.without(index, node, span, f"`{_raise_text(node)}` -> `pass`")]
 
 
-def _conditions_of_new_exits(nodes: Sequence[ast.AST], added: frozenset[int]) -> set[int]:
-    """Lines of each ``if`` condition that decides an exit the change adds.
+_RAISE = "raise"
+_RETURN = "return"
 
-    The exit is an added ``raise`` that ends the body or the ``else`` branch, or an added
-    ``return`` that ends a guard. Turning a logged warning into a ``raise`` changes what
-    the condition decides even when its own line is untouched, so the condition is
-    mutated too.
-    """
-    lines: set[int] = set()
-    for node in nodes:
+
+class _NewExits:
+    """Finds the conditions that decide an exit the change adds; see :func:`_conditions_of_new_exits`."""
+
+    def __init__(self, added: frozenset[int]) -> None:
+        self.added = added
+        self.lines: set[int] = set()
+        self._ends: dict[int, str | None] = {}
+
+    def block(self, block: Sequence[ast.stmt]) -> str | None:
+        """How ``block`` ends: ``"raise"`` or ``"return"`` if its last statement leads to an added exit.
+
+        Args:
+            block: A list of statements.
+
+        Returns:
+            The kind of exit, or ``None``.
+        """
+        return self.statement(block[-1]) if block else None
+
+    def statement(self, node: ast.stmt) -> str | None:
+        """How ``node`` ends, as :meth:`block` says; each statement is looked at once.
+
+        Args:
+            node: A statement.
+
+        Returns:
+            The kind of exit, or ``None``.
+        """
+        if id(node) not in self._ends:
+            self._ends[id(node)] = self._end(node)
+        return self._ends[id(node)]
+
+    def _end(self, node: ast.stmt) -> str | None:
+        if isinstance(node, ast.Raise | ast.Return):
+            kind = _RAISE if isinstance(node, ast.Raise) else _RETURN
+            return kind if _span(node) & self.added else None
         if isinstance(node, ast.If):
-            ends = [node.body[-1], *node.orelse[-1:]]
-            if any(_span(end) & added and (isinstance(end, ast.Raise) or _is_guard(node)) for end in ends):
-                lines |= _span(node.test)
-    return lines
+            return self._if(node)
+        if isinstance(node, ast.With | ast.AsyncWith):
+            return self.block(node.body)
+        if isinstance(node, ast.Try | ast.TryStar):
+            # A raise at the end of a try body can be caught by its own handlers.
+            blocks = [*(handler.body for handler in node.handlers), node.orelse, node.finalbody]
+            ends = {self.block(block) for block in [*blocks, *([] if node.handlers else [node.body])]}
+            return _RAISE if _RAISE in ends else _RETURN if _RETURN in ends else None
+        if isinstance(node, ast.Match):
+            return self._match(node)
+        return None
+
+    def _if(self, node: ast.If) -> str | None:
+        body, orelse = self.block(node.body), self.block(node.orelse)
+        if _RAISE in (body, orelse):
+            self.lines |= _span(node.test)
+            return _RAISE
+        # A return decides as a guard only: in an if with an else it is one result of two.
+        if body == _RETURN and not node.orelse:
+            self.lines |= _span(node.test)
+            return _RETURN
+        return None
+
+    def _match(self, node: ast.Match) -> str | None:
+        found = None
+        for case in node.cases:
+            if self.block(case.body) == _RAISE:
+                found = _RAISE
+                if case.guard is not None:
+                    self.lines |= _span(case.guard)
+        return found
+
+
+def _conditions_of_new_exits(nodes: Sequence[ast.AST], added: frozenset[int]) -> set[int]:
+    """Lines of each ``if`` condition and ``case`` guard that decides an exit the change adds.
+
+    The exit is an added ``raise``, or an added ``return`` that ends a guard (an ``if``
+    with no ``else``). Turning a logged warning into a ``raise`` changes what the
+    condition decides even when its own line is untouched, so the condition is mutated
+    too. A statement that ends a block also ends the blocks around it that it is the last
+    statement of: an ``if`` branch, a ``with`` body, a ``try`` handler, ``else`` or
+    ``finally`` (or the body of a ``try`` with no handlers), and a ``match`` case. Every
+    ``if`` condition and ``case`` guard on that path decides whether the exit is reached,
+    so ``if amount > balance:`` counts as changed when the added ``raise`` sits under an
+    inner ``if`` or a ``with`` block. Loops and nested functions end the path.
+    """
+    finder = _NewExits(added)
+    for node in nodes:
+        if isinstance(node, ast.If | ast.Match):
+            finder.statement(node)
+    return finder.lines
 
 
 def _self_documented(text: _Text, nodes: Sequence[ast.AST], touched: frozenset[int]) -> set[int]:
-    """Ids of the nodes inside a self-documenting f-string field (``f"{a > b=}"``).
+    """Ids of the nodes inside a self-documenting f-string field or a t-string field.
 
-    Python copies such a field's source text into a string constant, so a mutant of the
-    expression would have to change that constant too, which a text edit of the
-    expression cannot do. These expressions are logging, not guards: they are not mutated.
+    Python copies the source text of a self-documenting f-string field (``f"{a > b=}"``)
+    into a string constant, and of every t-string field (``t"{a > b}"``, Python 3.14) into
+    the field's ``str``. A mutant of the expression would have to change that text too,
+    which a text edit of the expression cannot do. These expressions are logging and
+    templates, not guards: they are not mutated.
     """
     hidden: set[int] = set()
     for node in nodes:
-        if (
+        if _TEMPLATE_FIELD is not None and isinstance(node, _TEMPLATE_FIELD):
+            hidden.update(id(inner) for inner in ast.walk(node))
+        elif (
             isinstance(node, ast.FormattedValue)
             and _span(node) & touched
             and _SELF_DOCUMENTING.match(text.text, text.end(node.value))
@@ -1443,6 +1538,49 @@ def _check(mutants: Sequence[Mutant], runner: Runner) -> list[tuple[Mutant, Stat
     return confirm_kills(outcomes, runner)
 
 
+class _Stopped(BaseException):
+    """SIGTERM reached the gate. A BaseException, so that ``except Exception`` lets it pass."""
+
+
+def _uninterrupted(action: Callable[[], None]) -> BaseException | None:
+    """Run ``action`` to the end even if SIGTERM or Ctrl-C lands while it runs.
+
+    An interrupted ``action`` is run again until it completes, so it must be safe to
+    repeat.
+
+    Returns:
+        The first interruption (:class:`_Stopped` or ``KeyboardInterrupt``), for the caller
+        to raise once it has finished, or ``None``.
+    """
+    interrupted: BaseException | None = None
+    while True:
+        try:
+            action()
+        except (_Stopped, KeyboardInterrupt) as exc:
+            interrupted = interrupted or exc
+            continue
+        return interrupted
+
+
+@contextlib.contextmanager
+def _scratch_directory() -> Iterator[Path]:
+    """A temporary directory that is removed on every way out.
+
+    SIGTERM or Ctrl-C during the removal does not stop it. If the directory cannot be
+    removed (a file the tests left without permissions, say), its path is printed.
+    """
+    scratch = tempfile.TemporaryDirectory(prefix="mutation-", ignore_cleanup_errors=True)
+    try:
+        yield Path(scratch.name)
+    finally:
+        # A second cleanup() picks up where an interrupted one stopped.
+        interrupted = _uninterrupted(scratch.cleanup)
+        if os.path.lexists(scratch.name):
+            print(f"mutation gate: could not remove the scratch copy {scratch.name}", file=sys.stderr)
+        if interrupted is not None:
+            raise interrupted
+
+
 def gate(repo: Path, base: str, head: str) -> Report:
     """Run the whole gate on the commit ``head``.
 
@@ -1460,8 +1598,8 @@ def gate(repo: Path, base: str, head: str) -> Report:
     _require_coverage()
     commit = resolve_commit(repo, head)
     print(f"mutation gate: checking commit {commit[:12]} (uncommitted changes are ignored)", file=sys.stderr)
-    with tempfile.TemporaryDirectory(prefix="mutation-", ignore_cleanup_errors=True) as scratch:
-        workspace = Path(scratch) / "repo"
+    with _scratch_directory() as scratch:
+        workspace = scratch / "repo"
         materialize(repo, commit, workspace)
         settings = load_settings(workspace)
         changed = changed_lines(repo, base, commit, settings.src_paths)
@@ -1480,10 +1618,6 @@ def gate(repo: Path, base: str, head: str) -> Report:
                 )
             return Report()
         return Report(_check(mutants, prepare_runner(settings, workspace)))
-
-
-class _Stopped(BaseException):
-    """SIGTERM reached the gate. A BaseException, so that ``except Exception`` lets it pass."""
 
 
 @contextlib.contextmanager
@@ -1521,6 +1655,19 @@ def _escape_unencodable_output() -> None:
             stream.reconfigure(errors="backslashreplace")
 
 
+def _discard_stdout() -> None:
+    """Point standard output at the null device, so that the flush at exit cannot fail again."""
+    try:
+        target = sys.stdout.fileno()
+    except (OSError, ValueError):
+        return
+    null = os.open(os.devnull, os.O_WRONLY)
+    try:
+        os.dup2(null, target)
+    finally:
+        os.close(null)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Command-line entry.
 
@@ -1549,10 +1696,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         with _stop_on_sigterm():
             return _run_and_report(args.repo.resolve(), args.base, args.head)
     except _Stopped:
+        # The scratch copy is gone too, or a line above names it.
         print(
-            "mutation gate: UNDECIDABLE: stopped by SIGTERM; the running tests were killed and "
-            "the scratch copy removed",
-            file=sys.stderr,
+            "mutation gate: UNDECIDABLE: stopped by SIGTERM; the running tests were killed", file=sys.stderr
         )
         return 2
 
@@ -1567,8 +1713,17 @@ def _run_and_report(repo: Path, base: str, head: str) -> int:
         traceback.print_exc(file=sys.stderr)
         print(f"mutation gate: UNDECIDABLE: internal error: {exc!r}", file=sys.stderr)
         return 2
-    for mutant, status, note in report.results:
-        print(f"{status.value:<11} {mutant.path}:{mutant.line} {mutant.description} ({note})")
+    try:
+        for mutant, status, note in report.results:
+            print(f"{status.value:<11} {mutant.path}:{mutant.line} {mutant.description} ({note})")
+        sys.stdout.flush()
+    except OSError as exc:
+        # A reader that went away (``| head``) must not turn the result into exit 1, red.
+        _discard_stdout()
+        print(
+            f"mutation gate: UNDECIDABLE: cannot write the report to standard output: {exc}", file=sys.stderr
+        )
+        return 2
     code = report.exit_code()
     verdict = {0: "green", 1: "RED", 2: "UNDECIDABLE"}[code]
     print(f"mutation gate: {verdict}: {len(report.results)} mutant(s) on changed lines", file=sys.stderr)
