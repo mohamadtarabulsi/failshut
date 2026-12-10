@@ -220,9 +220,11 @@ names. Events logged at `critical` need a person: `kill_switch.redis_unreadable`
 
 ### In your CI
 
+Two console scripts check a project's own code. [`docs/ci-gates.md`](docs/ci-gates.md)
+covers their settings, exit codes, limits and a GitHub Actions job for each.
+
 - `failclosed-pit-check` fails the build when code reads a point-in-time table without
-  bounding both time axes (tables and paths under `[tool.failclosed.pit]` in
-  `pyproject.toml`).
+  bounding both time axes (settings under `[tool.failclosed.pit]` in `pyproject.toml`).
 - `failclosed-mutation-gate --base origin/main` (extra `gate`) breaks the guards on the
   changed lines one at a time and fails the build when no test notices (settings under
   `[tool.failclosed.mutation]`).
@@ -304,10 +306,12 @@ Each decision has an ADR in [`docs/adr`](docs/adr).
   is valued at one expiry, so calendars are refused and options held long on another
   expiry count as worthless; the limit applies per underlying, not across the account.
 - **A diff-scoped mutation gate instead of a coverage target.** It flips comparisons,
-  shifts boundaries and constants, and deletes guard branches on changed lines only. Each
-  mutant runs against the test files that execute its line. Trade-off: the covering set
-  is found per test file, which is coarser than per test, and a mutant that breaks
-  collection is reported as undecidable (exit 2), never as killed.
+  shifts boundaries and constants, and deletes guard branches on changed lines only, in a
+  scratch copy of the commit. Each mutant runs against the test files that execute its
+  line, and a kill counts only if it repeats on the mutant and those tests pass again on
+  the clean source. Trade-off: the covering set is found per test file, which is coarser
+  than per test, every run is a fresh interpreter, and a mutant that breaks collection is
+  reported as undecidable (exit 2), never as killed.
 - **The point-in-time scan is lexical.** It is not a SQL parser: the obvious parser is
   GPL-licensed and this project keeps to permissive dependencies. It catches the common
   mistake (a read bounded on event time but not on knowledge time). The bitemporal store
@@ -400,7 +404,7 @@ examples/      the gateway and the MCP server in your own code
 demo/          synthetic market, local servers, the four scenarios
 tools/         the mutation gate's self-test
 tests/         core, llm, mcp, rails, pit, infra (RLS), tools (gate, scan, no-skip meta tests)
-docs/adr/      five decision records
+docs/          five decision records (adr/), the CI gates in your own project (ci-gates.md)
 ```
 
 ## What is deliberately left out, and why

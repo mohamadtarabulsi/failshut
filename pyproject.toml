@@ -138,9 +138,7 @@ branch = true
 src_paths = ["src/failclosed"]
 test_paths = ["tests"]
 test_command = ["python", "-m", "pytest", "-x", "-q", "-p", "no:cacheprovider"]
-mutant_timeout_s = 120
-# The gate's own tests build throwaway repositories; they never execute src/.
-exclude_tests = ["tests/tools/*"]
+mutant_timeout_s = 300
 # Leave empty to run tests on the host; set to an image name to run each mutant inside it.
 runner_image = ""
 

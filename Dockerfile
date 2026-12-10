@@ -15,7 +15,8 @@ COPY src ./src
 RUN /opt/venv/bin/pip install .
 
 # Test image: the same interpreter plus dev tools, as CI installs them. Used as the
-# mutation gate's optional runner_image (the repository is mounted at /work):
+# mutation gate's optional runner_image (a scratch copy of the commit under test is
+# mounted at /work, and its src comes first on PYTHONPATH, ahead of the installed copy):
 #   docker build --target test -t failclosed-test:local .
 FROM build AS test
 RUN /opt/venv/bin/pip install ".[dev,anthropic]"
