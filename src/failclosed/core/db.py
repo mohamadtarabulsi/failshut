@@ -1,0 +1,168 @@
+"""Postgres plumbing: connection sources, explicit timeouts, and a migration runner.
+
+Components never hold a pool directly. They take a :class:`ConnectionSource` and
+borrow a connection for one unit of work. Production passes :class:`PoolSource`;
+tests pass :class:`SingleConnectionSource`, wrapping one connection inside a
+transaction that is rolled back after the test.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import AsyncIterator
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from pathlib import Path
+from typing import Protocol, cast
+
+import asyncpg
+import structlog
+
+logger = structlog.get_logger(__name__)
+
+DB_ERRORS: tuple[type[BaseException], ...] = (
+    asyncpg.PostgresError,
+    asyncpg.InterfaceError,
+    OSError,
+    TimeoutError,
+)
+"""Errors that mean "the database could not answer". Callers that fail closed catch these."""
+
+
+class ConnectionSource(Protocol):
+    """Lends a connection for one unit of work."""
+
+    def acquire(self) -> AbstractAsyncContextManager[asyncpg.Connection]:
+        """Borrow a connection."""
+        ...
+
+
+class PoolSource:
+    """Borrows connections from an asyncpg pool, with an acquire timeout."""
+
+    def __init__(self, pool: asyncpg.Pool, *, acquire_timeout_s: float) -> None:
+        """Wrap a pool.
+
+        Args:
+            pool: The asyncpg pool.
+            acquire_timeout_s: Longest wait for a free connection.
+        """
+        self._pool = pool
+        self._timeout = acquire_timeout_s
+
+    @asynccontextmanager
+    async def acquire(self) -> AsyncIterator[asyncpg.Connection]:
+        """Borrow a pooled connection.
+
+        Yields:
+            A connection, returned to the pool on exit.
+        """
+        async with self._pool.acquire(timeout=self._timeout) as conn:
+            # PoolConnectionProxy forwards every Connection method.
+            yield cast(asyncpg.Connection, conn)
+
+
+class SingleConnectionSource:
+    """Lends one connection, serializing borrowers with a lock.
+
+    asyncpg runs one statement per connection at a time; the lock lets several
+    tasks share the connection safely. Borrowing is not re-entrant.
+    """
+
+    def __init__(self, conn: asyncpg.Connection) -> None:
+        """Wrap a connection.
+
+        Args:
+            conn: The connection to lend.
+        """
+        self._conn = conn
+        self._lock = asyncio.Lock()
+
+    @asynccontextmanager
+    async def acquire(self) -> AsyncIterator[asyncpg.Connection]:
+        """Borrow the connection.
+
+        Yields:
+            The wrapped connection.
+        """
+        async with self._lock:
+            yield self._conn
+
+
+async def create_pool(
+    dsn: str, *, connect_timeout_s: float, statement_timeout_s: float, max_size: int = 10
+) -> asyncpg.Pool:
+    """Create an asyncpg pool with explicit connect and statement timeouts.
+
+    Args:
+        dsn: Postgres connection string.
+        connect_timeout_s: Timeout for establishing each connection.
+        statement_timeout_s: Default timeout for each statement.
+        max_size: Pool size.
+
+    Returns:
+        A ready pool.
+    """
+    pool = await asyncpg.create_pool(
+        dsn,
+        min_size=1,
+        max_size=max_size,
+        timeout=connect_timeout_s,
+        command_timeout=statement_timeout_s,
+    )
+    if pool is None:  # pragma: no cover - asyncpg returns a pool or raises
+        raise RuntimeError("asyncpg returned no pool")
+    return pool
+
+
+_MIGRATIONS_TABLE = """
+CREATE TABLE IF NOT EXISTS schema_migrations (
+    version    text PRIMARY KEY,
+    applied_at timestamptz NOT NULL DEFAULT now()
+)
+"""
+_MIGRATION_LOCK_KEY = 0x6661696C  # arbitrary constant for pg_advisory_xact_lock
+
+
+def load_migrations(directory: Path) -> list[tuple[str, str]]:
+    """Read ``*.sql`` files from ``directory`` in name order.
+
+    Args:
+        directory: Folder holding ``NNNN_name.sql`` files.
+
+    Returns:
+        ``(version, sql)`` pairs.
+    """
+    return [(path.stem, path.read_text(encoding="utf-8")) for path in sorted(directory.glob("*.sql"))]
+
+
+async def apply_migrations(conn: asyncpg.Connection, directory: Path, *, timeout_s: float) -> list[str]:
+    """Apply every ``*.sql`` file in ``directory`` that has not been applied yet.
+
+    Files run in name order, each in its own transaction, under an advisory lock so
+    two processes starting together do not race.
+
+    Args:
+        conn: A connection with DDL rights.
+        directory: Folder holding ``NNNN_name.sql`` files.
+        timeout_s: Timeout per statement batch.
+
+    Returns:
+        The versions applied by this call.
+    """
+    await conn.execute(_MIGRATIONS_TABLE, timeout=timeout_s)
+    applied: list[str] = []
+    for version, sql in load_migrations(directory):
+        async with conn.transaction():
+            await conn.execute("SELECT pg_advisory_xact_lock($1)", _MIGRATION_LOCK_KEY, timeout=timeout_s)
+            done = await conn.fetchval(
+                "SELECT 1 FROM schema_migrations WHERE version = $1", version, timeout=timeout_s
+            )
+            if done:
+                continue
+            await conn.execute(sql, timeout=timeout_s)
+            await conn.execute(
+                "INSERT INTO schema_migrations (version) VALUES ($1)", version, timeout=timeout_s
+            )
+            applied.append(version)
+            logger.info("db.migration_applied", version=version)
+    return applied

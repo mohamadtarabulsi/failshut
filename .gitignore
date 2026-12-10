@@ -1,0 +1,33 @@
+# Secrets: never committed. .env.example is the only env file in git.
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+secrets/
+.claude/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+build/
+dist/
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
+.coverage
+.coverage.*
+coverage.json
+htmlcov/
+
+# Local service state
+dump.rdb
+*.rdb
+
+# Editors / OS
+.idea/
+.vscode/
+.DS_Store
