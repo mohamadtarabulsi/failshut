@@ -1,0 +1,90 @@
+# Local stack: Postgres 16, Redis 7, the LLM gateway and the MCP server, plus a demo
+# runner. Every port binds to 127.0.0.1 only. The password below is a local-only
+# default; override it in .env (see .env.example).
+name: failclosed
+
+x-app: &app
+  build:
+    context: .
+    target: runtime
+  image: failclosed:local
+  environment: &app-env
+    FAILCLOSED_DATABASE_URL: postgresql://failclosed:${POSTGRES_PASSWORD:-failclosed}@postgres:5432/failclosed
+    FAILCLOSED_REDIS_URL: redis://redis:6379/0
+
+services:
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: failclosed
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-failclosed}
+      POSTGRES_DB: failclosed
+    ports: ["127.0.0.1:5432:5432"]
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./docker/postgres/init.sql:/docker-entrypoint-initdb.d/10-test-db.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U failclosed -d failclosed"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  redis:
+    image: redis:7
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    ports: ["127.0.0.1:6379:6379"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  # One-shot: migrate, seed the two demo tenants, make the token issuer's keypair.
+  setup:
+    <<: *app
+    command:
+      - sh
+      - -c
+      - failclosed-migrate --dir /app/migrations && python -m demo.seed && python -m demo.keys init /keys
+    volumes: ["keys:/keys"]
+    depends_on:
+      postgres: { condition: service_healthy }
+
+  gateway:
+    <<: *app
+    command: ["python", "-m", "demo.serve_gateway"]
+    environment:
+      <<: *app-env
+      GATEWAY_HOST: 0.0.0.0
+      GATEWAY_PORT: "8080"
+    ports: ["127.0.0.1:8080:8080"]
+    depends_on:
+      setup: { condition: service_completed_successfully }
+      redis: { condition: service_healthy }
+
+  mcp-server:
+    <<: *app
+    command: ["python", "-m", "demo.serve_mcp"]
+    environment:
+      <<: *app-env
+      FAILCLOSED_MCP_HOST: 0.0.0.0
+      FAILCLOSED_MCP_PUBLIC_KEY_FILE: /keys/issuer.pub.pem
+      FAILCLOSED_MCP_ALLOWED_HOSTS: "127.0.0.1:*,localhost:*,mcp-server:*"
+    volumes: ["keys:/keys:ro"]
+    ports: ["127.0.0.1:8765:8765"]
+    depends_on:
+      setup: { condition: service_completed_successfully }
+      redis: { condition: service_healthy }
+
+  # `docker compose --profile demo run --rm demo` runs the four scenarios in a container.
+  demo:
+    <<: *app
+    command: ["python", "-m", "demo.run"]
+    profiles: ["demo"]
+    depends_on:
+      setup: { condition: service_completed_successfully }
+      redis: { condition: service_healthy }
+
+volumes:
+  pgdata:
+  keys:

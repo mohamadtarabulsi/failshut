@@ -54,7 +54,7 @@ packages = ["src/failclosed"]
 [tool.ruff]
 line-length = 110
 target-version = "py312"
-src = ["src", "tests", "tools", "demo"]
+src = [".", "src"]
 
 [tool.ruff.lint]
 select = [

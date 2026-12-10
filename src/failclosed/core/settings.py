@@ -43,9 +43,6 @@ class Settings(BaseModel):
     global_monthly_cap_usd: Decimal = Decimal("500")
     tier_monthly_budget_usd: Decimal = Decimal("200")
 
-    # Optional real provider.
-    anthropic_enabled: bool = False
-
     # MCP server (illustrative, not production).
     mcp_host: str = "127.0.0.1"
     mcp_port: int = Field(default=8765, gt=0, lt=65536)
@@ -82,10 +79,5 @@ class Settings(BaseModel):
             raw = env.get(prefix + name.upper())
             if raw is None:
                 continue
-            if field.annotation is Decimal:
-                values[name] = to_non_negative_money(raw)
-            elif field.annotation is bool:
-                values[name] = raw.strip().lower() in {"1", "true", "yes", "on"}
-            else:
-                values[name] = raw
+            values[name] = to_non_negative_money(raw) if field.annotation is Decimal else raw
         return cls.model_validate(values)

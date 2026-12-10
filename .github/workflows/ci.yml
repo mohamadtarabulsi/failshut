@@ -1,0 +1,175 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHON_VERSION: "3.12"
+  FAILCLOSED_TEST_DATABASE_URL: postgresql://failclosed:failclosed@localhost:5432/failclosed_test
+  FAILCLOSED_TEST_REDIS_URL: redis://localhost:6379/15
+  # The demo shares the CI database; it rolls back everything it writes.
+  FAILCLOSED_DATABASE_URL: postgresql://failclosed:failclosed@localhost:5432/failclosed_test
+  FAILCLOSED_REDIS_URL: redis://localhost:6379/14
+
+jobs:
+  lint:
+    name: ruff, mypy --strict, point-in-time scan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+      - run: pip install -e '.[dev]'
+      - run: ruff check src tests tools demo
+      - run: ruff format --check src tests tools demo
+      - run: mypy
+      - run: python tools/check_pit_knowledge_time.py
+
+  test:
+    name: pytest on Postgres 16 and Redis 7, then the demo
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: failclosed
+          POSTGRES_PASSWORD: failclosed
+          POSTGRES_DB: failclosed_test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U failclosed -d failclosed_test"
+          --health-interval 2s --health-timeout 3s --health-retries 30
+      redis:
+        image: redis:7
+        ports: ["6379:6379"]
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 2s --health-timeout 3s --health-retries 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+      - run: pip install -e '.[dev,anthropic]'
+      - run: python -m pytest -q
+      - run: python -m demo.run
+
+  mutation-gate:
+    name: mutation gate on the changed lines
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: failclosed
+          POSTGRES_PASSWORD: failclosed
+          POSTGRES_DB: failclosed_test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U failclosed -d failclosed_test"
+          --health-interval 2s --health-timeout 3s --health-retries 30
+      redis:
+        image: redis:7
+        ports: ["6379:6379"]
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 2s --health-timeout 3s --health-retries 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+      - run: pip install -e '.[dev,anthropic]'
+      - run: python tools/check_diff_mutation.py --base "origin/${{ github.base_ref }}"
+
+  mutation-gate-self-test:
+    name: the gate goes red on an unpinned guard
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: failclosed
+          POSTGRES_PASSWORD: failclosed
+          POSTGRES_DB: failclosed_test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U failclosed -d failclosed_test"
+          --health-interval 2s --health-timeout 3s --health-retries 30
+      redis:
+        image: redis:7
+        ports: ["6379:6379"]
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 2s --health-timeout 3s --health-retries 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+      - run: pip install -e '.[dev,anthropic]'
+      # Commits a guard no test pins in a scratch clone (never pushed) and passes only
+      # if the gate exits 1 with a survivor.
+      - run: python tools/mutation_selftest.py
+
+  secrets:
+    name: gitleaks (working tree and history)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      GITLEAKS_VERSION: "8.28.0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Install gitleaks (checksum verified)
+        run: |
+          base="https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}"
+          tarball="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          curl -fsSLO --retry 3 "${base}/${tarball}"
+          curl -fsSLO --retry 3 "${base}/gitleaks_${GITLEAKS_VERSION}_checksums.txt"
+          sha256sum --check --ignore-missing "gitleaks_${GITLEAKS_VERSION}_checksums.txt"
+          tar -xzf "${tarball}" gitleaks
+          sudo install -m 0755 gitleaks /usr/local/bin/gitleaks
+      - run: gitleaks dir --redact --verbose .
+      - run: gitleaks git --redact --verbose .
+
+  licenses:
+    name: permissive licences only
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+      - run: pip install '.[dev,anthropic]'
+      - run: >-
+          pip-licenses --partial-match
+          --allow-only="MIT;BSD;Apache;PSF;ISC;MPL-2.0;Mozilla Public License 2.0"
+      - name: No GPL SQL parser
+        run: "! pip show pglast"

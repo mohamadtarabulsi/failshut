@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 from decimal import Decimal
 
 import asyncpg
+
+from failclosed.core.settings import Settings
 
 TENANT_A = "ACCT-DEMO-0001"
 TENANT_B = "ACCT-DEMO-0002"
@@ -32,3 +35,17 @@ async def seed(conn: asyncpg.Connection, *, timeout_s: float) -> None:
             POSITIONS,
             timeout=timeout_s,
         )
+
+
+async def _main() -> None:
+    settings = Settings.from_env()
+    conn = await asyncpg.connect(settings.database_url, timeout=settings.db_connect_timeout_s)
+    try:
+        await seed(conn, timeout_s=settings.db_statement_timeout_s)
+    finally:
+        await conn.close()
+
+
+if __name__ == "__main__":
+    asyncio.run(_main())
+    print(f"seeded {len(ACCOUNTS)} demo tenants")

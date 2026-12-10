@@ -4,8 +4,9 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from decimal import Decimal
+from decimal import ROUND_CEILING, Decimal
 
+from mcp import types
 from pydantic import BaseModel
 
 from failclosed.mcp.market import MarketData, UnknownSymbolError
@@ -13,7 +14,8 @@ from failclosed.mcp.params import CheckMaxLossParams, GetQuoteParams, ListPositi
 from failclosed.mcp.repository import TenantRepository, UnknownTenantError
 from failclosed.mcp.tenancy import current_tenant
 from failclosed.rails.bounded_loss import AccountSnapshot, Holding, OrderLeg, Side, check_order
-from mcp import types
+
+CENT = Decimal("0.01")
 
 _CENT = Decimal("0.01")
 
@@ -135,6 +137,11 @@ async def list_positions(args: BaseModel, deps: ToolDeps) -> ToolOutput:
     )
 
 
+def _cents_up(amount: Decimal) -> str:
+    """Show a loss in whole cents, rounded up: a displayed loss is never smaller than the real one."""
+    return str(amount.quantize(CENT, rounding=ROUND_CEILING))
+
+
 async def check_max_loss(args: BaseModel, deps: ToolDeps) -> ToolOutput:
     """Judge an order against the caller's current position.
 
@@ -160,8 +167,8 @@ async def check_max_loss(args: BaseModel, deps: ToolDeps) -> ToolOutput:
         "allowed": verdict.allowed,
         "structure": verdict.structure.value if verdict.structure else None,
         "refusal": verdict.refusal.value if verdict.refusal else None,
-        "max_loss_usd": "unbounded" if verdict.max_loss_usd is None else str(verdict.max_loss_usd),
-        "max_loss_limit_usd": str(deps.max_loss_limit_usd),
+        "max_loss_usd": "unbounded" if verdict.max_loss_usd is None else _cents_up(verdict.max_loss_usd),
+        "max_loss_limit_usd": _cents_up(deps.max_loss_limit_usd),
         "detail": verdict.detail,
         "label_matches": verdict.label_matches,
     }

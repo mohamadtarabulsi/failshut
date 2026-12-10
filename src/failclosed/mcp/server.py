@@ -23,6 +23,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, cast
 
+from mcp import types
 from mcp.server.context import ServerRequestContext
 from mcp.server.lowlevel import Server
 from mcp.server.transport_security import TransportSecuritySettings
@@ -38,7 +39,6 @@ from failclosed.mcp.params import UNIVERSE_CONTEXT_KEY, argument_refusal
 from failclosed.mcp.tenancy import tenant_scope
 from failclosed.mcp.tools import TOOLS, ToolDeps, ToolRefusalError, ToolSpec
 from failclosed.rails.kill_switch import KillSwitch, KillSwitchEngagedError
-from mcp import types
 
 Ctx = ServerRequestContext[Any, Any]
 

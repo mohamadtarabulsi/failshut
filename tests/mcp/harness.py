@@ -14,10 +14,10 @@ import asyncpg
 import httpx2
 import redis.asyncio as aioredis
 import uvicorn
-from demo.synthetic_market import SyntheticMarket
 from mcp.client import Client
 from mcp.client.streamable_http import streamable_http_client
 
+from demo.synthetic_market import SyntheticMarket
 from failclosed.core.clock import ManualClock
 from failclosed.core.db import ConnectionSource
 from failclosed.mcp.audit import ToolAudit

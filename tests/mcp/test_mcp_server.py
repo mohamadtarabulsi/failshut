@@ -13,12 +13,12 @@ import httpx2
 import jwt
 import pytest
 import redis.asyncio as aioredis
+from mcp import types
 from structlog.testing import capture_logs
 
 from failclosed.core.db import SingleConnectionSource
 from failclosed.mcp.keys import generate_keypair
 from failclosed.rails.kill_switch import KillMode
-from mcp import types
 from tests.mcp.harness import (
     AUDIENCE,
     BODY_CAP,
@@ -187,6 +187,7 @@ async def test_every_tool_refuses_while_the_kill_switch_is_engaged(mcp: Harness)
 
 
 async def test_one_audit_row_and_one_log_line_per_call(mcp: Harness, db_conn: asyncpg.Connection) -> None:
+    before = await db_conn.fetchval("SELECT coalesce(max(id), 0) FROM tool_audit")
     with capture_logs() as logs:
         async with mcp.client() as client:
             await client.list_tools()
@@ -194,7 +195,8 @@ async def test_one_audit_row_and_one_log_line_per_call(mcp: Harness, db_conn: as
             await client.call_tool("get_quote", {"symbol": "ZZZZ"})
             await client.call_tool("no_such_tool", {})
     rows = await db_conn.fetch(
-        "SELECT tenant_id, tool, outcome, reason, args_sha256 FROM tool_audit ORDER BY id"
+        "SELECT tenant_id, tool, outcome, reason, args_sha256 FROM tool_audit WHERE id > $1 ORDER BY id",
+        before,
     )
     expected = [
         (TENANT_A, "get_quote", "ok", "ALFA"),
@@ -229,6 +231,7 @@ async def test_naked_short_is_refused_and_covered_call_uses_the_callers_shares(m
     assert covered["allowed"] is True
     assert covered["structure"] == "covered_call"
     assert covered["label_matches"] is True
+    assert len(covered["max_loss_usd"].split(".")[1]) == 2, "losses are shown in cents, rounded up"
 
 
 async def test_a_held_long_call_turns_a_short_call_into_a_spread(mcp: Harness) -> None:

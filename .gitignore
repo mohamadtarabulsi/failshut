@@ -31,3 +31,6 @@ dump.rdb
 .idea/
 .vscode/
 .DS_Store
+
+# Demo token keys written locally
+.keys/
