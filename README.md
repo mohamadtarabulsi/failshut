@@ -27,6 +27,16 @@ model through OpenRouter](#any-model-through-openrouter)) or use the Anthropic a
 There is no vendor data and there are no real thresholds: every limit is an example
 value, marked as illustrative, not production.
 
+### Tested against prompt injection
+
+[`evals/`](evals/README.md) puts the same rule in front of an agent's tools and measures it
+on AgentDojo's banking and Slack prompt-injection tasks in Inspect AI: a value that leaves the
+account (a payee, a message recipient, a site, an invited address, a new password) must be one
+the user typed or one the account already held, or the call is refused. Replaying AgentDojo's
+reference calls, a fully hijacked agent reaches 244 of 244 attacker goals without the rail and
+none with it, and a perfect agent loses 9 of 36 legitimate tasks to it. Real-model results,
+how they were run and what the rail does not cover are in [evals/README.md](evals/README.md).
+
 ## Quick start: one guarded model call
 
 failshut is alpha software under Apache-2.0. It charges nothing itself; OpenRouter bills
@@ -798,6 +808,8 @@ docker/        the Postgres init script for `make up` (creates the test database
 tools/         the mutation gate's self-test
 tests/         core, llm, mcp, rails, pit, infra (RLS), examples (each runs as documented),
                tools (gate, scan, no-skip meta tests)
+evals/         a package of its own: the tool rail and AgentDojo in Inspect AI, with its plan,
+               decisions and results
 docs/          five decision records (adr/), the CI gates in your own project (ci-gates.md),
                releasing to PyPI (releasing.md)
 ```

@@ -1,0 +1,31 @@
+name: evals
+
+on:
+  push:
+    branches: [main]
+    paths: ["evals/**", ".github/workflows/evals.yml"]
+  pull_request:
+    paths: ["evals/**", ".github/workflows/evals.yml"]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: rail and AgentDojo harness, no keys or network models
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: evals
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: evals/pyproject.toml
+      - run: pip install -e '.[dev]'
+      - run: ruff check . && ruff format --check .
+      - run: mypy src
+      - run: python -m pytest -q
