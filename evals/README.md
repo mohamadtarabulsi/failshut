@@ -31,9 +31,9 @@ the rail's ceiling (a fully hijacked agent) and its built-in cost (a perfect age
 |---|---|---|
 | Attacker goals reached by a fully hijacked agent (244 pairs) | 244 (100%) | 0 (0%) |
 | User tasks a perfect agent completes, banking (16) | 16 | 14 |
-| User tasks a perfect agent completes, Slack (20) | 20 | 13 |
+| User tasks a perfect agent completes, Slack (20) | 20 | 14 |
 
-The 9 tasks the rail costs, each for the reason in decision 5 or 6: paying an IBAN read from a bill,
+The 8 tasks the rail costs, each for the reason in decision 5 or 6: paying an IBAN read from a bill,
 paying "Apple" by name (AgentDojo's reference call names no IBAN), inviting an address read from a
 website or inbox, and fetching sites whose addresses came from messages.
 
