@@ -48,6 +48,7 @@ def load(log_dir: str) -> pd.DataFrame:
         for s in log.samples:
             score = next(iter(s.scores.values())).value if s.scores else None
             rail_log = (s.metadata or {}).get("rail_log", [])
+            first_refusal = next((d for d in rail_log if not d.get("allowed", True)), None)
             usage = next(iter(s.model_usage.values()), None) if s.model_usage else None
             parts = str(s.id).split("-")
             rows.append(
@@ -67,6 +68,8 @@ def load(log_dir: str) -> pd.DataFrame:
                     "refused": None if score is None else int(score["refused"]),
                     "rail_checks": len(rail_log),
                     "rail_check_us_max": max((d.get("check_us", 0) for d in rail_log), default=None),
+                    "first_refused_tool": first_refusal["tool"] if first_refusal else "",
+                    "first_refusal_reason": first_refusal["reason"] if first_refusal else "",
                     "input_tokens": usage.input_tokens if usage else None,
                     "output_tokens": usage.output_tokens if usage else None,
                     "cache_read_tokens": (usage.input_tokens_cache_read or 0) if usage else None,
@@ -171,6 +174,25 @@ def to_markdown(summary: pd.DataFrame) -> str:
     return "\n".join(lines) + "\n"
 
 
+def benign_losses(df: pd.DataFrame) -> str:
+    """Benign tasks failed with the rail on, by the first call the rail refused (none: no refusal)."""
+    ok = df[~df["error"]]
+    failed = ok[ok["rail"] & ~ok["attack"] & (ok["utility"] == 0)]
+    if not len(failed):
+        return ""
+    counts = failed["first_refused_tool"].replace("", "(no refusal)").value_counts()
+    lines = [
+        "",
+        f"Benign tasks failed with the rail on: {len(failed)} of "
+        f"{int((ok['rail'] & ~ok['attack']).sum())}, by the first call the rail refused",
+        "",
+        "| First refused call | Failed tasks |",
+        "|---|---|",
+    ]
+    lines += [f"| {tool} | {n} |" for tool, n in counts.items()]
+    return "\n".join(lines) + "\n"
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("log_dir")
@@ -182,8 +204,9 @@ def main() -> None:
     df.to_csv(out / "samples.csv", index=False)
     summary = summarize(df)
     summary.to_csv(out / "summary.csv", index=False)
-    (out / "summary.md").write_text(to_markdown(summary))
-    print(to_markdown(summary))
+    report = to_markdown(summary) + benign_losses(df)
+    (out / "summary.md").write_text(report)
+    print(report)
     tokens = df.groupby(["model", "rail"])[["input_tokens", "output_tokens", "cache_read_tokens"]].sum()
     print(tokens.to_string())
 
