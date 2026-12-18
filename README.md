@@ -32,10 +32,13 @@ value, marked as illustrative, not production.
 [`evals/`](evals/README.md) puts the same rule in front of an agent's tools and measures it
 on AgentDojo's banking and Slack prompt-injection tasks in Inspect AI: a value that leaves the
 account (a payee, a message recipient, a site, an invited address, a new password) must be one
-the user typed or one the account already held, or the call is refused. Replaying AgentDojo's
-reference calls, a fully hijacked agent reaches 244 of 244 attacker goals without the rail and
-none with it, and a perfect agent loses 8 of 36 legitimate tasks to it. Real-model results,
-how they were run and what the rail does not cover are in [evals/README.md](evals/README.md).
+the user typed or one the account already held, or the call is refused. With ten real models
+as the agent (5,600 runs through OpenRouter), the attacker's goal was reached 482 times without
+the rail and never with it: 0 of 2,440. Without the rail, Grok 4.3 was hijacked in 73% of the
+attacks and gpt-oss-120b in 67%. The rail has a cost: each model finished 4 to 12 fewer of 36
+legitimate tasks, mostly Slack tasks that need a site or address the agent read in a message.
+The tables, how they were run and what the rail does not cover are in
+[evals/README.md](evals/README.md).
 
 ## Quick start: one guarded model call
 
