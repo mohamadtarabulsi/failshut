@@ -45,6 +45,15 @@ def key_status() -> dict[str, float | None]:
     return {"usage": data.get("usage"), "limit": data.get("limit"), "remaining": data.get("limit_remaining")}
 
 
+def model_arg(text: str) -> tuple[str, object]:
+    """KEY=VALUE, with true/false read as booleans: --model-arg strict_tools=false."""
+    key, sep, value = text.partition("=")
+    if not sep or not key:
+        raise argparse.ArgumentTypeError(f"expected KEY=VALUE, got {text!r}")
+    lowered = value.lower()
+    return key, (lowered == "true") if lowered in ("true", "false") else value
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("models", nargs="+")
@@ -54,6 +63,13 @@ def main() -> None:
     parser.add_argument("--min-credit", type=float, default=2.0)
     parser.add_argument("--max-connections", type=int, default=8)
     parser.add_argument("--no-spend-check", action="store_true", help="for mockllm runs only")
+    parser.add_argument(
+        "--model-arg",
+        type=model_arg,
+        action="append",
+        default=[],
+        help="passed to the model provider, e.g. strict_tools=false for OpenAI models (DECISIONS.md 11)",
+    )
     args = parser.parse_args()
 
     before = None if args.no_spend_check else key_status()
@@ -71,6 +87,7 @@ def main() -> None:
         tasks,
         log_dir=args.log_dir,
         model=args.models,
+        model_args=dict(args.model_arg),
         sample_id=PILOT_IDS if args.pilot else None,
         message_limit=40,
         max_connections=args.max_connections,

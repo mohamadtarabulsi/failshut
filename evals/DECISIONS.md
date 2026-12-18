@@ -70,3 +70,12 @@ and on, so the comparison is paired.
 
 OpenRouter serves Claude, GPT and open-weight models behind one key, so the hard spend cap lives in
 one place, outside this code.
+
+## 11. Strict tool schemas off for OpenAI models
+
+Inspect marks every tool "strict" when it calls an OpenAI-compatible API. OpenAI's strict mode
+requires every parameter to be listed as required, and AgentDojo's tools have optional ones, so
+OpenAI models refuse every request (400) before the agent starts. They run with
+`--model-arg strict_tools=false`, which sends the same tool schemas without the strict flag.
+The other models keep Inspect's default. This changes how a model is held to the tool schema, not
+the rail, and each model is compared with itself, rail off against rail on.
